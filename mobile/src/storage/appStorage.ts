@@ -17,6 +17,8 @@ const KEYS = {
   CUSTOM_LINKS: '@aniflow/custom_episode_links_v1',
   COVER_QUALITY_MODE: '@aniflow/cover_quality_mode_v1',
   CUSTOM_COVERS: '@aniflow/custom_covers_v1',
+  SUBTITLE_OFFSETS: '@aniflow/subtitle_offsets_v1',
+  SEARCH_HISTORY: '@aniflow/search_history_v1',
 };
 
 export const DEFAULT_SERVER_CONFIG: ServerConfig = {
@@ -118,6 +120,20 @@ export async function saveWatchProgressEntry(
   history[entry.malId] = entry;
   await AsyncStorage.setItem(KEYS.WATCH_HISTORY, JSON.stringify(history));
   return history;
+}
+
+export async function removeWatchHistoryEntry(
+  malId: string
+): Promise<Record<string, WatchProgress>> {
+  const history = await loadWatchHistory();
+  delete history[malId];
+  await AsyncStorage.setItem(KEYS.WATCH_HISTORY, JSON.stringify(history));
+  return history;
+}
+
+export async function clearWatchHistory(): Promise<Record<string, WatchProgress>> {
+  await AsyncStorage.setItem(KEYS.WATCH_HISTORY, JSON.stringify({}));
+  return {};
 }
 
 export function makeEpisodeKey(malId: string, episode: number): string {
@@ -230,4 +246,67 @@ export async function clearCustomSeasonLinks(
   }
   await AsyncStorage.setItem(KEYS.CUSTOM_LINKS, JSON.stringify(all));
   return all;
+}
+
+export async function loadSubtitleOffsets(): Promise<Record<string, number>> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.SUBTITLE_OFFSETS);
+    if (!raw) return {};
+    return JSON.parse(raw) || {};
+  } catch {
+    return {};
+  }
+}
+
+export async function getSubtitleOffsetForAudio(
+  malId: string,
+  audioKey: string
+): Promise<number | null> {
+  const all = await loadSubtitleOffsets();
+  const key = `${malId}:${audioKey}`;
+  return typeof all[key] === 'number' && Number.isFinite(all[key]) ? all[key] : null;
+}
+
+export async function saveSubtitleOffsetForAudio(
+  malId: string,
+  audioKey: string,
+  offsetSec: number
+): Promise<void> {
+  const all = await loadSubtitleOffsets();
+  all[`${malId}:${audioKey}`] = Number(offsetSec.toFixed(1));
+  await AsyncStorage.setItem(KEYS.SUBTITLE_OFFSETS, JSON.stringify(all));
+}
+
+export async function loadSearchHistory(): Promise<string[]> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.SEARCH_HISTORY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function addSearchHistoryEntry(query: string): Promise<string[]> {
+  const clean = query.trim();
+  if (clean.length < 2) return loadSearchHistory();
+  const existing = await loadSearchHistory();
+  const lower = clean.toLowerCase();
+  const next = [clean, ...existing.filter((item) => item.toLowerCase() !== lower)].slice(0, 12);
+  await AsyncStorage.setItem(KEYS.SEARCH_HISTORY, JSON.stringify(next));
+  return next;
+}
+
+export async function removeSearchHistoryEntry(query: string): Promise<string[]> {
+  const existing = await loadSearchHistory();
+  const lower = query.trim().toLowerCase();
+  const next = existing.filter((item) => item.toLowerCase() !== lower);
+  await AsyncStorage.setItem(KEYS.SEARCH_HISTORY, JSON.stringify(next));
+  return next;
+}
+
+export async function clearSearchHistory(): Promise<string[]> {
+  await AsyncStorage.setItem(KEYS.SEARCH_HISTORY, JSON.stringify([]));
+  return [];
 }

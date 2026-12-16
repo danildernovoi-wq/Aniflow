@@ -18,6 +18,24 @@ interface LibraryScreenProps {
   customCovers: Record<string, string>;
   onSelectAnime: (anime: AnimeItem) => void;
   onResumeHistory: (item: WatchProgress) => void;
+  onRemoveHistoryEntry: (malId: string) => void;
+  onRemoveFavorite: (anime: AnimeItem) => void;
+}
+
+function formatHistoryDate(ts: number): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const now = new Date();
+  const pad = (n: number) => (n < 10 ? `0${n}` : String(n));
+  const timeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const itemDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((today - itemDay) / 86400000);
+
+  if (diffDays === 0) return `Сегодня, ${timeStr}`;
+  if (diffDays === 1) return `Вчера, ${timeStr}`;
+  return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}, ${timeStr}`;
 }
 
 export const LibraryScreen: React.FC<LibraryScreenProps> = ({
@@ -27,6 +45,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   customCovers,
   onSelectAnime,
   onResumeHistory,
+  onRemoveHistoryEntry,
+  onRemoveFavorite,
 }) => {
   const [tab, setTab] = useState<'history' | 'favorites'>('history');
 
@@ -73,11 +93,14 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               >
                 <Image source={{ uri: thumbUri }} style={styles.thumb} />
                 <View style={styles.rowBody}>
+                  <Text style={styles.historyDateText}>
+                    🕒 {formatHistoryDate(item.updatedAt)}
+                  </Text>
                   <Text numberOfLines={2} style={styles.rowTitle}>
                     {item.animeTitle}
                   </Text>
                   <Text style={styles.rowSub}>
-                    Серия {item.episode} • {formatTime(item.positionSec)}
+                    Последняя: Серия {item.episode} • {formatTime(item.positionSec)}
                     {item.durationSec > 0 ? ` / ${formatTime(item.durationSec)}` : ''} •{' '}
                     {item.preferredAudio}
                   </Text>
@@ -91,8 +114,19 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                     <View style={[styles.progressFill, { width: `${pct}%` }]} />
                   </View>
                 </View>
-                <View style={styles.playPill}>
-                  <Text style={styles.playPillText}>▶</Text>
+                <View style={styles.cardActions}>
+                  <View style={styles.playPill}>
+                    <Text style={styles.playPillText}>▶</Text>
+                  </View>
+                  <TouchableOpacity
+                    style={styles.deleteBtn}
+                    onPress={(e) => {
+                      e.stopPropagation?.();
+                      onRemoveHistoryEntry(item.malId);
+                    }}
+                  >
+                    <Text style={styles.deleteBtnText}>✕</Text>
+                  </TouchableOpacity>
                 </View>
               </TouchableOpacity>
             );
@@ -130,6 +164,15 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                     {item.episodesTotal || item.episodesAired || 1} эп.
                   </Text>
                 </View>
+                <TouchableOpacity
+                  style={styles.deleteBtn}
+                  onPress={(e) => {
+                    e.stopPropagation?.();
+                    onRemoveFavorite(item);
+                  }}
+                >
+                  <Text style={styles.deleteBtnText}>✕</Text>
+                </TouchableOpacity>
               </TouchableOpacity>
             );
           }}
@@ -248,6 +291,31 @@ const styles = StyleSheet.create({
   playPillText: {
     color: '#FFFFFF',
     fontSize: 14,
+    fontWeight: '700',
+  },
+  historyDateText: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    fontWeight: '600',
+    marginBottom: 2,
+  },
+  cardActions: {
+    alignItems: 'center',
+    gap: 8,
+  },
+  deleteBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: 'rgba(239, 68, 68, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  deleteBtnText: {
+    color: '#FCA5A5',
+    fontSize: 13,
     fontWeight: '700',
   },
   emptyBox: {

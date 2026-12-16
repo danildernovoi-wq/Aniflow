@@ -229,7 +229,12 @@ async function resolveTrackType(
   linkIds: string[],
   type: 'sub' | 'dub',
   epPageUrl: string
-): Promise<{ variant: VideoStreamVariant; ruSubs: SubtitleTrack[] } | null> {
+): Promise<{
+  variant: VideoStreamVariant;
+  ruSubs: SubtitleTrack[];
+  thumbnailsVttUrl?: string;
+  referenceVttUrl?: string;
+} | null> {
   for (const linkId of linkIds) {
     try {
       const srvRes = await fetch(
@@ -287,10 +292,21 @@ async function resolveTrackType(
       };
 
       const ruSubs: SubtitleTrack[] = [];
+      let thumbnailsVttUrl: string | undefined;
+      let referenceVttUrl: string | undefined;
+      let fallbackRefVttUrl: string | undefined;
       const tracks = Array.isArray(gs?.tracks) ? gs.tracks : [];
       tracks.forEach((t: any, idx: number) => {
-        if (!t || t.kind === 'thumbnails' || typeof t.file !== 'string') return;
+        if (!t || typeof t.file !== 'string') return;
+        if (t.kind === 'thumbnails') {
+          if (!thumbnailsVttUrl) thumbnailsVttUrl = t.file;
+          return;
+        }
         const desc = `${t.label || ''} ${t.file}`;
+        if (!fallbackRefVttUrl) fallbackRefVttUrl = t.file;
+        if (/eng|english/i.test(desc) || t.default) {
+          if (!referenceVttUrl) referenceVttUrl = t.file;
+        }
         if (!/(\b|[_-])ru(\b|[_-])|rus|russian/i.test(desc)) return;
         ruSubs.push({
           id: `anikoto-ru-${type}-${idx}`,
@@ -299,6 +315,7 @@ async function resolveTrackType(
           format: 'vtt',
           url: t.file,
           headers: streamHeaders,
+          isStreamNative: true,
         });
       });
 
@@ -310,6 +327,8 @@ async function resolveTrackType(
           headers: streamHeaders,
         },
         ruSubs,
+        thumbnailsVttUrl,
+        referenceVttUrl: referenceVttUrl || fallbackRefVttUrl,
       };
     } catch {
       // Try next mirror server
@@ -406,12 +425,19 @@ export async function resolveAnikotoEpisodeDirect(
       ...(dubResolved?.ruSubs || []),
     ].filter((s, idx, arr) => arr.findIndex((x) => x.url === s.url) === idx);
 
+    const referenceVttUrlByAudio: Record<string, string> = {};
+    if (subResolved?.referenceVttUrl) referenceVttUrlByAudio.JP = subResolved.referenceVttUrl;
+    if (dubResolved?.referenceVttUrl) referenceVttUrlByAudio.EN = dubResolved.referenceVttUrl;
+
     return {
       malId: anime.malId,
       episode,
       title: `${anime.titleRu} — Серия ${episode}`,
       tracks,
       subtitles: allSubs,
+      thumbnailsVttUrl: subResolved?.thumbnailsVttUrl || dubResolved?.thumbnailsVttUrl,
+      referenceVttUrl: subResolved?.referenceVttUrl || dubResolved?.referenceVttUrl,
+      referenceVttUrlByAudio,
       headers: subResolved?.variant.headers || dubResolved?.variant.headers,
       sourceLabel: 'Anikoto Direct',
     };

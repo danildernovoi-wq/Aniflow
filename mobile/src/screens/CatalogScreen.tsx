@@ -11,16 +11,24 @@ import {
   View,
 } from 'react-native';
 import { fetchAnimeCatalog, resolveAnimePoster } from '../api/catalog';
+import {
+  addSearchHistoryEntry,
+  clearSearchHistory,
+  loadSearchHistory,
+  removeSearchHistoryEntry,
+} from '../storage/appStorage';
 import { COLORS } from '../theme/colors';
 import { AnimeItem, CatalogFilter, CoverQualityMode } from '../types/anime';
 
 interface CatalogScreenProps {
   serverAnimeIds: Set<string>;
   customLinkedAnimeIds: Set<string>;
+  favoriteIds: Set<string>;
   coverQualityMode: CoverQualityMode;
   customCovers: Record<string, string>;
   onChangeCoverQualityMode: (mode: CoverQualityMode) => void;
   onSelectAnime: (anime: AnimeItem) => void;
+  onToggleFavorite: (anime: AnimeItem) => void;
 }
 
 const FILTERS: { key: CatalogFilter; label: string }[] = [
@@ -39,10 +47,12 @@ const COVER_MODES: { key: CoverQualityMode; label: string }[] = [
 export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   serverAnimeIds,
   customLinkedAnimeIds,
+  favoriteIds,
   coverQualityMode,
   customCovers,
   onChangeCoverQualityMode,
   onSelectAnime,
+  onToggleFavorite,
 }) => {
   const { width } = useWindowDimensions();
   const numColumns = width >= 900 ? 4 : width >= 620 ? 3 : 2;
@@ -52,7 +62,13 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   const [debouncedSearch, setDebouncedSearch] = useState<string>('');
   const [suggestions, setSuggestions] = useState<AnimeItem[]>([]);
   const [showSuggestions, setShowSuggestions] = useState<boolean>(false);
+  const [searchHistory, setSearchHistory] = useState<string[]>([]);
+  const [searchFocused, setSearchFocused] = useState<boolean>(false);
   const [items, setItems] = useState<AnimeItem[]>([]);
+
+  useEffect(() => {
+    loadSearchHistory().then(setSearchHistory).catch(() => {});
+  }, []);
   const [page, setPage] = useState<number>(1);
   const [loading, setLoading] = useState<boolean>(false);
   const [loadingMore, setLoadingMore] = useState<boolean>(false);
@@ -153,8 +169,18 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
             if (txt.trim().length >= 2) setShowSuggestions(true);
           }}
           onFocus={() => {
+            setSearchFocused(true);
             if (suggestions.length > 0 && searchInput.trim().length >= 2) {
               setShowSuggestions(true);
+            }
+          }}
+          onBlur={() => {
+            setTimeout(() => setSearchFocused(false), 180);
+          }}
+          onSubmitEditing={() => {
+            const q = searchInput.trim();
+            if (q.length >= 2) {
+              addSearchHistoryEntry(q).then(setSearchHistory).catch(() => {});
             }
           }}
           placeholder="Поиск (RU / EN / Romaji, от 2 букв)..."
@@ -176,6 +202,45 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
         )}
       </View>
 
+      {searchFocused && searchInput.trim().length < 2 && searchHistory.length > 0 && (
+        <View style={styles.historyBox}>
+          <View style={styles.historyHeader}>
+            <Text style={styles.historyTitle}>🕘 История поиска</Text>
+            <TouchableOpacity
+              onPress={() => {
+                clearSearchHistory().then(setSearchHistory).catch(() => {});
+              }}
+            >
+              <Text style={styles.historyClear}>Очистить</Text>
+            </TouchableOpacity>
+          </View>
+          <View style={styles.historyChips}>
+            {searchHistory.map((q) => (
+              <View key={q} style={styles.historyChip}>
+                <TouchableOpacity
+                  onPress={() => {
+                    setSearchInput(q);
+                    setDebouncedSearch(q);
+                    setSearchFocused(false);
+                    setShowSuggestions(true);
+                  }}
+                >
+                  <Text style={styles.historyChipText}>{q}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.historyDelBtn}
+                  onPress={() => {
+                    removeSearchHistoryEntry(q).then(setSearchHistory).catch(() => {});
+                  }}
+                >
+                  <Text style={styles.historyDelText}>✕</Text>
+                </TouchableOpacity>
+              </View>
+            ))}
+          </View>
+        </View>
+      )}
+
       {showSuggestions && suggestions.length > 0 && (
         <View style={styles.suggestionsBox}>
           {suggestions.map((sug) => {
@@ -187,7 +252,12 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                 key={sug.malId}
                 style={styles.suggestionRow}
                 onPress={() => {
+                  const q = searchInput.trim();
+                  if (q.length >= 2) {
+                    addSearchHistoryEntry(q).then(setSearchHistory).catch(() => {});
+                  }
                   setShowSuggestions(false);
+                  setSearchFocused(false);
                   onSelectAnime(sug);
                 }}
               >
@@ -309,6 +379,26 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                       <Text style={styles.scoreText}>★ {item.score.toFixed(1)}</Text>
                     </View>
                   )}
+                  <TouchableOpacity
+                    style={[
+                      styles.favHeartBtn,
+                      favoriteIds.has(item.malId) && styles.favHeartBtnActive,
+                    ]}
+                    activeOpacity={0.8}
+                    onPress={(e) => {
+                      e.stopPropagation?.();
+                      onToggleFavorite(item);
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.favHeartText,
+                        favoriteIds.has(item.malId) && styles.favHeartTextActive,
+                      ]}
+                    >
+                      {favoriteIds.has(item.malId) ? '♥' : '♡'}
+                    </Text>
+                  </TouchableOpacity>
                   {hasCustomCover && (
                     <View style={styles.customCoverDot}>
                       <Text style={styles.customCoverDotText}>HD</Text>
@@ -514,12 +604,38 @@ const styles = StyleSheet.create({
   },
   customCoverDot: {
     position: 'absolute',
-    top: 8,
-    right: 8,
+    bottom: 8,
+    left: 8,
     backgroundColor: 'rgba(124, 92, 255, 0.9)',
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 6,
+  },
+  favHeartBtn: {
+    position: 'absolute',
+    top: 8,
+    right: 8,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(11, 13, 20, 0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.2)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  favHeartBtnActive: {
+    backgroundColor: 'rgba(225, 29, 72, 0.88)',
+    borderColor: '#FB7185',
+  },
+  favHeartText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    lineHeight: 18,
+    fontWeight: '700',
+  },
+  favHeartTextActive: {
+    color: '#FFFFFF',
   },
   customCoverDotText: {
     color: '#FFFFFF',
@@ -652,5 +768,60 @@ const styles = StyleSheet.create({
     color: COLORS.warning,
     fontSize: 12,
     fontWeight: '700',
+  },
+  historyBox: {
+    marginHorizontal: 14,
+    marginTop: 6,
+    marginBottom: 4,
+    padding: 10,
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 12,
+  },
+  historyHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  historyTitle: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  historyClear: {
+    color: COLORS.accent,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  historyChips: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  historyChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 14,
+    paddingLeft: 10,
+    paddingRight: 6,
+    paddingVertical: 5,
+    gap: 6,
+  },
+  historyChipText: {
+    color: COLORS.textPrimary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  historyDelBtn: {
+    paddingHorizontal: 3,
+  },
+  historyDelText: {
+    color: COLORS.textMuted,
+    fontSize: 11,
   },
 });

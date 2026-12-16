@@ -29,6 +29,7 @@ import {
   loadFavorites,
   loadServerConfig,
   loadWatchHistory,
+  removeWatchHistoryEntry,
   saveCoverQualityMode,
   saveCustomCover,
   saveCustomEpisodeLink,
@@ -49,8 +50,55 @@ import { ParsedPlaylistEpisode } from './src/utils/playlistParser';
 
 type TabKey = 'catalog' | 'library' | 'settings';
 
+interface PersistedUiNav {
+  activeTab: TabKey;
+  selectedAnime: AnimeItem | null;
+  detailVisible: boolean;
+  playerVisible: boolean;
+  playingAnime: AnimeItem | null;
+  playingEpisode: number;
+  playingTotalEpisodes: number;
+}
+
+const UI_NAV_STORAGE_KEY = '@aniflow/ui_nav_v1';
+
+function readInitialUiNav(): PersistedUiNav {
+  const fallback: PersistedUiNav = {
+    activeTab: 'catalog',
+    selectedAnime: null,
+    detailVisible: false,
+    playerVisible: false,
+    playingAnime: null,
+    playingEpisode: 1,
+    playingTotalEpisodes: 1,
+  };
+  if (Platform.OS !== 'web' || typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.sessionStorage?.getItem(UI_NAV_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return fallback;
+    const tab: TabKey =
+      parsed.activeTab === 'library' || parsed.activeTab === 'settings'
+        ? parsed.activeTab
+        : 'catalog';
+    return {
+      activeTab: tab,
+      selectedAnime: parsed.selectedAnime || null,
+      detailVisible: Boolean(parsed.detailVisible && parsed.selectedAnime),
+      playerVisible: Boolean(parsed.playerVisible && parsed.playingAnime),
+      playingAnime: parsed.playingAnime || null,
+      playingEpisode: Math.max(1, Number(parsed.playingEpisode || 1)),
+      playingTotalEpisodes: Math.max(1, Number(parsed.playingTotalEpisodes || 1)),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>('catalog');
+  const [initialNav] = useState<PersistedUiNav>(readInitialUiNav);
+  const [activeTab, setActiveTab] = useState<TabKey>(initialNav.activeTab);
 
   const [serverConfig, setServerConfig] = useState<ServerConfig>(DEFAULT_SERVER_CONFIG);
   const [serverHealth, setServerHealth] = useState<ServerHealthResult | null>(null);
@@ -65,15 +113,43 @@ export default function App() {
   const [customLinks, setCustomLinks] = useState<Record<string, EpisodeSource>>({});
 
   // Detail modal state
-  const [selectedAnime, setSelectedAnime] = useState<AnimeItem | null>(null);
-  const [detailVisible, setDetailVisible] = useState<boolean>(false);
+  const [selectedAnime, setSelectedAnime] = useState<AnimeItem | null>(initialNav.selectedAnime);
+  const [detailVisible, setDetailVisible] = useState<boolean>(initialNav.detailVisible);
 
   // Player modal state
-  const [playerVisible, setPlayerVisible] = useState<boolean>(false);
-  const [playingAnime, setPlayingAnime] = useState<AnimeItem | null>(null);
-  const [playingEpisode, setPlayingEpisode] = useState<number>(1);
-  const [playingTotalEpisodes, setPlayingTotalEpisodes] = useState<number>(1);
+  const [playerVisible, setPlayerVisible] = useState<boolean>(initialNav.playerVisible);
+  const [playingAnime, setPlayingAnime] = useState<AnimeItem | null>(initialNav.playingAnime);
+  const [playingEpisode, setPlayingEpisode] = useState<number>(initialNav.playingEpisode);
+  const [playingTotalEpisodes, setPlayingTotalEpisodes] = useState<number>(
+    initialNav.playingTotalEpisodes
+  );
   const [playingSource, setPlayingSource] = useState<EpisodeSource | null>(null);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    try {
+      const payload: PersistedUiNav = {
+        activeTab,
+        selectedAnime,
+        detailVisible,
+        playerVisible,
+        playingAnime,
+        playingEpisode,
+        playingTotalEpisodes,
+      };
+      window.sessionStorage?.setItem(UI_NAV_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [
+    activeTab,
+    selectedAnime,
+    detailVisible,
+    playerVisible,
+    playingAnime,
+    playingEpisode,
+    playingTotalEpisodes,
+  ]);
 
   const refreshServerHealth = useCallback(async (cfg: ServerConfig) => {
     setCheckingServer(true);
@@ -181,6 +257,11 @@ export default function App() {
 
   const handleSaveProgress = useCallback(async (entry: WatchProgress) => {
     const updated = await saveWatchProgressEntry(entry);
+    setWatchHistory(updated);
+  }, []);
+
+  const handleRemoveHistoryEntry = useCallback(async (malId: string) => {
+    const updated = await removeWatchHistoryEntry(malId);
     setWatchHistory(updated);
   }, []);
 
@@ -304,9 +385,11 @@ export default function App() {
           <CatalogScreen
             serverAnimeIds={serverAnimeIds}
             customLinkedAnimeIds={customLinkedAnimeIds}
+            favoriteIds={favoriteIds}
             coverQualityMode={coverQualityMode}
             customCovers={customCovers}
             onChangeCoverQualityMode={handleChangeCoverQualityMode}
+            onToggleFavorite={handleToggleFavorite}
             onSelectAnime={(anime) => {
               setSelectedAnime(anime);
               setDetailVisible(true);
@@ -325,6 +408,8 @@ export default function App() {
               setDetailVisible(true);
             }}
             onResumeHistory={handleResumeFromHistory}
+            onRemoveHistoryEntry={handleRemoveHistoryEntry}
+            onRemoveFavorite={handleToggleFavorite}
           />
         )}
 

@@ -13,6 +13,7 @@ import {
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   Modal,
   Platform,
   Pressable,
@@ -33,6 +34,10 @@ import {
   OpenSubtitleSearchResult,
   searchOpenSubtitles,
 } from '../api/subtitlesClient';
+import {
+  getSubtitleOffsetForAudio,
+  saveSubtitleOffsetForAudio,
+} from '../storage/appStorage';
 import { COLORS, formatTime } from '../theme/colors';
 import {
   AnimeItem,
@@ -48,6 +53,8 @@ import {
   normalizeEmbedUrl,
 } from '../utils/streamUrl';
 import { detectSubtitleFormat, findActiveCues, parseSubtitles } from '../utils/subtitles';
+import { alignSubtitlesToReference } from '../utils/subtitleAutoSync';
+import { findThumbnailCue, parseThumbnailVtt, ThumbnailCue } from '../utils/thumbnails';
 import { EmbedSurface } from './EmbedSurface';
 import { VideoSurface } from './VideoSurface';
 import { EmbeddedAudioTrack, VideoSurfaceHandle } from './VideoSurface.types';
@@ -104,6 +111,15 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const [resumePositionSec, setResumePositionSec] = useState<number>(0);
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [controlsVisible, setControlsVisible] = useState<boolean>(true);
+  const [isSpeed2x, setIsSpeed2x] = useState<boolean>(false);
+  const skipToggleAfterLongPressRef = useRef<boolean>(false);
+  const [doubleTapFeedback, setDoubleTapFeedback] = useState<'left' | 'right' | null>(null);
+  const lastTapRef = useRef<{ time: number; side: 'left' | 'center' | 'right' }>({
+    time: 0,
+    side: 'center',
+  });
+  const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [playerWidth, setPlayerWidth] = useState<number>(360);
   const [seekBarWidth, setSeekBarWidth] = useState<number>(1);
   const [isLandscape, setIsLandscape] = useState<boolean>(false);
 
@@ -151,6 +167,22 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   savedProgressRef.current = savedProgress;
   const initializedEpKeyRef = useRef<string>('');
 
+  // Timeline storyboard thumbnail preview state
+  const [thumbnailCues, setThumbnailCues] = useState<ThumbnailCue[]>([]);
+  const [referenceCues, setReferenceCues] = useState<SubtitleCue[]>([]);
+  const [previewTimeSec, setPreviewTimeSec] = useState<number | null>(null);
+  const [previewPixelX, setPreviewPixelX] = useState<number>(0);
+  const [isDraggingSeek, setIsDraggingSeek] = useState<boolean>(false);
+  const [spriteSizes, setSpriteSizes] = useState<Record<string, { w: number; h: number }>>({});
+  const webDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      webDragCleanupRef.current?.();
+      webDragCleanupRef.current = null;
+    };
+  }, []);
+
   const ensureAutoRussianSubtitles = useCallback(
     async (sourceForEp: EpisodeSource) => {
       if (!anime) return;
@@ -162,28 +194,98 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       autoSubAttemptedRef.current = attemptKey;
 
       try {
+        const refHeaders =
+          Platform.OS === 'web' ? undefined : sourceForEp.headers || streamHeaders;
+        const refPromise: Promise<SubtitleCue[]> = sourceForEp.referenceVttUrl
+          ? fetch(
+              sourceForEp.referenceVttUrl,
+              refHeaders && Object.keys(refHeaders).length > 0
+                ? { headers: refHeaders }
+                : undefined
+            )
+              .then((r) => (r.ok ? r.text() : ''))
+              .then((txt) => (txt ? parseSubtitles(txt) : []))
+              .catch(() => [])
+          : Promise.resolve([]);
+
         const q = anime.titleEn || anime.titleRomaji || anime.titleRu;
-        const found = await searchOpenSubtitles({
-          apiKey: openSubtitlesApiKey,
-          malId: anime.malId,
-          query: q,
-          episode,
-          language: 'ru',
-        });
+        const [found, refCues] = await Promise.all([
+          searchOpenSubtitles({
+            apiKey: openSubtitlesApiKey,
+            malId: anime.malId,
+            query: q,
+            episode,
+            language: 'ru',
+          }),
+          refPromise,
+        ]);
+        if (refCues.length > 0) {
+          setReferenceCues(refCues);
+        }
         if (!found.length) return;
-        const top = found[0];
-        const dl = await downloadOpenSubtitleFile({
-          apiKey: openSubtitlesApiKey,
-          fileId: top.fileId,
-          fileName: top.fileName,
-          directDownloadUrl: top.directDownloadUrl,
+
+        // Download top 3 candidates and pick the one with highest alignment confidence
+        const topCandidates = found.slice(0, 3);
+        const downloaded = await Promise.allSettled(
+          topCandidates.map(async (cand) => {
+            const dl = await downloadOpenSubtitleFile({
+              apiKey: openSubtitlesApiKey,
+              fileId: cand.fileId,
+              fileName: cand.fileName,
+              directDownloadUrl: cand.directDownloadUrl,
+            });
+            const rawCues = parseSubtitles(dl.rawContent);
+            const syncRes =
+              refCues.length >= 15
+                ? alignSubtitlesToReference(rawCues, refCues)
+                : {
+                    cues: rawCues,
+                    primaryOffsetSec: 0,
+                    secondHalfOffsetSec: 0,
+                    score: 0,
+                    matchedCount: 0,
+                    applied: false,
+                  };
+            return { cand, dl, syncRes };
+          })
+        );
+
+        const fulfilled = downloaded
+          .filter(
+            (r): r is PromiseFulfilledResult<{
+              cand: OpenSubtitleSearchResult;
+              dl: { fileName: string; rawContent: string };
+              syncRes: ReturnType<typeof alignSubtitlesToReference>;
+            }> => r.status === 'fulfilled' && r.value.syncRes.cues.length > 0
+          )
+          .map((r) => r.value);
+
+        if (!fulfilled.length) return;
+
+        fulfilled.sort((a, b) => {
+          if (a.syncRes.applied !== b.syncRes.applied) {
+            return a.syncRes.applied ? -1 : 1;
+          }
+          if (Math.abs(b.syncRes.score - a.syncRes.score) > 5) {
+            return b.syncRes.score - a.syncRes.score;
+          }
+          return b.syncRes.matchedCount - a.syncRes.matchedCount;
         });
+
+        const best = fulfilled[0];
+        const off = best.syncRes.primaryOffsetSec;
+        const offTag =
+          best.syncRes.applied && Math.abs(off) >= 0.2
+            ? ` ${off > 0 ? '+' : ''}${off.toFixed(1)}с`
+            : '';
+
         const autoTrack: SubtitleTrack = {
-          id: `os-auto-${top.fileId}`,
+          id: `os-auto-${best.cand.fileId}`,
           lang: 'ru',
-          label: 'Русские (автосинхрон)',
-          format: top.formatHint || detectSubtitleFormat(top.fileName),
-          rawContent: dl.rawContent,
+          label: `Русские (автосинхрон${offTag})`,
+          format: best.cand.formatHint || detectSubtitleFormat(best.cand.fileName),
+          rawContent: best.dl.rawContent,
+          alignedCues: best.syncRes.applied ? best.syncRes.cues : undefined,
         };
         const updated: EpisodeSource = {
           ...sourceForEp,
@@ -194,11 +296,14 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         setSubtitleTracks(updated.subtitles);
         setSelectedSubId(autoTrack.id);
         setSubtitlesEnabled(true);
+        if (best.syncRes.applied) {
+          setSubtitleOffsetSec(0);
+        }
       } catch {
         // Ignore silent background subtitle lookup errors
       }
     },
-    [anime, episode, openSubtitlesApiKey]
+    [anime, episode, openSubtitlesApiKey, streamHeaders]
   );
 
   const startAnikotoAutoSniff = useCallback(async () => {
@@ -327,12 +432,22 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     const startOffset = sp ? sp.subtitleOffsetSec || 0 : 0;
 
     lastSavedSecRef.current = startPos;
+    setPreviewTimeSec(null);
+    setIsDraggingSeek(false);
     setSelectedAudio(startAudio);
     setResumePositionSec(startPos);
     setCurrentTimeSec(startPos);
     setDurationSec(0);
     setSubtitleOffsetSec(startOffset);
     setPlaying(true);
+
+    if (anime) {
+      getSubtitleOffsetForAudio(anime.malId, startAudio).then((savedAudioOffset) => {
+        if (savedAudioOffset !== null) {
+          setSubtitleOffsetSec(savedAudioOffset);
+        }
+      });
+    }
 
     const subs = effectiveInitial?.subtitles || [];
     setSubtitleTracks(subs);
@@ -351,7 +466,11 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   }, [visible, anime?.malId, episode, initialSource, startAnikotoAutoSniff]);
 
   useEffect(() => {
-    if (!visible && isLandscape && Platform.OS !== 'web') {
+    if (visible && Platform.OS !== 'web') {
+      ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE)
+        .then(() => setIsLandscape(true))
+        .catch(() => {});
+    } else if (!visible && isLandscape && Platform.OS !== 'web') {
       ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
       setIsLandscape(false);
     }
@@ -417,6 +536,65 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
   const isEmbedMode = currentStreamKind === 'youtube' || currentStreamKind === 'embed';
 
+  // Load & parse storyboard thumbnails.vtt for seek preview
+  useEffect(() => {
+    let cancelled = false;
+    const thumbUrl = activeSource?.thumbnailsVttUrl;
+    if (!thumbUrl) {
+      setThumbnailCues([]);
+      return;
+    }
+    const headers =
+      Platform.OS === 'web'
+        ? undefined
+        : activeSource?.headers || effectiveStreamHeaders;
+    fetch(thumbUrl, headers && Object.keys(headers).length > 0 ? { headers } : undefined)
+      .then((res) => (res.ok ? res.text() : ''))
+      .then((text) => {
+        if (cancelled || !text) return;
+        setThumbnailCues(parseThumbnailVtt(text, thumbUrl));
+      })
+      .catch(() => {
+        if (!cancelled) setThumbnailCues([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSource?.thumbnailsVttUrl, activeSource?.headers, effectiveStreamHeaders]);
+
+  // Load & parse reference stream VTT for automatic speech-timing subtitle alignment
+  useEffect(() => {
+    let cancelled = false;
+    const refUrl =
+      activeSource?.referenceVttUrlByAudio?.[selectedAudio] || activeSource?.referenceVttUrl;
+    if (!refUrl) {
+      setReferenceCues([]);
+      return;
+    }
+    const headers =
+      Platform.OS === 'web'
+        ? undefined
+        : activeSource?.headers || effectiveStreamHeaders;
+    fetch(refUrl, headers && Object.keys(headers).length > 0 ? { headers } : undefined)
+      .then((res) => (res.ok ? res.text() : ''))
+      .then((text) => {
+        if (cancelled || !text) return;
+        setReferenceCues(parseSubtitles(text));
+      })
+      .catch(() => {
+        if (!cancelled) setReferenceCues([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeSource?.referenceVttUrlByAudio,
+    activeSource?.referenceVttUrl,
+    selectedAudio,
+    activeSource?.headers,
+    effectiveStreamHeaders,
+  ]);
+
   // Load & parse active subtitle track
   useEffect(() => {
     let cancelled = false;
@@ -429,6 +607,14 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       const track = subtitleTracks.find((t) => t.id === selectedSubId);
       if (!track) {
         setParsedCues([]);
+        return;
+      }
+
+      if (track.alignedCues && track.alignedCues.length > 0) {
+        setParsedCues(track.alignedCues);
+        setSubLoadStatus(
+          `Автосинхрон активен • Фраз: ${track.alignedCues.length} (${track.format.toUpperCase()})`
+        );
         return;
       }
 
@@ -450,11 +636,28 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           rawText = await res.text();
         }
         if (cancelled) return;
-        const cues = parseSubtitles(rawText);
-        setParsedCues(cues);
+        const rawCues = parseSubtitles(rawText);
+
+        if (!track.isStreamNative && referenceCues.length >= 15 && rawCues.length >= 15) {
+          const syncRes = alignSubtitlesToReference(rawCues, referenceCues);
+          if (syncRes.applied) {
+            setParsedCues(syncRes.cues);
+            const off = syncRes.primaryOffsetSec;
+            const splitInfo =
+              Math.abs(syncRes.secondHalfOffsetSec - off) >= 0.45
+                ? ` / ${syncRes.secondHalfOffsetSec > 0 ? '+' : ''}${syncRes.secondHalfOffsetSec.toFixed(1)}с`
+                : '';
+            setSubLoadStatus(
+              `Автосинхрон (${selectedAudio}): ${off > 0 ? '+' : ''}${off.toFixed(1)}с${splitInfo} • Фраз: ${syncRes.cues.length}`
+            );
+            return;
+          }
+        }
+
+        setParsedCues(rawCues);
         setSubLoadStatus(
-          cues.length > 0
-            ? `Загружено фраз: ${cues.length} (${track.format.toUpperCase()})`
+          rawCues.length > 0
+            ? `Загружено фраз: ${rawCues.length} (${track.format.toUpperCase()})`
             : 'Файл субтитров пуст или не распознан'
         );
       } catch (err: any) {
@@ -470,6 +673,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   }, [
     selectedSubId,
     subtitleTracks,
+    referenceCues,
     activeSource?.isDemo,
     activeSource?.headers,
     currentVariant?.headers,
@@ -502,7 +706,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const handleProgress = useCallback(
     (posSec: number, durSec: number) => {
       setCurrentTimeSec(posSec);
-      if (durSec > 0) setDurationSec(durSec);
+      if (durSec > 0) {
+        setDurationSec(durSec);
+        setPlayerError((prev) => (prev ? null : prev));
+      }
       if (Math.abs(posSec - lastSavedSecRef.current) >= 5) {
         lastSavedSecRef.current = posSec;
         persistCurrentProgress(posSec, durSec, selectedAudio, subtitleOffsetSec);
@@ -525,7 +732,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     onClose();
   };
 
-  const handleSwitchAudio = (nextAudio: string) => {
+  const handleSwitchAudio = async (nextAudio: string) => {
     if (nextAudio === selectedAudio) return;
     const nowPos = isEmbedMode
       ? currentTimeSec
@@ -533,7 +740,12 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setResumePositionSec(nowPos);
     setPlayerError(null);
     setSelectedAudio(nextAudio);
-    persistCurrentProgress(nowPos, durationSec, nextAudio, subtitleOffsetSec);
+    const savedNextOffset = anime
+      ? await getSubtitleOffsetForAudio(anime.malId, nextAudio)
+      : null;
+    const nextOffset = savedNextOffset !== null ? savedNextOffset : 0;
+    setSubtitleOffsetSec(nextOffset);
+    persistCurrentProgress(nowPos, durationSec, nextAudio, nextOffset);
   };
 
   const handleSwitchQuality = (nextQuality: string) => {
@@ -547,6 +759,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const handleAdjustSubtitleOffset = (delta: number, reset?: boolean) => {
     const next = reset ? 0 : Number((subtitleOffsetSec + delta).toFixed(1));
     setSubtitleOffsetSec(next);
+    if (anime) {
+      saveSubtitleOffsetForAudio(anime.malId, selectedAudio, next).catch(() => {});
+    }
     persistCurrentProgress(currentTimeSec, durationSec, selectedAudio, next);
   };
 
@@ -875,7 +1090,57 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   if (!visible || !anime) return null;
 
   const progressRatio =
-    durationSec > 0 ? Math.min(1, Math.max(0, currentTimeSec / durationSec)) : 0;
+    durationSec > 0
+      ? Math.min(
+          1,
+          Math.max(
+            0,
+            (isDraggingSeek && previewTimeSec !== null ? previewTimeSec : currentTimeSec) /
+              durationSec
+          )
+        )
+      : 0;
+
+  const activePreviewCue =
+    previewTimeSec !== null ? findThumbnailCue(thumbnailCues, previewTimeSec) : null;
+
+  const computeSeekPosition = (e: any) => {
+    const ne = e?.nativeEvent || {};
+    const targetEl = e?.currentTarget;
+    let locX = ne?.locationX;
+    let width = seekBarWidth;
+
+    const clientX =
+      typeof ne?.clientX === 'number'
+        ? ne.clientX
+        : typeof ne?.touches?.[0]?.clientX === 'number'
+          ? ne.touches[0].clientX
+          : typeof ne?.changedTouches?.[0]?.clientX === 'number'
+            ? ne.changedTouches[0].clientX
+            : null;
+
+    if (typeof targetEl?.getBoundingClientRect === 'function' && clientX !== null) {
+      const rect = targetEl.getBoundingClientRect();
+      locX = clientX - rect.left;
+      if (rect.width > 0) width = rect.width;
+    } else if (typeof locX !== 'number') {
+      locX = ne?.offsetX ?? 0;
+    }
+
+    const safeW = Math.max(1, width);
+    const clampedX = Math.min(safeW, Math.max(0, locX || 0));
+    const ratio = clampedX / safeW;
+    return { ratio, clampedX, width: safeW };
+  };
+
+  const commitSeekAtRatio = (ratio: number) => {
+    if (durationSec <= 0) return;
+    const target = Math.min(durationSec, Math.max(0, ratio * durationSec));
+    videoRef.current?.seekTo(target);
+    setCurrentTimeSec(target);
+    lastSavedSecRef.current = target;
+    persistCurrentProgress(target, durationSec, selectedAudio, subtitleOffsetSec);
+  };
 
   const renderActionPills = () => (
     <ScrollView
@@ -963,6 +1228,15 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       <TouchableOpacity style={styles.pill} onPress={startAnikotoAutoSniff}>
         <Text style={styles.pillText}>🔍 Найти поток</Text>
       </TouchableOpacity>
+
+      {!isEmbedMode && currentStreamUri ? (
+        <TouchableOpacity
+          style={[styles.pill, styles.pillSkip90]}
+          onPress={() => handleSeekBy(90)}
+        >
+          <Text style={[styles.pillText, styles.pillSkip90Text]}>⏩ +90с Опенинг</Text>
+        </TouchableOpacity>
+      ) : null}
     </ScrollView>
   );
 
@@ -1016,6 +1290,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     <Modal
       visible={visible}
       animationType="fade"
+      statusBarTranslucent
       supportedOrientations={['portrait', 'landscape']}
       onRequestClose={handleClose}
     >
@@ -1046,12 +1321,69 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         ) : (
           <Pressable
             style={styles.videoWrapper}
-            onPress={() => {
+            onLayout={(e) => setPlayerWidth(Math.max(1, e.nativeEvent.layout.width))}
+            delayLongPress={250}
+            onLongPress={() => {
+              if (currentStreamUri && !isEmbedMode) {
+                if (singleTapTimerRef.current) {
+                  clearTimeout(singleTapTimerRef.current);
+                  singleTapTimerRef.current = null;
+                }
+                skipToggleAfterLongPressRef.current = true;
+                setIsSpeed2x(true);
+              }
+            }}
+            onPressOut={() => {
+              if (isSpeed2x) {
+                setIsSpeed2x(false);
+              }
+            }}
+            onPress={(e) => {
+              if (skipToggleAfterLongPressRef.current) {
+                skipToggleAfterLongPressRef.current = false;
+                return;
+              }
               if (activeDrawer !== 'none') {
                 setActiveDrawer('none');
-              } else {
-                setControlsVisible((v) => !v);
+                return;
               }
+
+              const ne = e.nativeEvent as any;
+              const locX = typeof ne?.locationX === 'number' ? ne.locationX : playerWidth / 2;
+              const side: 'left' | 'center' | 'right' =
+                locX < playerWidth * 0.36
+                  ? 'left'
+                  : locX > playerWidth * 0.64
+                    ? 'right'
+                    : 'center';
+
+              const now = Date.now();
+              if (
+                currentStreamUri &&
+                !isEmbedMode &&
+                side !== 'center' &&
+                lastTapRef.current.side === side &&
+                now - lastTapRef.current.time < 280
+              ) {
+                if (singleTapTimerRef.current) {
+                  clearTimeout(singleTapTimerRef.current);
+                  singleTapTimerRef.current = null;
+                }
+                lastTapRef.current = { time: 0, side: 'center' };
+                handleSeekBy(side === 'left' ? -10 : 10);
+                setDoubleTapFeedback(side);
+                setTimeout(() => setDoubleTapFeedback(null), 550);
+                return;
+              }
+
+              lastTapRef.current = { time: now, side };
+              if (singleTapTimerRef.current) {
+                clearTimeout(singleTapTimerRef.current);
+              }
+              singleTapTimerRef.current = setTimeout(() => {
+                singleTapTimerRef.current = null;
+                setControlsVisible((v) => !v);
+              }, 240);
             }}
           >
             {currentStreamUri ? (
@@ -1060,12 +1392,13 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 uri={currentStreamUri}
                 headers={effectiveStreamHeaders}
                 playing={playing}
-                playbackRate={1}
+                playbackRate={isSpeed2x ? 2 : 1}
                 initialPositionSec={resumePositionSec}
                 onProgress={handleProgress}
                 onReady={(dur, embedded) => {
                   if (dur > 0) setDurationSec(dur);
                   setEmbeddedAudioTracks(embedded);
+                  setPlayerError((prev) => (prev ? null : prev));
                 }}
                 onBufferingChange={setBuffering}
                 onEnded={() => setPlaying(false)}
@@ -1097,6 +1430,26 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                     {activeSubtitleText}
                   </Text>
                 </View>
+              </View>
+            ) : null}
+
+            {isSpeed2x ? (
+              <View pointerEvents="none" style={styles.speed2xBadge}>
+                <Text style={styles.speed2xText}>⏩ 2x</Text>
+              </View>
+            ) : null}
+
+            {doubleTapFeedback ? (
+              <View
+                pointerEvents="none"
+                style={[
+                  styles.doubleTapBadge,
+                  doubleTapFeedback === 'left' ? { left: 28 } : { right: 28 },
+                ]}
+              >
+                <Text style={styles.doubleTapText}>
+                  {doubleTapFeedback === 'left' ? '⏪ -10с' : '+10с ⏩'}
+                </Text>
               </View>
             ) : null}
 
@@ -1156,45 +1509,175 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 )}
 
                 <View style={styles.bottomBar}>
+                  {currentStreamUri && isDraggingSeek && previewTimeSec !== null && durationSec > 0 ? (
+                    (() => {
+                      const previewW = activePreviewCue ? activePreviewCue.w : 92;
+                      const previewH = activePreviewCue ? activePreviewCue.h : 0;
+                      const trackCenterX = 52 + previewPixelX;
+                      const maxLeft = Math.max(8, 52 + seekBarWidth - previewW);
+                      const leftPos = Math.min(maxLeft, Math.max(8, trackCenterX - previewW / 2));
+                      return (
+                        <View
+                          pointerEvents="none"
+                          style={[styles.seekPreviewPopup, { left: leftPos }]}
+                        >
+                          {activePreviewCue ? (
+                            Platform.OS === 'web' ? (
+                              React.createElement('div', {
+                                style: {
+                                  width: `${previewW}px`,
+                                  height: `${previewH}px`,
+                                  backgroundImage: `url("${activePreviewCue.spriteUrl}")`,
+                                  backgroundPosition: `-${activePreviewCue.x}px -${activePreviewCue.y}px`,
+                                  backgroundRepeat: 'no-repeat',
+                                  backgroundColor: '#0B0D14',
+                                },
+                              })
+                            ) : (
+                              <View
+                                style={{
+                                  width: previewW,
+                                  height: previewH,
+                                  overflow: 'hidden',
+                                  backgroundColor: '#0B0D14',
+                                }}
+                              >
+                                <Image
+                                  source={{
+                                    uri: activePreviewCue.spriteUrl,
+                                    headers: effectiveStreamHeaders,
+                                  }}
+                                  onLoad={(ev) => {
+                                    const src = ev.nativeEvent?.source;
+                                    if (src?.width && src?.height) {
+                                      setSpriteSizes((prev) =>
+                                        prev[activePreviewCue.spriteUrl]?.w === src.width
+                                          ? prev
+                                          : {
+                                              ...prev,
+                                              [activePreviewCue.spriteUrl]: {
+                                                w: src.width,
+                                                h: src.height,
+                                              },
+                                            }
+                                      );
+                                    }
+                                  }}
+                                  style={{
+                                    position: 'absolute',
+                                    left: -activePreviewCue.x,
+                                    top: -activePreviewCue.y,
+                                    width:
+                                      spriteSizes[activePreviewCue.spriteUrl]?.w ||
+                                      activePreviewCue.w * 10,
+                                    height:
+                                      spriteSizes[activePreviewCue.spriteUrl]?.h ||
+                                      activePreviewCue.h * 10,
+                                  }}
+                                />
+                              </View>
+                            )
+                          ) : null}
+                          <View style={styles.seekPreviewTimeBadge}>
+                            <Text style={styles.seekPreviewTimeText}>
+                              {formatTime(previewTimeSec)}
+                            </Text>
+                          </View>
+                        </View>
+                      );
+                    })()
+                  ) : null}
+
                   {currentStreamUri ? (
                     <View style={styles.timelineRow}>
                       <Text style={styles.timeLabel}>{formatTime(currentTimeSec)}</Text>
-                      <Pressable
+                      <View
                         style={styles.seekTrackHitbox}
                         onLayout={(e) =>
                           setSeekBarWidth(Math.max(1, e.nativeEvent.layout.width))
                         }
-                        onPress={(e) => {
+                        onStartShouldSetResponder={() => true}
+                        onMoveShouldSetResponder={() => true}
+                        onResponderGrant={(e) => {
                           e.stopPropagation?.();
                           if (durationSec <= 0) return;
-                          const ne = e.nativeEvent as any;
-                          const targetEl = e.currentTarget as any;
-                          let locX = ne?.locationX;
-                          let width = seekBarWidth;
-                          if (
-                            typeof targetEl?.getBoundingClientRect === 'function' &&
-                            typeof ne?.clientX === 'number'
-                          ) {
-                            const rect = targetEl.getBoundingClientRect();
-                            locX = ne.clientX - rect.left;
-                            if (rect.width > 0) width = rect.width;
-                          } else if (typeof locX !== 'number') {
-                            locX = ne?.offsetX ?? 0;
-                          }
-                          const ratio = Math.min(1, Math.max(0, (locX || 0) / Math.max(1, width)));
-                          const target = ratio * durationSec;
-                          videoRef.current?.seekTo(target);
-                          setCurrentTimeSec(target);
-                          lastSavedSecRef.current = target;
-                          persistCurrentProgress(target, durationSec, selectedAudio, subtitleOffsetSec);
+                          const { ratio, clampedX } = computeSeekPosition(e);
+                          setIsDraggingSeek(true);
+                          setPreviewPixelX(clampedX);
+                          setPreviewTimeSec(ratio * durationSec);
                         }}
+                        onResponderMove={(e) => {
+                          e.stopPropagation?.();
+                          if (durationSec <= 0) return;
+                          const { ratio, clampedX } = computeSeekPosition(e);
+                          setPreviewPixelX(clampedX);
+                          setPreviewTimeSec(ratio * durationSec);
+                        }}
+                        onResponderRelease={(e) => {
+                          e.stopPropagation?.();
+                          if (durationSec > 0) {
+                            const { ratio } = computeSeekPosition(e);
+                            commitSeekAtRatio(ratio);
+                          }
+                          setIsDraggingSeek(false);
+                          setPreviewTimeSec(null);
+                        }}
+                        onResponderTerminate={() => {
+                          setIsDraggingSeek(false);
+                          setPreviewTimeSec(null);
+                        }}
+                        {...(Platform.OS === 'web'
+                          ? ({
+                              onMouseDown: (e: any) => {
+                                e.stopPropagation?.();
+                                if (durationSec <= 0) return;
+                                webDragCleanupRef.current?.();
+                                const targetEl = e.currentTarget as any;
+                                const rect = targetEl?.getBoundingClientRect?.();
+                                if (!rect || rect.width <= 0) return;
+
+                                const computeAtClientX = (cx: number) => {
+                                  const clampedX = Math.min(rect.width, Math.max(0, cx - rect.left));
+                                  const ratio = clampedX / Math.max(1, rect.width);
+                                  return { clampedX, ratio };
+                                };
+
+                                const startPos = computeAtClientX(e.clientX ?? e.nativeEvent?.clientX ?? rect.left);
+                                setIsDraggingSeek(true);
+                                setPreviewPixelX(startPos.clampedX);
+                                setPreviewTimeSec(startPos.ratio * durationSec);
+
+                                const onWinMove = (ev: MouseEvent) => {
+                                  const pos = computeAtClientX(ev.clientX);
+                                  setPreviewPixelX(pos.clampedX);
+                                  setPreviewTimeSec(pos.ratio * durationSec);
+                                };
+                                const cleanup = () => {
+                                  window.removeEventListener('mousemove', onWinMove);
+                                  window.removeEventListener('mouseup', onWinUp);
+                                  webDragCleanupRef.current = null;
+                                };
+                                const onWinUp = (ev: MouseEvent) => {
+                                  cleanup();
+                                  const pos = computeAtClientX(ev.clientX);
+                                  commitSeekAtRatio(pos.ratio);
+                                  setIsDraggingSeek(false);
+                                  setPreviewTimeSec(null);
+                                };
+
+                                webDragCleanupRef.current = cleanup;
+                                window.addEventListener('mousemove', onWinMove);
+                                window.addEventListener('mouseup', onWinUp);
+                              },
+                            } as any)
+                          : {})}
                       >
                         <View pointerEvents="none" style={styles.seekTrackBg}>
                           <View
                             style={[styles.seekTrackFill, { width: `${progressRatio * 100}%` }]}
                           />
                         </View>
-                      </Pressable>
+                      </View>
                       <Text style={styles.timeLabel}>{formatTime(durationSec)}</Text>
                     </View>
                   ) : null}
@@ -1775,6 +2258,52 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
   },
+  skip90Circle: {
+    backgroundColor: 'rgba(139, 92, 246, 0.35)',
+    borderColor: COLORS.accent,
+  },
+  speed2xBadge: {
+    position: 'absolute',
+    top: Platform.OS === 'ios' ? 92 : 66,
+    alignSelf: 'center',
+    backgroundColor: 'rgba(139, 92, 246, 0.92)',
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 16,
+    zIndex: 45,
+  },
+  speed2xText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  doubleTapBadge: {
+    position: 'absolute',
+    top: '44%',
+    backgroundColor: 'rgba(15, 23, 42, 0.85)',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.2)',
+    zIndex: 45,
+  },
+  doubleTapText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  pillSkip90: {
+    backgroundColor: 'rgba(139, 92, 246, 0.28)',
+    borderColor: COLORS.accent,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+  },
+  pillSkip90Text: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '800',
+  },
   playCircle: {
     width: 68,
     height: 68,
@@ -1819,6 +2348,30 @@ const styles = StyleSheet.create({
   seekTrackFill: {
     height: '100%',
     backgroundColor: COLORS.accent,
+  },
+  seekPreviewPopup: {
+    position: 'absolute',
+    bottom: 92,
+    borderRadius: 8,
+    overflow: 'hidden',
+    borderWidth: 1.5,
+    borderColor: COLORS.accent,
+    backgroundColor: '#0B0D14',
+    alignItems: 'center',
+    zIndex: 45,
+  },
+  seekPreviewTimeBadge: {
+    width: '100%',
+    backgroundColor: 'rgba(11, 13, 20, 0.92)',
+    paddingVertical: 3,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+  },
+  seekPreviewTimeText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   pillsRow: {
     flexDirection: 'row',

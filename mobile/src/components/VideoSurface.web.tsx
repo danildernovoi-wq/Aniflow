@@ -55,6 +55,8 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
   ) => {
     const videoRef = useRef<any>(null);
     const pendingInitialSeekRef = useRef<number>(initialPositionSec);
+    const usingHlsJsRef = useRef<boolean>(false);
+    const mediaRecoveredRef = useRef<boolean>(false);
 
     useEffect(() => {
       pendingInitialSeekRef.current = initialPositionSec;
@@ -83,8 +85,10 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
       if (!el || !uri) return;
       let hlsInstance: any = null;
       let cancelled = false;
+      mediaRecoveredRef.current = false;
 
       if (isHlsStreamUri(uri) && !el.canPlayType('application/vnd.apple.mpegurl')) {
+        usingHlsJsRef.current = true;
         loadHlsJs().then((Hls) => {
           if (cancelled || !videoRef.current) return;
           if (Hls && Hls.isSupported()) {
@@ -93,22 +97,37 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
             hlsInstance.attachMedia(el);
             hlsInstance.on(Hls.Events.ERROR, (_ev: any, data: any) => {
               if (data?.fatal) {
+                if (
+                  data.type === Hls.ErrorTypes.MEDIA_ERROR &&
+                  !mediaRecoveredRef.current
+                ) {
+                  mediaRecoveredRef.current = true;
+                  hlsInstance.recoverMediaError();
+                  return;
+                }
                 onBufferingChange?.(false);
                 onError('Ошибка загрузки HLS-потока (.m3u8).');
               }
             });
           } else {
+            usingHlsJsRef.current = false;
             el.src = uri;
           }
         });
       } else {
+        usingHlsJsRef.current = false;
         el.src = uri;
       }
 
       return () => {
         cancelled = true;
-        if (hlsInstance && typeof hlsInstance.destroy === 'function') {
-          hlsInstance.destroy();
+        if (hlsInstance) {
+          try {
+            hlsInstance.detachMedia();
+          } catch {}
+          if (typeof hlsInstance.destroy === 'function') {
+            hlsInstance.destroy();
+          }
         }
       };
     }, [uri]);
@@ -160,6 +179,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
           onCanPlay: () => onBufferingChange?.(false),
           onEnded,
           onError: () => {
+            if (usingHlsJsRef.current) return;
             onBufferingChange?.(false);
             onError('Не удалось воспроизвести видеопоток. Проверьте URL или формат (.mp4 / .m3u8).');
           },

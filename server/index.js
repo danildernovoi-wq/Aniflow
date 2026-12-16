@@ -423,19 +423,33 @@ async function resolveAnikotoTrackNode(linkIds, type, epUrl, serverBaseUrl) {
       const signedUrl = buildMegaPlaySignedUrlNode(rawFileUrl, type, 7200);
       const ref = `${embedOrigin}/`;
       const ruSubs = [];
+      let thumbnailsVttUrl;
+      let referenceVttUrl;
+      let fallbackRefVttUrl;
       for (let i = 0; i < (Array.isArray(gs.tracks) ? gs.tracks.length : 0); i++) {
         const t = gs.tracks[i];
-        if (!t || t.kind === 'thumbnails' || typeof t.file !== 'string') continue;
-        if (!/(\b|[_-])ru(\b|[_-])|rus|russian/i.test(`${t.label || ''} ${t.file}`)) continue;
+        if (!t || typeof t.file !== 'string') continue;
+        if (t.kind === 'thumbnails') {
+          if (!thumbnailsVttUrl) thumbnailsVttUrl = buildProxyUrlNode(serverBaseUrl, t.file, ref);
+          continue;
+        }
+        const desc = `${t.label || ''} ${t.file}`;
+        if (!fallbackRefVttUrl) fallbackRefVttUrl = t.file;
+        if (/eng|english/i.test(desc) || t.default) {
+          if (!referenceVttUrl) referenceVttUrl = t.file;
+        }
+        if (!/(\b|[_-])ru(\b|[_-])|rus|russian/i.test(desc)) continue;
         ruSubs.push({
           id: `anikoto-ru-${type}-${i}`,
           lang: 'ru',
           label: 'Русские (Anikoto)',
           format: 'vtt',
           url: buildProxyUrlNode(serverBaseUrl, t.file, ref),
+          isStreamNative: true,
         });
       }
 
+      const chosenRef = referenceVttUrl || fallbackRefVttUrl;
       return {
         variant: {
           quality: '1080p',
@@ -443,6 +457,8 @@ async function resolveAnikotoTrackNode(linkIds, type, epUrl, serverBaseUrl) {
           type: 'hls',
         },
         ruSubs,
+        thumbnailsVttUrl,
+        referenceVttUrl: chosenRef ? buildProxyUrlNode(serverBaseUrl, chosenRef, ref) : undefined,
       };
     } catch {
       // Try next mirror
@@ -523,11 +539,41 @@ async function handleProxyRequest(req, res, parsedUrl, serverBaseUrl) {
     return;
   }
 
+  const isVtt = /\.vtt(\?|$)/i.test(targetUrl);
+  if (isVtt && upRes.ok) {
+    const vttText = await upRes.text();
+    res.off('close', onClientClose);
+    const rewrittenVtt = vttText.includes('#xywh=')
+      ? vttText
+          .split(/\r?\n/)
+          .map((line) => {
+            const m = line.match(/^([^#\r\n]+)(#xywh=\d+,\d+,\d+,\d+.*)$/i);
+            if (!m) return line;
+            const absImg = new URL(m[1].trim(), targetUrl).href;
+            return `${buildProxyUrlNode(serverBaseUrl, absImg, referer)}${m[2]}`;
+          })
+          .join('\n')
+      : vttText;
+
+    if (!res.writableEnded) {
+      res.writeHead(200, {
+        'Content-Type': 'text/vtt; charset=utf-8',
+        'Content-Length': Buffer.byteLength(rewrittenVtt, 'utf8'),
+        'Cache-Control': 'public, max-age=3600',
+      });
+      res.end(rewrittenVtt);
+    }
+    return;
+  }
+
   const outHeaders = {};
-  if (/\.vtt(\?|$)/i.test(targetUrl)) {
+  if (isVtt) {
     outHeaders['Content-Type'] = 'text/vtt; charset=utf-8';
   } else if (contentType) {
     outHeaders['Content-Type'] = contentType;
+  }
+  if (/\.(webp|jpg|jpeg|png)(\?|$)/i.test(targetUrl) && !/seg-/i.test(targetUrl)) {
+    outHeaders['Cache-Control'] = 'public, max-age=3600';
   }
   const contentLength = upRes.headers.get('content-length');
   if (contentLength) outHeaders['Content-Length'] = contentLength;
@@ -646,12 +692,21 @@ async function handleAnikotoResolve(res, parsedUrl, serverBaseUrl) {
     (s, idx, arr) => arr.findIndex((x) => x.url === s.url) === idx
   );
 
+  const referenceVttUrlByAudio = {};
+  if (subRes && subRes.referenceVttUrl) referenceVttUrlByAudio.JP = subRes.referenceVttUrl;
+  if (dubRes && dubRes.referenceVttUrl) referenceVttUrlByAudio.EN = dubRes.referenceVttUrl;
+
   sendJson(res, 200, {
     malId: malId || 'anikoto',
     episode,
     title: `${titleRu || titleEn || 'Anime'} — Серия ${episode}`,
     tracks,
     subtitles,
+    thumbnailsVttUrl:
+      (subRes && subRes.thumbnailsVttUrl) || (dubRes && dubRes.thumbnailsVttUrl) || undefined,
+    referenceVttUrl:
+      (subRes && subRes.referenceVttUrl) || (dubRes && dubRes.referenceVttUrl) || undefined,
+    referenceVttUrlByAudio,
     sourceLabel: 'Anikoto Direct',
   });
 }

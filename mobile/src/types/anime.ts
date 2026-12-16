@@ -49,6 +49,8 @@ export interface SubtitleTrack {
   url?: string;
   rawContent?: string;
   headers?: Record<string, string>;
+  isStreamNative?: boolean;
+  alignedCues?: SubtitleCue[];
 }
 
 export interface EpisodeSource {
@@ -57,6 +59,9 @@ export interface EpisodeSource {
   title?: string;
   tracks: Record<string, VideoStreamVariant[]>;
   subtitles: SubtitleTrack[];
+  thumbnailsVttUrl?: string;
+  referenceVttUrl?: string;
+  referenceVttUrlByAudio?: Record<string, string>;
   headers?: Record<string, string>;
   isDemo?: boolean;
   sourceLabel?: string;
