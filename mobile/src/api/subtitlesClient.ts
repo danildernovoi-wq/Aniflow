@@ -5,6 +5,8 @@ const OPENSUBTITLES_API_BASE = 'https://api.opensubtitles.com/api/v1';
 const OPENSUBTITLES_REST_ORG = 'https://rest.opensubtitles.org/search';
 const ARM_API_BASE = 'https://arm.haglund.dev/api/v2/ids';
 
+export type SubtitleProvider = 'opensubtitles' | 'subdl' | 'animetosho' | 'fansubs';
+
 export interface OpenSubtitleSearchResult {
   id: string;
   fileId: number;
@@ -14,6 +16,7 @@ export interface OpenSubtitleSearchResult {
   downloadCount: number;
   directDownloadUrl?: string;
   formatHint?: 'srt' | 'ass' | 'vtt';
+  provider?: SubtitleProvider;
 }
 
 export interface DownloadedSubtitleFile {
@@ -76,23 +79,19 @@ async function fetchRestOpenSubtitlesOrg(path: string): Promise<any[]> {
   }
 }
 
-/**
- * Key-free Russian subtitle search using MAL -> IMDb/Season mapping (arm.haglund.dev)
- * and public OpenSubtitles REST (.org), ranked for 1:1 WEB-DL sync.
- */
-export async function searchFreeRussianSubtitles(params: {
-  malId?: string;
-  query: string;
-  episode: number;
-}): Promise<OpenSubtitleSearchResult[]> {
+export async function resolveArmMetadata(malId?: string): Promise<{
+  imdbNum: string;
+  season: number;
+  isMovie: boolean;
+}> {
   let imdbNum = '';
   let season = 1;
   let isMovie = false;
 
-  if (params.malId) {
+  if (malId) {
     try {
       const armRes = await fetch(
-        `${ARM_API_BASE}?source=myanimelist&id=${encodeURIComponent(params.malId)}`
+        `${ARM_API_BASE}?source=myanimelist&id=${encodeURIComponent(malId)}`
       );
       if (armRes.ok) {
         const arm = await armRes.json();
@@ -104,6 +103,22 @@ export async function searchFreeRussianSubtitles(params: {
       // Fallback to query search below
     }
   }
+
+  return { imdbNum, season, isMovie };
+}
+
+/**
+ * Key-free Russian subtitle search using MAL -> IMDb/Season mapping (arm.haglund.dev)
+ * and public OpenSubtitles REST (.org), ranked for 1:1 WEB-DL sync.
+ */
+export async function searchFreeRussianSubtitles(params: {
+  malId?: string;
+  query: string;
+  episode: number;
+  armMeta?: { imdbNum: string; season: number; isMovie: boolean };
+}): Promise<OpenSubtitleSearchResult[]> {
+  const { imdbNum, season, isMovie } =
+    params.armMeta || (await resolveArmMetadata(params.malId));
 
   let rawEntries: any[] = [];
   if (imdbNum && !isMovie) {
@@ -146,6 +161,7 @@ export async function searchFreeRussianSubtitles(params: {
       downloadCount: Number(entry.SubDownloadsCnt || 0),
       directDownloadUrl: String(entry.SubDownloadLink).replace(/\.gz$/i, ''),
       formatHint,
+      provider: 'opensubtitles',
     };
   });
 }
@@ -160,11 +176,13 @@ export async function searchOpenSubtitles(params: {
   query: string;
   episode: number;
   language?: string;
+  armMeta?: { imdbNum: string; season: number; isMovie: boolean };
 }): Promise<OpenSubtitleSearchResult[]> {
   const freeResults = await searchFreeRussianSubtitles({
     malId: params.malId,
     query: params.query,
     episode: params.episode,
+    armMeta: params.armMeta,
   });
 
   const key = (params.apiKey || '').trim();
@@ -210,6 +228,7 @@ export async function searchOpenSubtitles(params: {
         release: String(attrs.release || firstFile.file_name || 'Русские субтитры'),
         language: String(attrs.language || lang),
         downloadCount: Number(attrs.download_count || 0),
+        provider: 'opensubtitles',
       });
     }
 
@@ -224,6 +243,180 @@ export async function searchOpenSubtitles(params: {
   } catch {
     return freeResults;
   }
+}
+
+async function queryServerSubtitleProvider(
+  apiBase: string,
+  provider: 'subdl' | 'animetosho' | 'fansubs',
+  params: {
+    imdbId?: string;
+    season?: number;
+    episode: number;
+    titleEn?: string;
+    titleRomaji?: string;
+    titleRu?: string;
+  }
+): Promise<OpenSubtitleSearchResult[]> {
+  try {
+    const qs = new URLSearchParams({
+      provider,
+      episode: String(params.episode),
+      season: String(params.season || 1),
+      imdbId: params.imdbId || '',
+      titleEn: params.titleEn || '',
+      titleRomaji: params.titleRomaji || '',
+      titleRu: params.titleRu || '',
+    });
+    const res = await fetch(`${apiBase}/api/subtitles/search?${qs.toString()}`);
+    if (!res.ok) return [];
+    const json = await res.json();
+    const list = Array.isArray(json?.results) ? json.results : [];
+    return list.map((item: any) => ({ ...item, provider }));
+  } catch {
+    return [];
+  }
+}
+
+async function searchAnimetoshoDirectNative(params: {
+  episode: number;
+  titleEn?: string;
+  titleRomaji?: string;
+}): Promise<OpenSubtitleSearchResult[]> {
+  const epPad = String(params.episode).padStart(2, '0');
+  const queries = [params.titleEn, params.titleRomaji]
+    .map((t) => (t || '').trim())
+    .filter((t, i, a) => Boolean(t) && a.indexOf(t) === i)
+    .map((t) => `${t} ${epPad}`);
+
+  const results: OpenSubtitleSearchResult[] = [];
+  for (const q of queries) {
+    try {
+      const feedRes = await fetch(`https://feed.animetosho.org/json?q=${encodeURIComponent(q)}`);
+      if (!feedRes.ok) continue;
+      const items = await feedRes.json();
+      if (!Array.isArray(items) || items.length === 0) continue;
+
+      for (const entry of items.slice(0, 4)) {
+        const viewUrl = entry?.link || (entry?.id ? `https://animetosho.org/view/${entry.id}` : '');
+        if (!viewUrl) continue;
+        try {
+          const pageRes = await fetch(viewUrl);
+          if (!pageRes.ok) continue;
+          const html = await pageRes.text();
+          const attachRe =
+            /href="(https?:\/\/storage\.animetosho\.org\/attach\/[^"]+)"[^>]*>([^<]*)</gi;
+          let m: RegExpExecArray | null;
+          const subLinks: { href: string; label: string }[] = [];
+          while ((m = attachRe.exec(html)) !== null) {
+            if (/\.(ass|ssa|srt|vtt)$/i.test(m[1]) || /\.(ass|ssa|srt|vtt)$/i.test(m[2])) {
+              if (!/\.xz$/i.test(m[1])) subLinks.push({ href: m[1], label: m[2] || '' });
+            }
+          }
+          subLinks.sort((a, b) => (/rus|ru\b/i.test(b.label) ? 1 : 0) - (/rus|ru\b/i.test(a.label) ? 1 : 0));
+          if (subLinks.length > 0) {
+            const best = subLinks[0];
+            const fileName = best.label.trim() || `animetosho_ep${params.episode}.ass`;
+            results.push({
+              id: `animetosho-${entry.id || results.length}`,
+              fileId: Number(entry.id || 850000 + results.length),
+              fileName,
+              release: String(entry.title || fileName).slice(0, 56),
+              language: /rus|ru\b/i.test(best.label) ? 'ru' : 'multi',
+              downloadCount: 0,
+              directDownloadUrl: best.href,
+              formatHint: /\.ass|\.ssa/i.test(fileName) ? 'ass' : /\.vtt/i.test(fileName) ? 'vtt' : 'srt',
+              provider: 'animetosho',
+            });
+          }
+        } catch {
+          // Ignore single entry error
+        }
+        if (results.length >= 4) break;
+      }
+      if (results.length > 0) break;
+    } catch {
+      // Try next query
+    }
+  }
+  return results;
+}
+
+/**
+ * Waterfall subtitle search strictly in order, stopping at the first non-empty provider:
+ * OpenSubtitles -> SubDL -> Animetosho -> Fansubs.ru
+ */
+export async function searchSubtitlesWaterfall(params: {
+  apiKey?: string;
+  malId?: string;
+  query: string;
+  titleEn?: string;
+  titleRomaji?: string;
+  titleRu?: string;
+  episode: number;
+  serverUrl?: string;
+  language?: string;
+}): Promise<{ provider: SubtitleProvider | null; results: OpenSubtitleSearchResult[] }> {
+  const armMeta = await resolveArmMetadata(params.malId);
+
+  const osResults = await searchOpenSubtitles({
+    apiKey: params.apiKey,
+    malId: params.malId,
+    query: params.query,
+    episode: params.episode,
+    language: params.language,
+    armMeta,
+  });
+  if (osResults.length > 0) {
+    return { provider: 'opensubtitles', results: osResults };
+  }
+
+  const rawServer = (params.serverUrl || '').trim().replace(/\/+$/, '');
+  const apiBase = Platform.OS === 'web' ? rawServer || 'http://localhost:4000' : rawServer;
+
+  if (apiBase) {
+    const subdlResults = await queryServerSubtitleProvider(apiBase, 'subdl', {
+      imdbId: armMeta.imdbNum,
+      season: armMeta.season,
+      episode: params.episode,
+      titleEn: params.titleEn || params.query,
+      titleRomaji: params.titleRomaji,
+      titleRu: params.titleRu,
+    });
+    if (subdlResults.length > 0) {
+      return { provider: 'subdl', results: subdlResults };
+    }
+  }
+
+  const animetoshoResults = apiBase
+    ? await queryServerSubtitleProvider(apiBase, 'animetosho', {
+        episode: params.episode,
+        titleEn: params.titleEn || params.query,
+        titleRomaji: params.titleRomaji,
+        titleRu: params.titleRu,
+      })
+    : await searchAnimetoshoDirectNative({
+        episode: params.episode,
+        titleEn: params.titleEn || params.query,
+        titleRomaji: params.titleRomaji,
+      });
+
+  if (animetoshoResults.length > 0) {
+    return { provider: 'animetosho', results: animetoshoResults };
+  }
+
+  if (apiBase) {
+    const fansubsResults = await queryServerSubtitleProvider(apiBase, 'fansubs', {
+      episode: params.episode,
+      titleEn: params.titleEn || params.query,
+      titleRomaji: params.titleRomaji,
+      titleRu: params.titleRu,
+    });
+    if (fansubsResults.length > 0) {
+      return { provider: 'fansubs', results: fansubsResults };
+    }
+  }
+
+  return { provider: null, results: [] };
 }
 
 /**

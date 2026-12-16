@@ -47,6 +47,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
       instance.loop = false;
       instance.timeUpdateEventInterval = 0.25;
       instance.keepScreenOnWhilePlaying = true;
+      instance.preservesPitch = true;
     });
 
     useImperativeHandle(ref, () => ({
@@ -69,6 +70,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
     }));
 
     useEffect(() => {
+      player.preservesPitch = true;
       player.playbackRate = playbackRate || 1;
     }, [player, playbackRate]);
 

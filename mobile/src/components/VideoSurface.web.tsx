@@ -38,12 +38,35 @@ function isHlsStreamUri(url: string): boolean {
   return false;
 }
 
+function applyHlsQuality(hls: any, mode: 'auto' | '1080p') {
+  if (!hls || !Array.isArray(hls.levels) || hls.levels.length === 0) return;
+  if (mode === 'auto') {
+    hls.currentLevel = -1;
+    hls.loadLevel = -1;
+    return;
+  }
+  let bestIdx = 0;
+  let bestScore = -1;
+  hls.levels.forEach((lvl: any, idx: number) => {
+    const h = Number(lvl?.height || 0);
+    const bw = Number(lvl?.bitrate || 0);
+    const score = (h >= 1000 ? 1_000_000_000 : 0) + h * 100_000 + bw;
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = idx;
+    }
+  });
+  hls.currentLevel = bestIdx;
+  hls.loadLevel = bestIdx;
+}
+
 export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
   (
     {
       uri,
       playing,
       playbackRate,
+      preferredQuality = '1080p',
       initialPositionSec = 0,
       onProgress,
       onReady,
@@ -54,6 +77,9 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
     ref
   ) => {
     const videoRef = useRef<any>(null);
+    const hlsInstanceRef = useRef<any>(null);
+    const preferredQualityRef = useRef<'auto' | '1080p'>(preferredQuality);
+    preferredQualityRef.current = preferredQuality;
     const pendingInitialSeekRef = useRef<number>(initialPositionSec);
     const usingHlsJsRef = useRef<boolean>(false);
     const mediaRecoveredRef = useRef<boolean>(false);
@@ -77,8 +103,17 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
     useEffect(() => {
       const el = videoRef.current;
       if (!el) return;
+      el.preservesPitch = true;
+      el.mozPreservesPitch = true;
+      el.webkitPreservesPitch = true;
       el.playbackRate = playbackRate || 1;
     }, [playbackRate]);
+
+    useEffect(() => {
+      if (hlsInstanceRef.current) {
+        applyHlsQuality(hlsInstanceRef.current, preferredQuality);
+      }
+    }, [preferredQuality]);
 
     useEffect(() => {
       const el = videoRef.current;
@@ -92,9 +127,13 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
         loadHlsJs().then((Hls) => {
           if (cancelled || !videoRef.current) return;
           if (Hls && Hls.isSupported()) {
-            hlsInstance = new Hls({ enableWorker: true });
+            hlsInstance = new Hls({ enableWorker: true, capLevelToPlayerSize: false });
+            hlsInstanceRef.current = hlsInstance;
             hlsInstance.loadSource(uri);
             hlsInstance.attachMedia(el);
+            hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
+              applyHlsQuality(hlsInstance, preferredQualityRef.current);
+            });
             hlsInstance.on(Hls.Events.ERROR, (_ev: any, data: any) => {
               if (data?.fatal) {
                 if (
@@ -121,6 +160,9 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
 
       return () => {
         cancelled = true;
+        if (hlsInstanceRef.current === hlsInstance) {
+          hlsInstanceRef.current = null;
+        }
         if (hlsInstance) {
           try {
             hlsInstance.detachMedia();
@@ -158,6 +200,10 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
           },
           onLoadedMetadata: (e: any) => {
             const el = e.currentTarget;
+            el.preservesPitch = true;
+            el.mozPreservesPitch = true;
+            el.webkitPreservesPitch = true;
+            el.playbackRate = playbackRate || 1;
             if (pendingInitialSeekRef.current > 0.5) {
               el.currentTime = pendingInitialSeekRef.current;
               pendingInitialSeekRef.current = 0;

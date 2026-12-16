@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
   Image,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -17,18 +18,20 @@ import {
   loadSearchHistory,
   removeSearchHistoryEntry,
 } from '../storage/appStorage';
-import { COLORS } from '../theme/colors';
-import { AnimeItem, CatalogFilter, CoverQualityMode } from '../types/anime';
+import { COLORS, formatTime } from '../theme/colors';
+import { AnimeItem, CatalogFilter, CoverQualityMode, WatchProgress } from '../types/anime';
 
 interface CatalogScreenProps {
   serverAnimeIds: Set<string>;
   customLinkedAnimeIds: Set<string>;
   favoriteIds: Set<string>;
+  watchHistory: Record<string, WatchProgress>;
   coverQualityMode: CoverQualityMode;
   customCovers: Record<string, string>;
   onChangeCoverQualityMode: (mode: CoverQualityMode) => void;
   onSelectAnime: (anime: AnimeItem) => void;
   onToggleFavorite: (anime: AnimeItem) => void;
+  onResumeHistory: (progress: WatchProgress) => void;
 }
 
 const FILTERS: { key: CatalogFilter; label: string }[] = [
@@ -48,14 +51,22 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   serverAnimeIds,
   customLinkedAnimeIds,
   favoriteIds,
+  watchHistory,
   coverQualityMode,
   customCovers,
   onChangeCoverQualityMode,
   onSelectAnime,
   onToggleFavorite,
+  onResumeHistory,
 }) => {
   const { width } = useWindowDimensions();
   const numColumns = width >= 900 ? 4 : width >= 620 ? 3 : 2;
+
+  const continueWatchingList = useMemo(() => {
+    return Object.values(watchHistory || {})
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .slice(0, 12);
+  }, [watchHistory]);
 
   const [filter, setFilter] = useState<CatalogFilter>('popular');
   const [searchInput, setSearchInput] = useState<string>('');
@@ -349,6 +360,69 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
           keyExtractor={(item) => item.malId}
           contentContainerStyle={styles.listContent}
           columnWrapperStyle={styles.columnWrapper}
+          ListHeaderComponent={
+            !debouncedSearch && continueWatchingList.length > 0 ? (
+              <View style={styles.continueSection}>
+                <Text style={styles.continueHeading}>Продолжить просмотр</Text>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.continueRow}
+                >
+                  {continueWatchingList.map((entry) => {
+                    const thumbUri = customCovers[entry.malId] || entry.posterUrl;
+                    const ratio =
+                      entry.durationSec > 0
+                        ? Math.min(1, Math.max(0.03, entry.positionSec / entry.durationSec))
+                        : 0.12;
+                    const badgeLabel =
+                      entry.durationSec > 0
+                        ? `${Math.max(1, Math.round(entry.durationSec / 60))} мин`
+                        : `Эп. ${entry.episode}`;
+                    const subLabel =
+                      entry.positionSec > 0
+                        ? `${entry.episode} серия • ${formatTime(entry.positionSec)}`
+                        : `${entry.episode} серия`;
+
+                    return (
+                      <TouchableOpacity
+                        key={entry.malId}
+                        style={styles.continueCard}
+                        activeOpacity={0.85}
+                        onPress={() => onResumeHistory(entry)}
+                      >
+                        <View style={styles.continueThumbWrap}>
+                          <Image
+                            source={{ uri: thumbUri }}
+                            style={styles.continueThumb}
+                            resizeMode="cover"
+                          />
+                          <View style={styles.continueThumbShade} />
+                          <View style={styles.continueMinBadge}>
+                            <Text style={styles.continueMinText}>{badgeLabel}</Text>
+                          </View>
+                          <View style={styles.continueProgressBg}>
+                            <View
+                              style={[
+                                styles.continueProgressFill,
+                                { width: `${Math.round(ratio * 100)}%` },
+                              ]}
+                            />
+                          </View>
+                        </View>
+                        <Text numberOfLines={1} style={styles.continueTitle}>
+                          {entry.animeTitle}
+                        </Text>
+                        <Text numberOfLines={1} style={styles.continueSub}>
+                          {subLabel}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            ) : undefined
+          }
           renderItem={({ item }) => {
             const onServer = serverAnimeIds.has(item.malId);
             const hasCustomPlaylist = customLinkedAnimeIds.has(item.malId);
@@ -823,5 +897,77 @@ const styles = StyleSheet.create({
   historyDelText: {
     color: COLORS.textMuted,
     fontSize: 11,
+  },
+  continueSection: {
+    marginBottom: 16,
+  },
+  continueHeading: {
+    color: COLORS.textPrimary,
+    fontSize: 17,
+    fontWeight: '800',
+    marginBottom: 10,
+  },
+  continueRow: {
+    gap: 10,
+    paddingRight: 4,
+  },
+  continueCard: {
+    width: 210,
+  },
+  continueThumbWrap: {
+    width: 210,
+    height: 118,
+    borderRadius: 6,
+    overflow: 'hidden',
+    backgroundColor: '#1E2438',
+    position: 'relative',
+  },
+  continueThumb: {
+    width: '100%',
+    height: '100%',
+  },
+  continueThumbShade: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 38,
+    backgroundColor: 'rgba(0, 0, 0, 0.35)',
+  },
+  continueMinBadge: {
+    position: 'absolute',
+    right: 8,
+    bottom: 9,
+  },
+  continueMinText: {
+    color: '#F1F5F9',
+    fontSize: 11,
+    fontWeight: '700',
+    textShadowColor: 'rgba(0, 0, 0, 0.9)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
+  },
+  continueProgressBg: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 3.5,
+    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+  },
+  continueProgressFill: {
+    height: '100%',
+    backgroundColor: COLORS.accent,
+  },
+  continueTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 13,
+    fontWeight: '700',
+    marginTop: 7,
+  },
+  continueSub: {
+    color: COLORS.textSecondary,
+    fontSize: 11,
+    marginTop: 2,
   },
 });

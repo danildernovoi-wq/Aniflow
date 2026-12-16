@@ -15,6 +15,7 @@ export interface VideoSurfaceProps {
   headers?: Record<string, string>;
   playing: boolean;
   playbackRate: number;
+  preferredQuality?: 'auto' | '1080p';
   initialPositionSec?: number;
   onProgress: (currentTimeSec: number, durationSec: number) => void;
   onReady: (durationSec: number, embeddedAudioTracks: EmbeddedAudioTrack[]) => void;

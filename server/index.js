@@ -2,6 +2,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const { Readable } = require('stream');
 
 const ANIKOTO_DOMAIN = 'https://anikoto.cz';
@@ -508,12 +509,59 @@ async function handleProxyRequest(req, res, parsedUrl, serverBaseUrl) {
 
   const contentType = upRes.headers.get('content-type') || '';
   const isM3u8 = /\.m3u8(\?|$)/i.test(targetUrl) || /mpegurl/i.test(contentType);
+  const qualityParam = (parsedUrl.searchParams.get('quality') || '').trim().toLowerCase();
 
   if (isM3u8 && upRes.ok) {
     const text = await upRes.text();
     res.off('close', onClientClose);
-    const rewritten = text
-      .split(/\r?\n/)
+    let sourceLines = text.split(/\r?\n/);
+
+    if (qualityParam === '1080p' && /#EXT-X-STREAM-INF/i.test(text)) {
+      const headerLines = [];
+      const variants = [];
+      for (let i = 0; i < sourceLines.length; i++) {
+        const line = sourceLines[i].trim();
+        if (/^#EXT-X-STREAM-INF:/i.test(line)) {
+          let uriLine = '';
+          let j = i + 1;
+          while (j < sourceLines.length) {
+            const nextTrim = sourceLines[j].trim();
+            if (nextTrim && !nextTrim.startsWith('#')) {
+              uriLine = nextTrim;
+              break;
+            }
+            j++;
+          }
+          if (uriLine) {
+            const resMatch = line.match(/RESOLUTION=\s*\d+x(\d+)/i);
+            const bwMatch = line.match(/BANDWIDTH=\s*(\d+)/i);
+            variants.push({
+              infLine: sourceLines[i],
+              uriLine,
+              height: resMatch ? Number(resMatch[1]) : 0,
+              bandwidth: bwMatch ? Number(bwMatch[1]) : 0,
+            });
+            i = j;
+            continue;
+          }
+        }
+        if (variants.length === 0) {
+          headerLines.push(sourceLines[i]);
+        }
+      }
+      if (variants.length > 1) {
+        variants.sort((a, b) => {
+          const aIs1080 = a.height >= 1000 ? 1 : 0;
+          const bIs1080 = b.height >= 1000 ? 1 : 0;
+          if (aIs1080 !== bIs1080) return bIs1080 - aIs1080;
+          if (b.height !== a.height) return b.height - a.height;
+          return b.bandwidth - a.bandwidth;
+        });
+        sourceLines = [...headerLines, variants[0].infLine, variants[0].uriLine];
+      }
+    }
+
+    const rewritten = sourceLines
       .map((line) => {
         const trimmed = line.trim();
         if (!trimmed) return line;
@@ -711,6 +759,456 @@ async function handleAnikotoResolve(res, parsedUrl, serverBaseUrl) {
   });
 }
 
+function decodeSubtitleBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return '';
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.slice(3).toString('utf8');
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/^\uFEFF/, '');
+  } catch {
+    try {
+      return new TextDecoder('windows-1251').decode(buf).replace(/^\uFEFF/, '');
+    } catch {
+      return buf.toString('utf8').replace(/^\uFEFF/, '');
+    }
+  }
+}
+
+function encodeWin1251Form(str) {
+  const bytes = [];
+  for (const ch of String(str || '')) {
+    const code = ch.charCodeAt(0);
+    if (code >= 0x0410 && code <= 0x042f) {
+      bytes.push(code - 0x0410 + 0xc0);
+    } else if (code >= 0x0430 && code <= 0x044f) {
+      bytes.push(code - 0x0430 + 0xe0);
+    } else if (code === 0x0401) {
+      bytes.push(0xa8);
+    } else if (code === 0x0451) {
+      bytes.push(0xb8);
+    } else if (
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a) ||
+      code === 0x2d ||
+      code === 0x5f ||
+      code === 0x2e
+    ) {
+      bytes.push(code);
+    } else if (code === 0x20) {
+      bytes.push(0x2b);
+      continue;
+    } else {
+      const utf = Buffer.from(ch, 'utf8');
+      for (const b of utf) bytes.push(b);
+    }
+  }
+  return bytes
+    .map((b) => {
+      if (b === 0x2b) return '+';
+      if (
+        (b >= 0x30 && b <= 0x39) ||
+        (b >= 0x41 && b <= 0x5a) ||
+        (b >= 0x61 && b <= 0x7a) ||
+        b === 0x2d ||
+        b === 0x5f ||
+        b === 0x2e
+      ) {
+        return String.fromCharCode(b);
+      }
+      return '%' + b.toString(16).toUpperCase().padStart(2, '0');
+    })
+    .join('');
+}
+
+function extractSubtitleFromZipBuffer(buf, episode) {
+  if (!Buffer.isBuffer(buf) || buf.length < 22) return null;
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, buf.length - 65558);
+  for (let i = buf.length - 22; i >= minOffset; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) return null;
+
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (cdOffset >= buf.length) return null;
+
+  const entries = [];
+  let ptr = cdOffset;
+  for (let i = 0; i < totalEntries && ptr + 46 <= buf.length; i++) {
+    if (buf.readUInt32LE(ptr) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(ptr + 10);
+    const compSize = buf.readUInt32LE(ptr + 20);
+    const nameLen = buf.readUInt16LE(ptr + 28);
+    const extraLen = buf.readUInt16LE(ptr + 30);
+    const commentLen = buf.readUInt16LE(ptr + 32);
+    const localHeaderOffset = buf.readUInt32LE(ptr + 42);
+    const rawName = buf.slice(ptr + 46, ptr + 46 + nameLen).toString('utf8');
+    ptr += 46 + nameLen + extraLen + commentLen;
+
+    if (!/\.(ass|ssa|srt|vtt)$/i.test(rawName)) continue;
+    if (method !== 0 && method !== 8) continue;
+    entries.push({ name: rawName, method, compSize, localHeaderOffset });
+  }
+
+  if (entries.length === 0) return null;
+
+  const epNum = Math.max(1, Number(episode || 1));
+  const epRegex = new RegExp(`(?:^|[^0-9])0?${epNum}(?:[^0-9]|$)`);
+  const scoreZipEntry = (name) => {
+    let s = 0;
+    if (epRegex.test(name)) s += 100;
+    if (/\.(ass|ssa)$/i.test(name)) s += 20;
+    if (/\bsigns?\b|\bsongs?\b|надписи/i.test(name)) s -= 80;
+    if (/\bru|rus/i.test(name)) s += 15;
+    return s;
+  };
+  entries.sort((a, b) => scoreZipEntry(b.name) - scoreZipEntry(a.name));
+
+  for (const chosen of entries) {
+    try {
+      const lh = chosen.localHeaderOffset;
+      if (lh + 30 > buf.length || buf.readUInt32LE(lh) !== 0x04034b50) continue;
+      const lNameLen = buf.readUInt16LE(lh + 26);
+      const lExtraLen = buf.readUInt16LE(lh + 28);
+      const dataStart = lh + 30 + lNameLen + lExtraLen;
+      const dataEnd = Math.min(buf.length, dataStart + chosen.compSize);
+      const compressed = buf.slice(dataStart, dataEnd);
+      const rawBuf = chosen.method === 0 ? compressed : zlib.inflateRawSync(compressed);
+      return { fileName: path.basename(chosen.name), content: decodeSubtitleBuffer(rawBuf) };
+    } catch {
+      // Try next entry
+    }
+  }
+  return null;
+}
+
+function buildSubtitleDownloadProxyUrl(serverBaseUrl, targetUrl, episode, referer) {
+  let out = `${serverBaseUrl}/api/subtitles/download?url=${encodeURIComponent(targetUrl)}&episode=${encodeURIComponent(String(episode || 1))}`;
+  if (referer) out += `&referer=${encodeURIComponent(referer)}`;
+  return out;
+}
+
+function detectFormatHintNode(nameOrUrl) {
+  const clean = String(nameOrUrl || '').split(/[?#]/)[0].toLowerCase();
+  if (clean.endsWith('.ass') || clean.endsWith('.ssa')) return 'ass';
+  if (clean.endsWith('.vtt')) return 'vtt';
+  return 'srt';
+}
+
+async function searchSubdlNode({ imdbId, season, episode, titleEn, titleRomaji, subdlApiKey, serverBaseUrl }) {
+  try {
+    const qs = new URLSearchParams({
+      languages: 'RU',
+      episode_number: String(episode),
+      season_number: String(season || 1),
+    });
+    if (subdlApiKey) qs.set('api_key', subdlApiKey);
+    if (imdbId) qs.set('imdb_id', imdbId.startsWith('tt') ? imdbId : `tt${imdbId}`);
+    else if (titleEn || titleRomaji) qs.set('film_name', titleEn || titleRomaji);
+    else return [];
+
+    const res = await fetch(`https://api.subdl.com/api/v1/subtitles?${qs.toString()}`, {
+      headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!res.ok) return [];
+    const json = await res.json();
+    const list = Array.isArray(json?.subtitles) ? json.subtitles : [];
+    return list
+      .filter((s) => s && typeof s.url === 'string' && s.url)
+      .slice(0, 6)
+      .map((s, idx) => {
+        const dlUrl = s.url.startsWith('http') ? s.url : `https://dl.subdl.com${s.url.startsWith('/') ? '' : '/'}${s.url}`;
+        const fileName = String(s.release_name || s.name || `subdl_ep${episode}_${idx}.zip`);
+        return {
+          id: `subdl-${idx}-${Date.now()}`,
+          fileId: 800000 + idx,
+          fileName,
+          release: String(s.release_name || s.name || `SubDL (эп. ${episode})`).trim(),
+          language: 'ru',
+          downloadCount: 0,
+          directDownloadUrl: buildSubtitleDownloadProxyUrl(serverBaseUrl, dlUrl, episode),
+          formatHint: detectFormatHintNode(fileName),
+          provider: 'subdl',
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+async function searchAnimetoshoNode({ episode, titleEn, titleRomaji, serverBaseUrl }) {
+  const epPad = String(episode).padStart(2, '0');
+  const queries = [titleEn, titleRomaji]
+    .map((t) => (t || '').trim())
+    .filter((t, i, a) => Boolean(t) && a.indexOf(t) === i)
+    .map((t) => `${t} ${epPad}`);
+
+  const results = [];
+  for (const q of queries) {
+    try {
+      const feedRes = await fetch(`https://feed.animetosho.org/json?q=${encodeURIComponent(q)}`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!feedRes.ok) continue;
+      const items = await feedRes.json();
+      if (!Array.isArray(items) || items.length === 0) continue;
+
+      const sorted = items
+        .filter((it) => it && (it.link || it.id))
+        .sort((a, b) => {
+          const scoreItem = (x) => {
+            const t = String(x.title || '');
+            let sc = 0;
+            if (/rus|russian|\bru\b|multi/i.test(t)) sc += 50;
+            if (/subsplease|erai-raws|varyg/i.test(t)) sc += 20;
+            return sc;
+          };
+          return scoreItem(b) - scoreItem(a);
+        })
+        .slice(0, 4);
+
+      for (let i = 0; i < sorted.length; i++) {
+        const entry = sorted[i];
+        const viewUrl = entry.link || `https://animetosho.org/view/${entry.id}`;
+        try {
+          const pageRes = await fetch(viewUrl, {
+            headers: { 'User-Agent': 'AniFlow/1.0' },
+            signal: AbortSignal.timeout(6000),
+          });
+          if (!pageRes.ok) continue;
+          const html = await pageRes.text();
+          const attachRe = /href="(https?:\/\/storage\.animetosho\.org\/attach\/[^"]+)"[^>]*>([^<]*)</gi;
+          let m;
+          const subLinks = [];
+          while ((m = attachRe.exec(html)) !== null) {
+            const href = m[1];
+            const label = m[2] || '';
+            if (/\.(ass|ssa|srt|vtt)(\.xz)?$/i.test(href) || /\.(ass|ssa|srt|vtt)$/i.test(label)) {
+              if (/\.xz$/i.test(href)) continue;
+              subLinks.push({ href, label });
+            }
+          }
+          subLinks.sort((a, b) => {
+            const s = (x) => (/rus|ru\b/i.test(x.label) ? 100 : /\.ass/i.test(x.label) ? 20 : 0);
+            return s(b) - s(a);
+          });
+          if (subLinks.length > 0) {
+            const best = subLinks[0];
+            const fileName = best.label.trim() || `animetosho_ep${episode}.ass`;
+            results.push({
+              id: `animetosho-${entry.id || i}`,
+              fileId: Number(entry.id || 850000 + i),
+              fileName,
+              release: `${String(entry.title || fileName).slice(0, 56)}`,
+              language: /rus|ru\b/i.test(best.label) ? 'ru' : 'multi',
+              downloadCount: 0,
+              directDownloadUrl: buildSubtitleDownloadProxyUrl(serverBaseUrl, best.href, episode, viewUrl),
+              formatHint: detectFormatHintNode(fileName),
+              provider: 'animetosho',
+            });
+          }
+        } catch {
+          // Ignore single entry fetch error
+        }
+        if (results.length >= 4) break;
+      }
+      if (results.length > 0) break;
+    } catch {
+      // Try next query
+    }
+  }
+  return results;
+}
+
+async function searchFansubsNode({ episode, titleRu, titleEn, titleRomaji, serverBaseUrl }) {
+  const queries = [titleRu, titleEn, titleRomaji]
+    .map((t) => (t || '').trim())
+    .filter((t, i, a) => Boolean(t) && a.indexOf(t) === i);
+
+  for (const q of queries) {
+    try {
+      const body = `query=${encodeWin1251Form(q)}`;
+      const searchRes = await fetch('http://www.fansubs.ru/search.php', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Referer: 'http://www.fansubs.ru/',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120 Safari/537.36',
+        },
+        body,
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!searchRes.ok) continue;
+      const buf = Buffer.from(await searchRes.arrayBuffer());
+      const html = new TextDecoder('windows-1251').decode(buf);
+
+      const baseMatches = [];
+      const baseRe = /href="?(base\.php\?id=(\d+))"[^>]*>([\s\S]*?)<\/a>/gi;
+      let m;
+      while ((m = baseRe.exec(html)) !== null) {
+        const titleText = m[3].replace(/<[^>]+>/g, '').trim();
+        if (!baseMatches.some((x) => x.id === m[2])) {
+          baseMatches.push({ id: m[2], url: `http://www.fansubs.ru/${m[1]}`, title: titleText });
+        }
+      }
+      if (baseMatches.length === 0) continue;
+
+      const results = [];
+      for (const entry of baseMatches.slice(0, 3)) {
+        try {
+          const pageRes = await fetch(entry.url, {
+            headers: { Referer: 'http://www.fansubs.ru/search.php' },
+            signal: AbortSignal.timeout(7000),
+          });
+          if (!pageRes.ok) continue;
+          const pBuf = Buffer.from(await pageRes.arrayBuffer());
+          const pHtml = new TextDecoder('windows-1251').decode(pBuf);
+
+          const dlRe = /href="?(base\.php\?au=\d+|[^"'\s>]*\.(?:zip|ass|srt|ssa))"?/gi;
+          let dm;
+          while ((dm = dlRe.exec(pHtml)) !== null) {
+            const rawHref = dm[1];
+            if (/\.rar$/i.test(rawHref)) continue;
+            const absUrl = rawHref.startsWith('http')
+              ? rawHref
+              : `http://www.fansubs.ru/${rawHref.replace(/^\/+/, '')}`;
+            const idx = results.length;
+            results.push({
+              id: `fansubs-${entry.id}-${idx}`,
+              fileId: 880000 + Number(entry.id || idx),
+              fileName: `fansubs_${entry.id}_ep${episode}.zip`,
+              release: entry.title ? `${entry.title} (Fansubs.ru)` : `Fansubs.ru #${entry.id}`,
+              language: 'ru',
+              downloadCount: 0,
+              directDownloadUrl: buildSubtitleDownloadProxyUrl(
+                serverBaseUrl,
+                absUrl,
+                episode,
+                entry.url
+              ),
+              formatHint: detectFormatHintNode(rawHref),
+              provider: 'fansubs',
+            });
+            if (results.length >= 5) break;
+          }
+        } catch {
+          // Ignore single fansubs page error
+        }
+        if (results.length >= 5) break;
+      }
+      if (results.length > 0) return results;
+    } catch {
+      // Try next query
+    }
+  }
+  return [];
+}
+
+async function handleSubtitleSearch(res, parsedUrl, serverBaseUrl) {
+  const provider = (parsedUrl.searchParams.get('provider') || '').trim().toLowerCase();
+  const imdbId = (parsedUrl.searchParams.get('imdbId') || '').trim();
+  const season = Number(parsedUrl.searchParams.get('season') || 1) || 1;
+  const episode = Math.max(1, Number(parsedUrl.searchParams.get('episode') || 1));
+  const titleEn = (parsedUrl.searchParams.get('titleEn') || '').trim();
+  const titleRomaji = (parsedUrl.searchParams.get('titleRomaji') || '').trim();
+  const titleRu = (parsedUrl.searchParams.get('titleRu') || '').trim();
+  const subdlApiKey = (parsedUrl.searchParams.get('subdlApiKey') || '').trim();
+
+  let results = [];
+  if (provider === 'subdl') {
+    results = await searchSubdlNode({
+      imdbId,
+      season,
+      episode,
+      titleEn,
+      titleRomaji,
+      subdlApiKey,
+      serverBaseUrl,
+    });
+  } else if (provider === 'animetosho') {
+    results = await searchAnimetoshoNode({
+      episode,
+      titleEn,
+      titleRomaji,
+      serverBaseUrl,
+    });
+  } else if (provider === 'fansubs') {
+    results = await searchFansubsNode({
+      episode,
+      titleRu,
+      titleEn,
+      titleRomaji,
+      serverBaseUrl,
+    });
+  }
+  sendJson(res, 200, { results });
+}
+
+async function handleSubtitleDownload(res, parsedUrl) {
+  const targetUrl = (parsedUrl.searchParams.get('url') || '').trim();
+  const referer = (parsedUrl.searchParams.get('referer') || '').trim();
+  const episode = Math.max(1, Number(parsedUrl.searchParams.get('episode') || 1));
+  if (!/^https?:\/\//i.test(targetUrl)) {
+    sendJson(res, 400, { error: 'Invalid subtitle download url' });
+    return;
+  }
+
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120 Safari/537.36',
+  };
+  if (referer) headers.Referer = referer;
+
+  const upRes = await fetch(targetUrl, { headers, signal: AbortSignal.timeout(12000) });
+  if (!upRes.ok) {
+    sendJson(res, 502, { error: `Subtitle upstream HTTP ${upRes.status}` });
+    return;
+  }
+
+  const buf = Buffer.from(await upRes.arrayBuffer());
+  const disp = upRes.headers.get('content-disposition') || '';
+  const ctype = upRes.headers.get('content-type') || '';
+  let text = '';
+
+  const isZip =
+    (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) ||
+    /\.zip(\?|$)/i.test(targetUrl) ||
+    /\.zip/i.test(disp) ||
+    /zip/i.test(ctype);
+
+  const isGzip =
+    (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) ||
+    /\.gz(\?|$)/i.test(targetUrl);
+
+  if (isZip) {
+    const extracted = extractSubtitleFromZipBuffer(buf, episode);
+    if (!extracted || !extracted.content) {
+      sendJson(res, 404, { error: 'No subtitle file (.ass/.srt/.vtt) found inside ZIP archive' });
+      return;
+    }
+    text = extracted.content;
+  } else if (isGzip) {
+    text = decodeSubtitleBuffer(zlib.gunzipSync(buf));
+  } else {
+    text = decodeSubtitleBuffer(buf);
+  }
+
+  const outBuf = Buffer.from(text, 'utf8');
+  res.writeHead(200, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Content-Length': outBuf.length,
+    'Cache-Control': 'public, max-age=3600',
+  });
+  res.end(outBuf);
+}
+
 const server = http.createServer(async (req, res) => {
   setCorsHeaders(res);
 
@@ -738,6 +1236,24 @@ const server = http.createServer(async (req, res) => {
       await handleAnikotoResolve(res, parsedUrl, baseUrl);
     } catch (err) {
       if (!res.headersSent) sendJson(res, 502, { error: err.message || 'Anikoto resolve error' });
+    }
+    return;
+  }
+
+  if (pathname === '/api/subtitles/search') {
+    try {
+      await handleSubtitleSearch(res, parsedUrl, baseUrl);
+    } catch {
+      if (!res.headersSent) sendJson(res, 200, { results: [] });
+    }
+    return;
+  }
+
+  if (pathname === '/api/subtitles/download') {
+    try {
+      await handleSubtitleDownload(res, parsedUrl);
+    } catch (err) {
+      if (!res.headersSent) sendJson(res, 502, { error: err.message || 'Subtitle download error' });
     }
     return;
   }

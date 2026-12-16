@@ -32,7 +32,8 @@ import { getBuiltinDemoSource } from '../api/sourceClient';
 import {
   downloadOpenSubtitleFile,
   OpenSubtitleSearchResult,
-  searchOpenSubtitles,
+  searchSubtitlesWaterfall,
+  SubtitleProvider,
 } from '../api/subtitlesClient';
 import {
   getSubtitleOffsetForAudio,
@@ -104,6 +105,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const [activeSource, setActiveSource] = useState<EpisodeSource | null>(initialSource);
   const [selectedAudio, setSelectedAudio] = useState<string>('JP');
   const [selectedQuality, setSelectedQuality] = useState<string>('1080p');
+  const [qualityMode, setQualityMode] = useState<'1080p' | 'auto'>('1080p');
+  const [qualityMenuOpen, setQualityMenuOpen] = useState<boolean>(false);
   const [playing, setPlaying] = useState<boolean>(true);
   const [buffering, setBuffering] = useState<boolean>(false);
   const [currentTimeSec, setCurrentTimeSec] = useState<number>(0);
@@ -209,16 +212,21 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           : Promise.resolve([]);
 
         const q = anime.titleEn || anime.titleRomaji || anime.titleRu;
-        const [found, refCues] = await Promise.all([
-          searchOpenSubtitles({
+        const [waterfall, refCues] = await Promise.all([
+          searchSubtitlesWaterfall({
             apiKey: openSubtitlesApiKey,
             malId: anime.malId,
             query: q,
+            titleEn: anime.titleEn,
+            titleRomaji: anime.titleRomaji,
+            titleRu: anime.titleRu,
             episode,
+            serverUrl,
             language: 'ru',
           }),
           refPromise,
         ]);
+        const found = waterfall.results;
         if (refCues.length > 0) {
           setReferenceCues(refCues);
         }
@@ -278,11 +286,21 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           best.syncRes.applied && Math.abs(off) >= 0.2
             ? ` ${off > 0 ? '+' : ''}${off.toFixed(1)}с`
             : '';
+        const providerNames: Record<SubtitleProvider, string> = {
+          opensubtitles: 'OpenSubtitles',
+          subdl: 'SubDL',
+          animetosho: 'Animetosho',
+          fansubs: 'Fansubs.ru',
+        };
+        const provLabel =
+          (best.cand.provider && providerNames[best.cand.provider]) ||
+          (waterfall.provider && providerNames[waterfall.provider]) ||
+          'автосинхрон';
 
         const autoTrack: SubtitleTrack = {
           id: `os-auto-${best.cand.fileId}`,
           lang: 'ru',
-          label: `Русские (автосинхрон${offTag})`,
+          label: `Русские (${provLabel}${offTag})`,
           format: best.cand.formatHint || detectSubtitleFormat(best.cand.fileName),
           rawContent: best.dl.rawContent,
           alignedCues: best.syncRes.applied ? best.syncRes.cues : undefined,
@@ -303,7 +321,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         // Ignore silent background subtitle lookup errors
       }
     },
-    [anime, episode, openSubtitlesApiKey, streamHeaders]
+    [anime, episode, openSubtitlesApiKey, serverUrl, streamHeaders]
   );
 
   const startAnikotoAutoSniff = useCallback(async () => {
@@ -515,6 +533,18 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   }, [activeSource, selectedAudio]);
 
   const currentStreamUri = currentVariant?.url || '';
+  const effectiveVideoUri = useMemo(() => {
+    if (!currentStreamUri) return '';
+    if (
+      Platform.OS !== 'web' &&
+      qualityMode === '1080p' &&
+      currentStreamUri.includes('/api/proxy?') &&
+      !/[?&]quality=/.test(currentStreamUri)
+    ) {
+      return `${currentStreamUri}&quality=1080p`;
+    }
+    return currentStreamUri;
+  }, [currentStreamUri, qualityMode]);
 
   const effectiveStreamHeaders = useMemo<Record<string, string> | undefined>(() => {
     const merged: Record<string, string> = {
@@ -1187,7 +1217,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           styles.pill,
           subtitlesEnabled && parsedCues.length > 0 && styles.pillSubActive,
         ]}
-        onPress={() => setActiveDrawer((d) => (d === 'subtitles' ? 'none' : 'subtitles'))}
+        onPress={() => {
+          setQualityMenuOpen(false);
+          setActiveDrawer((d) => (d === 'subtitles' ? 'none' : 'subtitles'));
+        }}
       >
         <Text style={styles.pillText}>
           CC Сабы{' '}
@@ -1198,20 +1231,21 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             : '(ВЫКЛ)'}
         </Text>
       </TouchableOpacity>
-
-      {!isEmbedMode && currentStreamUri ? (
-        <TouchableOpacity
-          style={[styles.pill, styles.pillSkip90]}
-          onPress={() => handleSeekBy(90)}
-        >
-          <Text style={[styles.pillText, styles.pillSkip90Text]}>⏩ +90с Опенинг</Text>
-        </TouchableOpacity>
-      ) : null}
     </ScrollView>
   );
 
   const renderTopHeader = () => (
-    <View style={styles.topBar}>
+    <View
+      style={[
+        styles.topBar,
+        Platform.OS === 'web'
+          ? ({
+              backgroundImage:
+                'linear-gradient(to bottom, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0) 100%)',
+            } as any)
+          : null,
+      ]}
+    >
       <TouchableOpacity style={styles.backBtn} onPress={handleClose}>
         <Text style={styles.backBtnText}>← Назад</Text>
       </TouchableOpacity>
@@ -1230,23 +1264,83 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         </View>
       </View>
 
+      {(episode > 1 || episode < totalEpisodes) && (
+        <View style={styles.centerEpNav}>
+          {episode > 1 && (
+            <TouchableOpacity
+              style={styles.epCenterNavBtn}
+              onPress={(e) => {
+                e.stopPropagation?.();
+                onChangeEpisode(episode - 1);
+              }}
+            >
+              <Text style={styles.epCenterNavText}>‹ {episode - 1}</Text>
+            </TouchableOpacity>
+          )}
+          {episode < totalEpisodes && (
+            <TouchableOpacity
+              style={[styles.epCenterNavBtn, styles.epCenterNextBtn]}
+              onPress={(e) => {
+                e.stopPropagation?.();
+                onChangeEpisode(episode + 1);
+              }}
+            >
+              <Text style={styles.epCenterNavText}>Серия {episode + 1} ›</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
+
       <View style={styles.topActions}>
-        {episode > 1 && (
-          <TouchableOpacity
-            style={styles.epNavBtn}
-            onPress={() => onChangeEpisode(episode - 1)}
-          >
-            <Text style={styles.epNavBtnText}>⏮ {episode - 1}</Text>
-          </TouchableOpacity>
+        {!isEmbedMode && (
+          <View style={styles.qualityAnchor}>
+            <TouchableOpacity
+              style={[styles.gearBtn, qualityMenuOpen && styles.gearBtnActive]}
+              onPress={(e) => {
+                e.stopPropagation?.();
+                setQualityMenuOpen((v) => !v);
+              }}
+            >
+              <Text style={styles.gearBtnText}>
+                ⚙ {qualityMode === '1080p' ? '1080p' : 'Авто'}
+              </Text>
+            </TouchableOpacity>
+
+            {qualityMenuOpen && (
+              <View style={styles.qualityPopover}>
+                {(
+                  [
+                    { key: '1080p', label: '1080p' },
+                    { key: 'auto', label: 'Авто' },
+                  ] as const
+                ).map((opt) => {
+                  const active = qualityMode === opt.key;
+                  return (
+                    <TouchableOpacity
+                      key={opt.key}
+                      style={[styles.qualityOption, active && styles.qualityOptionActive]}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        setQualityMode(opt.key);
+                        setQualityMenuOpen(false);
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.qualityOptionText,
+                          active && styles.qualityOptionTextActive,
+                        ]}
+                      >
+                        {active ? `✓ ${opt.label}` : opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            )}
+          </View>
         )}
-        {episode < totalEpisodes && (
-          <TouchableOpacity
-            style={styles.epNavBtn}
-            onPress={() => onChangeEpisode(episode + 1)}
-          >
-            <Text style={styles.epNavBtnText}>{episode + 1} ⏭</Text>
-          </TouchableOpacity>
-        )}
+
         {Platform.OS !== 'web' && (
           <TouchableOpacity style={styles.epNavBtn} onPress={toggleOrientation}>
             <Text style={styles.epNavBtnText}>⛶</Text>
@@ -1315,6 +1409,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 setActiveDrawer('none');
                 return;
               }
+              if (qualityMenuOpen) {
+                setQualityMenuOpen(false);
+                return;
+              }
 
               const ne = e.nativeEvent as any;
               const locX = typeof ne?.locationX === 'number' ? ne.locationX : playerWidth / 2;
@@ -1350,17 +1448,19 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               }
               singleTapTimerRef.current = setTimeout(() => {
                 singleTapTimerRef.current = null;
+                setQualityMenuOpen(false);
                 setControlsVisible((v) => !v);
               }, 240);
             }}
           >
-            {currentStreamUri ? (
+            {effectiveVideoUri ? (
               <VideoSurface
                 ref={videoRef}
-                uri={currentStreamUri}
+                uri={effectiveVideoUri}
                 headers={effectiveStreamHeaders}
                 playing={playing}
                 playbackRate={isSpeed2x ? 2 : 1}
+                preferredQuality={qualityMode}
                 initialPositionSec={resumePositionSec}
                 onProgress={handleProgress}
                 onReady={(dur, embedded) => {
@@ -1403,7 +1503,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
             {isSpeed2x ? (
               <View pointerEvents="none" style={styles.speed2xBadge}>
-                <Text style={styles.speed2xText}>⏩ 2x</Text>
+                <Text style={styles.speed2xText}>2x ▸▸</Text>
               </View>
             ) : null}
 
@@ -1476,7 +1576,29 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                   <View />
                 )}
 
-                <View style={styles.bottomBar}>
+                {currentStreamUri && !isEmbedMode ? (
+                  <TouchableOpacity
+                    style={styles.floatingSkip85}
+                    onPress={(e) => {
+                      e.stopPropagation?.();
+                      handleSeekBy(85);
+                    }}
+                  >
+                    <Text style={styles.floatingSkip85Text}>+85с Опенинг ▸</Text>
+                  </TouchableOpacity>
+                ) : null}
+
+                <View
+                  style={[
+                    styles.bottomBar,
+                    Platform.OS === 'web'
+                      ? ({
+                          backgroundImage:
+                            'linear-gradient(to top, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0) 100%)',
+                        } as any)
+                      : null,
+                  ]}
+                >
                   {currentStreamUri && isDraggingSeek && previewTimeSec !== null && durationSec > 0 ? (
                     (() => {
                       const previewW = activePreviewCue ? activePreviewCue.w : 92;
@@ -1670,6 +1792,18 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             <ScrollView style={styles.drawerScroll}>
               <View style={styles.drawerRowWrap}>
                 <TouchableOpacity
+                  style={[styles.chipBtn, subtitlesEnabled && styles.chipBtnSelected]}
+                  onPress={() => {
+                    if (!selectedSubId && subtitleTracks.length > 0) {
+                      setSelectedSubId(subtitleTracks[0].id);
+                    }
+                    setSubtitlesEnabled(true);
+                  }}
+                >
+                  <Text style={styles.chipBtnText}>Включить</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
                   style={[styles.chipBtn, !subtitlesEnabled && styles.chipBtnSelected]}
                   onPress={() => setSubtitlesEnabled(false)}
                 >
@@ -1758,7 +1892,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               </View>
 
               <Text style={styles.sectionLabel}>
-                Автопоиск русских субтитров (OpenSubtitles REST API)
+                Автопоиск русских субтитров (OpenSubtitles → SubDL → Animetosho → Fansubs.ru)
               </Text>
               <TouchableOpacity
                 style={styles.uploadFileBtn}
@@ -1767,23 +1901,34 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                   if (!anime) return;
                   try {
                     setOpenSubSearching(true);
-                    setSubLoadStatus('Поиск русских субтитров в OpenSubtitles...');
+                    setSubLoadStatus('Поиск русских субтитров по источникам...');
                     const q = anime.titleEn || anime.titleRomaji || anime.titleRu;
-                    const found = await searchOpenSubtitles({
+                    const res = await searchSubtitlesWaterfall({
                       apiKey: openSubtitlesApiKey,
                       malId: anime.malId,
                       query: q,
+                      titleEn: anime.titleEn,
+                      titleRomaji: anime.titleRomaji,
+                      titleRu: anime.titleRu,
                       episode,
+                      serverUrl,
                       language: 'ru',
                     });
-                    setOpenSubResults(found);
+                    setOpenSubResults(res.results);
+                    const provLabels: Record<SubtitleProvider, string> = {
+                      opensubtitles: 'OpenSubtitles',
+                      subdl: 'SubDL',
+                      animetosho: 'Animetosho',
+                      fansubs: 'Fansubs.ru',
+                    };
+                    const provName = res.provider ? provLabels[res.provider] : 'источникам';
                     setSubLoadStatus(
-                      found.length > 0
-                        ? `Найдено русских субтитров: ${found.length}. Нажмите на нужный релиз ниже:`
-                        : `По запросу «${q}» (эп. ${episode}) на OpenSubtitles ничего не найдено.`
+                      res.results.length > 0
+                        ? `Найдено в ${provName}: ${res.results.length}. Нажмите на нужный релиз ниже:`
+                        : `По запросу «${q}» (эп. ${episode}) ни в одном источнике сабы не найдены.`
                     );
                   } catch (err: any) {
-                    setSubLoadStatus(err?.message || 'Ошибка поиска OpenSubtitles');
+                    setSubLoadStatus(err?.message || 'Ошибка поиска субтитров');
                   } finally {
                     setOpenSubSearching(false);
                   }
@@ -1791,8 +1936,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               >
                 <Text style={styles.uploadFileBtnText}>
                   {openSubSearching
-                    ? '⏳ Ищем на OpenSubtitles...'
-                    : `🔍 Найти RU сабы к серии ${episode} (OpenSubtitles)`}
+                    ? '⏳ Ищем по источникам...'
+                    : `🔍 Найти RU сабы к серии ${episode}`}
                 </Text>
               </TouchableOpacity>
 
@@ -2135,23 +2280,26 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     justifyContent: 'space-between',
-    backgroundColor: 'rgba(0, 0, 0, 0.35)',
+    backgroundColor: 'rgba(0, 0, 0, 0.2)',
     zIndex: 25,
   },
   topBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingTop: Platform.OS === 'ios' ? 46 : 18,
+    paddingTop: Platform.OS === 'ios' ? 42 : 14,
     paddingHorizontal: 14,
-    paddingBottom: 10,
-    backgroundColor: 'rgba(7, 9, 15, 0.82)',
+    paddingBottom: 14,
+    backgroundColor: 'transparent',
     gap: 10,
+    zIndex: 30,
   },
   backBtn: {
-    backgroundColor: 'rgba(255,255,255,0.12)',
+    backgroundColor: 'rgba(15, 18, 26, 0.65)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
     paddingHorizontal: 12,
     paddingVertical: 8,
-    borderRadius: 8,
+    borderRadius: 10,
   },
   backBtnText: {
     color: '#FFFFFF',
@@ -2160,11 +2308,15 @@ const styles = StyleSheet.create({
   },
   titleBlock: {
     flex: 1,
+    minWidth: 0,
   },
   animeTitle: {
     color: '#FFFFFF',
     fontSize: 15,
     fontWeight: '700',
+    textShadowColor: 'rgba(0, 0, 0, 0.85)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 4,
   },
   epMetaRow: {
     flexDirection: 'row',
@@ -2173,8 +2325,11 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   epSubtitle: {
-    color: '#CBD5E1',
+    color: '#E2E8F0',
     fontSize: 12,
+    textShadowColor: 'rgba(0, 0, 0, 0.85)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
   },
   sourceBadge: {
     backgroundColor: COLORS.accentSoft,
@@ -2189,16 +2344,92 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '600',
   },
+  centerEpNav: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 6,
+  },
+  epCenterNavBtn: {
+    backgroundColor: 'rgba(15, 18, 26, 0.68)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 20,
+  },
+  epCenterNextBtn: {
+    backgroundColor: 'rgba(139, 92, 246, 0.35)',
+    borderColor: 'rgba(167, 139, 250, 0.6)',
+  },
+  epCenterNavText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
   topActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 8,
+  },
+  qualityAnchor: {
+    position: 'relative',
+    zIndex: 40,
+  },
+  gearBtn: {
+    backgroundColor: 'rgba(15, 18, 26, 0.68)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 10,
+  },
+  gearBtnActive: {
+    borderColor: COLORS.accent,
+    backgroundColor: 'rgba(139, 92, 246, 0.28)',
+  },
+  gearBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  qualityPopover: {
+    position: 'absolute',
+    top: 40,
+    right: 0,
+    minWidth: 112,
+    backgroundColor: 'rgba(15, 18, 26, 0.94)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    borderRadius: 12,
+    padding: 4,
+    gap: 2,
+    zIndex: 60,
+  },
+  qualityOption: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  qualityOptionActive: {
+    backgroundColor: 'rgba(139, 92, 246, 0.28)',
+  },
+  qualityOptionText: {
+    color: '#CBD5E1',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  qualityOptionTextActive: {
+    color: '#FFFFFF',
+    fontWeight: '700',
   },
   epNavBtn: {
-    backgroundColor: 'rgba(255,255,255,0.14)',
+    backgroundColor: 'rgba(15, 18, 26, 0.65)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
     paddingHorizontal: 10,
     paddingVertical: 7,
-    borderRadius: 8,
+    borderRadius: 10,
   },
   epNavBtnText: {
     color: '#FFFFFF',
@@ -2215,7 +2446,7 @@ const styles = StyleSheet.create({
     width: 52,
     height: 52,
     borderRadius: 26,
-    backgroundColor: 'rgba(15, 23, 42, 0.75)',
+    backgroundColor: 'rgba(15, 23, 42, 0.72)',
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1,
@@ -2232,18 +2463,21 @@ const styles = StyleSheet.create({
   },
   speed2xBadge: {
     position: 'absolute',
-    top: Platform.OS === 'ios' ? 92 : 66,
+    top: Platform.OS === 'ios' ? 62 : 34,
     alignSelf: 'center',
-    backgroundColor: 'rgba(139, 92, 246, 0.92)',
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 16,
+    backgroundColor: 'rgba(12, 14, 18, 0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    paddingHorizontal: 16,
+    paddingVertical: 7,
+    borderRadius: 999,
     zIndex: 45,
   },
   speed2xText: {
     color: '#FFFFFF',
     fontSize: 14,
-    fontWeight: '800',
+    fontWeight: '700',
+    letterSpacing: 0.4,
   },
   doubleTapBadge: {
     position: 'absolute',
@@ -2261,16 +2495,22 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '800',
   },
-  pillSkip90: {
-    backgroundColor: 'rgba(139, 92, 246, 0.28)',
-    borderColor: COLORS.accent,
+  floatingSkip85: {
+    position: 'absolute',
+    right: 26,
+    bottom: 108,
+    backgroundColor: 'rgba(15, 18, 26, 0.82)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.24)',
     paddingHorizontal: 16,
-    paddingVertical: 9,
+    paddingVertical: 10,
+    borderRadius: 22,
+    zIndex: 35,
   },
-  pillSkip90Text: {
+  floatingSkip85Text: {
     color: '#FFFFFF',
     fontSize: 13,
-    fontWeight: '800',
+    fontWeight: '700',
   },
   playCircle: {
     width: 68,
@@ -2287,9 +2527,9 @@ const styles = StyleSheet.create({
   },
   bottomBar: {
     paddingHorizontal: 14,
-    paddingTop: 10,
-    paddingBottom: Platform.OS === 'ios' ? 28 : Platform.OS === 'android' ? 46 : 14,
-    backgroundColor: 'rgba(7, 9, 15, 0.88)',
+    paddingTop: 18,
+    paddingBottom: Platform.OS === 'ios' ? 24 : 16,
+    backgroundColor: 'transparent',
   },
   timelineRow: {
     flexDirection: 'row',
@@ -2298,10 +2538,13 @@ const styles = StyleSheet.create({
     marginBottom: 10,
   },
   timeLabel: {
-    color: '#E2E8F0',
+    color: '#F1F5F9',
     fontSize: 12,
     fontVariant: ['tabular-nums'],
     minWidth: 42,
+    textShadowColor: 'rgba(0, 0, 0, 0.85)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
   },
   seekTrackHitbox: {
     flex: 1,

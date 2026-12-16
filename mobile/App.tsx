@@ -386,10 +386,12 @@ export default function App() {
             serverAnimeIds={serverAnimeIds}
             customLinkedAnimeIds={customLinkedAnimeIds}
             favoriteIds={favoriteIds}
+            watchHistory={watchHistory}
             coverQualityMode={coverQualityMode}
             customCovers={customCovers}
             onChangeCoverQualityMode={handleChangeCoverQualityMode}
             onToggleFavorite={handleToggleFavorite}
+            onResumeHistory={handleResumeFromHistory}
             onSelectAnime={(anime) => {
               setSelectedAnime(anime);
               setDetailVisible(true);
