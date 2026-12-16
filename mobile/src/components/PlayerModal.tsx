@@ -1168,26 +1168,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       })}
 
       {!isEmbedMode &&
-        embeddedAudioTracks.map((track) => {
-          const active = selectedEmbeddedAudioId === track.id;
-          return (
-            <TouchableOpacity
-              key={track.id}
-              style={[styles.pill, active && styles.pillActive]}
-              onPress={() => {
-                setSelectedEmbeddedAudioId(track.id);
-                videoRef.current?.setEmbeddedAudioTrack?.(track.id);
-              }}
-            >
-              <Text style={[styles.pillText, active && styles.pillTextActive]}>
-                🎧 {track.label}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
-
-      {!isEmbedMode &&
-        availableQualities.length > 0 &&
+        availableQualities.length > 1 &&
         availableQualities.map((q) => {
           const active = selectedQuality === q;
           return (
@@ -1209,24 +1190,13 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         onPress={() => setActiveDrawer((d) => (d === 'subtitles' ? 'none' : 'subtitles'))}
       >
         <Text style={styles.pillText}>
-          CC Русские сабы{' '}
+          CC Сабы{' '}
           {subtitlesEnabled
             ? subtitleOffsetSec !== 0
               ? `(${subtitleOffsetSec > 0 ? '+' : ''}${subtitleOffsetSec}с)`
               : '(ВКЛ)'
             : '(ВЫКЛ)'}
         </Text>
-      </TouchableOpacity>
-
-      <TouchableOpacity
-        style={styles.pill}
-        onPress={() => setActiveDrawer((d) => (d === 'source' ? 'none' : 'source'))}
-      >
-        <Text style={styles.pillText}>🔗 Источник / YouTube</Text>
-      </TouchableOpacity>
-
-      <TouchableOpacity style={styles.pill} onPress={startAnikotoAutoSniff}>
-        <Text style={styles.pillText}>🔍 Найти поток</Text>
       </TouchableOpacity>
 
       {!isEmbedMode && currentStreamUri ? (
@@ -1334,9 +1304,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               }
             }}
             onPressOut={() => {
-              if (isSpeed2x) {
-                setIsSpeed2x(false);
-              }
+              setIsSpeed2x(false);
             }}
             onPress={(e) => {
               if (skipToggleAfterLongPressRef.current) {

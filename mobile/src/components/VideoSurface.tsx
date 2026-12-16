@@ -129,7 +129,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
     }, [player, playing, onReady, onProgress, onBufferingChange, onEnded, onError]);
 
     return (
-      <View style={styles.container}>
+      <View pointerEvents="none" style={styles.container}>
         <VideoView
           player={player}
           style={StyleSheet.absoluteFill}
