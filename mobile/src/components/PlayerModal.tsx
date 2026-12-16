@@ -147,6 +147,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     undefined
   );
   const autoSubAttemptedRef = useRef<string | null>(null);
+  const savedProgressRef = useRef<WatchProgress | undefined>(savedProgress);
+  savedProgressRef.current = savedProgress;
+  const initializedEpKeyRef = useRef<string>('');
 
   const ensureAutoRussianSubtitles = useCallback(
     async (sourceForEp: EpisodeSource) => {
@@ -239,9 +242,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         setSelectedSubId(subs[0]?.id || null);
         if (subs.length > 0) setSubtitlesEnabled(true);
 
+        const sp = savedProgressRef.current;
         const audioPref =
-          savedProgress && savedProgress.episode === episode && savedProgress.preferredAudio
-            ? savedProgress.preferredAudio
+          sp && sp.episode === episode && sp.preferredAudio
+            ? sp.preferredAudio
             : 'JP';
         const avail = Object.keys(resolved.tracks || {});
         setSelectedAudio(avail.includes(audioPref) ? audioPref : avail[0] || 'JP');
@@ -270,9 +274,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       setSelectedSubId(subs[0]?.id || null);
       if (subs.length > 0) setSubtitlesEnabled(true);
 
+      const sp = savedProgressRef.current;
       const audioPref =
-        savedProgress && savedProgress.episode === episode && savedProgress.preferredAudio
-          ? savedProgress.preferredAudio
+        sp && sp.episode === episode && sp.preferredAudio
+          ? sp.preferredAudio
           : 'JP';
       const avail = Object.keys(direct.tracks || {});
       setSelectedAudio(avail.includes(audioPref) ? audioPref : avail[0] || 'JP');
@@ -290,10 +295,19 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       setSnifferStatus(`Ищем «${anime.titleEn || anime.titleRomaji || anime.titleRu}»…`);
       setSnifferUri(buildAnikotoSearchPageUrl(anime));
     }
-  }, [anime, episode, serverUrl, savedProgress, ensureAutoRussianSubtitles]);
+  }, [anime, episode, serverUrl, ensureAutoRussianSubtitles]);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      initializedEpKeyRef.current = '';
+      return;
+    }
+    const epKey = `${anime?.malId || ''}:${episode}:${initialSource ? 'src' : 'auto'}`;
+    if (initializedEpKeyRef.current === epKey) {
+      return;
+    }
+    initializedEpKeyRef.current = epKey;
+
     const isEphemeralAnikoto =
       initialSource?.sourceLabel === 'Web-плеер' ||
       initialSource?.sourceLabel === 'Anikoto Direct';
@@ -303,14 +317,16 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setPlayerError(null);
     setActiveDrawer('none');
 
+    const sp = savedProgressRef.current;
     const startAudio =
-      savedProgress && savedProgress.episode === episode && savedProgress.preferredAudio
-        ? savedProgress.preferredAudio
+      sp && sp.episode === episode && sp.preferredAudio
+        ? sp.preferredAudio
         : 'JP';
     const startPos =
-      savedProgress && savedProgress.episode === episode ? savedProgress.positionSec : 0;
-    const startOffset = savedProgress ? savedProgress.subtitleOffsetSec || 0 : 0;
+      sp && sp.episode === episode ? sp.positionSec : 0;
+    const startOffset = sp ? sp.subtitleOffsetSec || 0 : 0;
 
+    lastSavedSecRef.current = startPos;
     setSelectedAudio(startAudio);
     setResumePositionSec(startPos);
     setCurrentTimeSec(startPos);
@@ -1105,18 +1121,33 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
                 {currentStreamUri ? (
                   <View pointerEvents="box-none" style={styles.centerControls}>
-                    <TouchableOpacity style={styles.skipCircle} onPress={() => handleSeekBy(-10)}>
+                    <TouchableOpacity
+                      style={styles.skipCircle}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        handleSeekBy(-10);
+                      }}
+                    >
                       <Text style={styles.skipText}>-10с</Text>
                     </TouchableOpacity>
 
                     <TouchableOpacity
                       style={styles.playCircle}
-                      onPress={() => setPlaying((p) => !p)}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        setPlaying((p) => !p);
+                      }}
                     >
                       <Text style={styles.playText}>{playing ? '❚❚' : '▶'}</Text>
                     </TouchableOpacity>
 
-                    <TouchableOpacity style={styles.skipCircle} onPress={() => handleSeekBy(10)}>
+                    <TouchableOpacity
+                      style={styles.skipCircle}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        handleSeekBy(10);
+                      }}
+                    >
                       <Text style={styles.skipText}>+10с</Text>
                     </TouchableOpacity>
                   </View>
@@ -1134,15 +1165,31 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                           setSeekBarWidth(Math.max(1, e.nativeEvent.layout.width))
                         }
                         onPress={(e) => {
+                          e.stopPropagation?.();
                           if (durationSec <= 0) return;
-                          const locX = e.nativeEvent.locationX ?? 0;
-                          const ratio = Math.min(1, Math.max(0, locX / seekBarWidth));
+                          const ne = e.nativeEvent as any;
+                          const targetEl = e.currentTarget as any;
+                          let locX = ne?.locationX;
+                          let width = seekBarWidth;
+                          if (
+                            typeof targetEl?.getBoundingClientRect === 'function' &&
+                            typeof ne?.clientX === 'number'
+                          ) {
+                            const rect = targetEl.getBoundingClientRect();
+                            locX = ne.clientX - rect.left;
+                            if (rect.width > 0) width = rect.width;
+                          } else if (typeof locX !== 'number') {
+                            locX = ne?.offsetX ?? 0;
+                          }
+                          const ratio = Math.min(1, Math.max(0, (locX || 0) / Math.max(1, width)));
                           const target = ratio * durationSec;
                           videoRef.current?.seekTo(target);
                           setCurrentTimeSec(target);
+                          lastSavedSecRef.current = target;
+                          persistCurrentProgress(target, durationSec, selectedAudio, subtitleOffsetSec);
                         }}
                       >
-                        <View style={styles.seekTrackBg}>
+                        <View pointerEvents="none" style={styles.seekTrackBg}>
                           <View
                             style={[styles.seekTrackFill, { width: `${progressRatio * 100}%` }]}
                           />
