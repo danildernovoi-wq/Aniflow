@@ -22,20 +22,23 @@ interface LibraryScreenProps {
   onRemoveFavorite: (anime: AnimeItem) => void;
 }
 
+const MONTHS_RU = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+
 function formatHistoryDate(ts: number): string {
   if (!ts) return '';
   const d = new Date(ts);
   const now = new Date();
   const pad = (n: number) => (n < 10 ? `0${n}` : String(n));
   const timeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const dateStr = `${d.getDate()} ${MONTHS_RU[d.getMonth()]}`;
 
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const itemDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   const diffDays = Math.round((today - itemDay) / 86400000);
 
-  if (diffDays === 0) return `Сегодня, ${timeStr}`;
-  if (diffDays === 1) return `Вчера, ${timeStr}`;
-  return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}, ${timeStr}`;
+  if (diffDays === 0) return `Сегодня, ${dateStr} • ${timeStr}`;
+  if (diffDays === 1) return `Вчера, ${dateStr} • ${timeStr}`;
+  return `${dateStr} ${d.getFullYear()} • ${timeStr}`;
 }
 
 export const LibraryScreen: React.FC<LibraryScreenProps> = ({
