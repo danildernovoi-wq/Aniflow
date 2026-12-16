@@ -473,12 +473,29 @@ async function handleProxyRequest(req, res, parsedUrl, serverBaseUrl) {
     upHeaders.Range = req.headers.range;
   }
 
-  const upRes = await fetch(targetUrl, { headers: upHeaders });
+  const ac = new AbortController();
+  const onClientClose = () => {
+    if (!res.writableEnded) {
+      ac.abort();
+    }
+  };
+  res.on('close', onClientClose);
+
+  let upRes;
+  try {
+    upRes = await fetch(targetUrl, { headers: upHeaders, signal: ac.signal });
+  } catch (err) {
+    res.off('close', onClientClose);
+    if (err && err.name === 'AbortError') return;
+    throw err;
+  }
+
   const contentType = upRes.headers.get('content-type') || '';
   const isM3u8 = /\.m3u8(\?|$)/i.test(targetUrl) || /mpegurl/i.test(contentType);
 
   if (isM3u8 && upRes.ok) {
     const text = await upRes.text();
+    res.off('close', onClientClose);
     const rewritten = text
       .split(/\r?\n/)
       .map((line) => {
@@ -495,12 +512,14 @@ async function handleProxyRequest(req, res, parsedUrl, serverBaseUrl) {
       })
       .join('\n');
 
-    res.writeHead(200, {
-      'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-      'Content-Length': Buffer.byteLength(rewritten, 'utf8'),
-      'Cache-Control': 'no-cache',
-    });
-    res.end(rewritten);
+    if (!res.writableEnded) {
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+        'Content-Length': Buffer.byteLength(rewritten, 'utf8'),
+        'Cache-Control': 'no-cache',
+      });
+      res.end(rewritten);
+    }
     return;
   }
 
@@ -519,8 +538,23 @@ async function handleProxyRequest(req, res, parsedUrl, serverBaseUrl) {
 
   res.writeHead(upRes.status, outHeaders);
   if (upRes.body) {
-    Readable.fromWeb(upRes.body).pipe(res);
+    const upStream = Readable.fromWeb(upRes.body);
+    upStream.on('error', () => {
+      res.off('close', onClientClose);
+      if (!res.writableEnded) {
+        try { res.end(); } catch {}
+      }
+    });
+    res.on('error', () => {
+      res.off('close', onClientClose);
+      try { upStream.destroy(); } catch {}
+    });
+    upStream.on('end', () => {
+      res.off('close', onClientClose);
+    });
+    upStream.pipe(res);
   } else {
+    res.off('close', onClientClose);
     res.end();
   }
 }
