@@ -135,9 +135,11 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const seenVtt = useRef<Set<string>>(new Set());
   const currentSourceRef = useRef<EpisodeSource | null>(initialSource);
   const [snifferOpen, setSnifferOpen] = useState<boolean>(false);
+  const [snifferExpanded, setSnifferExpanded] = useState<boolean>(false);
   const [snifferStatus, setSnifferStatus] = useState<string>('Поиск потока…');
-const [manualAnikotoUrl, setManualAnikotoUrl] = useState<string>('');
+  const [manualAnikotoUrl, setManualAnikotoUrl] = useState<string>('');
   const [snifferUri, setSnifferUri] = useState<string>('');
+  const autoSubAttemptedRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!visible) return;
@@ -628,7 +630,53 @@ const [manualAnikotoUrl, setManualAnikotoUrl] = useState<string>('');
     setSelectedAudio('EN');
     setPlayerError(null);
     setSnifferOpen(false);
-  }, [anime, episode, onSaveCustomSource]);
+    setSnifferExpanded(false);
+
+    const attemptKey = `${anime.malId}:${episode}`;
+    if (
+      mergedSubs.length === 0 &&
+      openSubtitlesApiKey.trim() &&
+      autoSubAttemptedRef.current !== attemptKey
+    ) {
+      autoSubAttemptedRef.current = attemptKey;
+      const q = anime.titleEn || anime.titleRomaji || anime.titleRu;
+      searchOpenSubtitles({
+        apiKey: openSubtitlesApiKey,
+        query: q,
+        episode,
+        language: 'ru',
+      })
+        .then(async (found) => {
+          if (!found.length) return;
+          const top = found[0];
+          const dl = await downloadOpenSubtitleFile({
+            apiKey: openSubtitlesApiKey,
+            fileId: top.fileId,
+            fileName: top.fileName,
+          });
+          const autoTrack: SubtitleTrack = {
+            id: `os-auto-${top.fileId}`,
+            lang: 'ru',
+            label: `RU (OpenSubtitles)`,
+            format: detectSubtitleFormat(top.fileName),
+            rawContent: dl.rawContent,
+          };
+          const updated: EpisodeSource = {
+            ...next,
+            subtitles: [...next.subtitles, autoTrack],
+          };
+          currentSourceRef.current = updated;
+          onSaveCustomSource(updated);
+          setActiveSource(updated);
+          setSubtitleTracks(updated.subtitles);
+          setSelectedSubId(autoTrack.id);
+          setSubtitlesEnabled(true);
+        })
+        .catch(() => {
+          // Ignore silent background OpenSubtitles errors
+        });
+    }
+  }, [anime, episode, onSaveCustomSource, openSubtitlesApiKey]);
 
   const handleSnifferMessage = useCallback(
     (raw: string) => {
@@ -671,7 +719,7 @@ const [manualAnikotoUrl, setManualAnikotoUrl] = useState<string>('');
       }
 
       if (msg.type === 'vtt') {
-        if (!/rus|russian/i.test(msg.url)) return;
+        if (!/(\b|[_-])ru(\b|[_-])|rus|russian/i.test(msg.url)) return;
         if (seenVtt.current.has(msg.url)) return;
         seenVtt.current.add(msg.url);
         pendingRef.current.vtts.push(msg.url);
@@ -775,17 +823,17 @@ const [manualAnikotoUrl, setManualAnikotoUrl] = useState<string>('');
         onPress={async () => {
           if (!anime) return;
           const anyAnime = anime as any;
-          // 1. Проверяем явно переданный pageUrl или кеш в AsyncStorage
           const explicitBase = anyAnime.pageUrl ? extractAnikotoBaseUrl(anyAnime.pageUrl) : null;
           const cachedBase = explicitBase || (await getSavedAnikotoBaseUrl(anime.malId));
 
+          setActiveDrawer('none');
+          setSnifferExpanded(false);
           if (cachedBase) {
-            setSnifferStatus(`Загрузка серии ${episode}…`);
+            setSnifferStatus(`Загрузка серии ${episode} в фоне…`);
             setSnifferUri(buildAnikotoEpisodeUrl(cachedBase, episode));
             setSnifferOpen(true);
           } else {
-            // 2. Если в кеше пусто — сначала открываем страницу поиска Anikoto
-            setSnifferStatus(`Ищем «${anime.titleEn || anime.titleRu}» на Anikoto…`);
+            setSnifferStatus(`Ищем «${anime.titleEn || anime.titleRomaji || anime.titleRu}»…`);
             setSnifferUri(buildAnikotoSearchPageUrl(anime));
             setSnifferOpen(true);
           }
@@ -1313,21 +1361,63 @@ const [manualAnikotoUrl, setManualAnikotoUrl] = useState<string>('');
           </View>
         )}
 
-        {/* Sniffer WebView Overlay */}
-                {snifferOpen && snifferUri ? (
-          <View style={styles.snifferOverlay}>
-            <View style={styles.snifferBar}>
-              <Text style={styles.snifferTitle} numberOfLines={1}>{snifferStatus}</Text>
-              <TouchableOpacity onPress={() => setSnifferOpen(false)}>
-                <Text style={styles.drawerClose}>Закрыть ✕</Text>
-              </TouchableOpacity>
+        {/* Background / Expandable Sniffer WebView */}
+        {snifferOpen && snifferUri ? (
+          <>
+            {!snifferExpanded && (
+              <View style={styles.snifferToast}>
+                <ActivityIndicator size="small" color={COLORS.accent} />
+                <Text style={styles.snifferToastText} numberOfLines={1}>
+                  {snifferStatus}
+                </Text>
+                <TouchableOpacity
+                  style={styles.snifferToastBtn}
+                  onPress={() => setSnifferExpanded(true)}
+                >
+                  <Text style={styles.snifferToastBtnText}>Открыть</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => {
+                    setSnifferOpen(false);
+                    setSnifferExpanded(false);
+                  }}
+                >
+                  <Text style={styles.drawerClose}>✕</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+            <View
+              style={snifferExpanded ? styles.snifferOverlay : styles.snifferHidden}
+              pointerEvents={snifferExpanded ? 'auto' : 'none'}
+            >
+              {snifferExpanded && (
+                <View style={styles.snifferBar}>
+                  <Text style={styles.snifferTitle} numberOfLines={1}>
+                    {snifferStatus}
+                  </Text>
+                  <TouchableOpacity
+                    style={{ marginRight: 14 }}
+                    onPress={() => setSnifferExpanded(false)}
+                  >
+                    <Text style={styles.drawerClose}>Свернуть</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setSnifferOpen(false);
+                      setSnifferExpanded(false);
+                    }}
+                  >
+                    <Text style={styles.drawerClose}>Закрыть ✕</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+              <EmbedSurface
+                uri={snifferUri}
+                onSnifferMessage={handleSnifferMessage}
+                snifferMode
+              />
             </View>
-            <EmbedSurface
-              uri={snifferUri}
-              onSnifferMessage={handleSnifferMessage}
-              snifferMode
-            />
-          </View>
+          </>
         ) : null}
 
       </View>
@@ -1800,6 +1890,47 @@ const styles = StyleSheet.create({
     marginRight: 12,
     color: COLORS.textPrimary,
     fontSize: 15,
+    fontWeight: '700',
+  },
+  snifferHidden: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    opacity: 0.01,
+    top: -10,
+    left: -10,
+  },
+  snifferToast: {
+    position: 'absolute',
+    top: Platform.OS === 'ios' ? 92 : 66,
+    left: 14,
+    right: 14,
+    zIndex: 55,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: 'rgba(18, 22, 36, 0.94)',
+    borderWidth: 1,
+    borderColor: 'rgba(139, 92, 246, 0.45)',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  snifferToastText: {
+    flex: 1,
+    color: COLORS.textPrimary,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  snifferToastBtn: {
+    backgroundColor: COLORS.accent,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+  },
+  snifferToastBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
     fontWeight: '700',
   },
 });
