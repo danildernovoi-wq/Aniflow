@@ -110,6 +110,7 @@ const SNIFFER_HOOK = `
 
   if (window.location.pathname.indexOf('/filter') !== 0 && window.performance && performance.getEntriesByType) {
     var seenPerf = {};
+    var triedAutoPlay = 0;
     setInterval(function() {
       try {
         var entries = performance.getEntriesByType('resource') || [];
@@ -121,6 +122,20 @@ const SNIFFER_HOOK = `
             seenPerf[ru] = true;
             send(rt, ru);
           }
+        }
+        if (triedAutoPlay < 8) {
+          triedAutoPlay++;
+          var vids = document.querySelectorAll('video');
+          for (var v = 0; v < vids.length; v++) {
+            if (vids[v].paused && vids[v].play) {
+              vids[v].muted = true;
+              vids[v].play().catch(function() {});
+            }
+          }
+          var playBtn = document.querySelector(
+            '.jw-icon-display, .plyr__control--overlaid, .vjs-big-play-button, button[aria-label*="Play" i], .btn-play'
+          );
+          if (playBtn && playBtn.click) playBtn.click();
         }
       } catch (e) {}
     }, 1500);
@@ -244,6 +259,8 @@ export const EmbedSurface: React.FC<EmbedSurfaceProps> = ({
           allowsFullscreenVideo
           allowsInlineMediaPlayback
           mediaPlaybackRequiresUserAction={false}
+          setSupportMultipleWindows={false}
+          onShouldStartLoadWithRequest={(req) => /^(https?|about|blob|data):/i.test(req.url)}
           injectedJavaScriptBeforeContentLoaded={snifferMode ? SNIFFER_HOOK : undefined}
           injectedJavaScriptForMainFrameOnly={snifferMode ? false : true}
           onMessage={handleMessage}

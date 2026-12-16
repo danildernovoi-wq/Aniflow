@@ -141,11 +141,34 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const [snifferUri, setSnifferUri] = useState<string>('');
   const autoSubAttemptedRef = useRef<string | null>(null);
 
+  const startAnikotoAutoSniff = useCallback(async () => {
+    if (!anime) return;
+    seenMaster.current = null;
+    seenVtt.current.clear();
+    pendingRef.current = { vtts: [] };
+
+    const anyAnime = anime as any;
+    const explicitBase = anyAnime.pageUrl ? extractAnikotoBaseUrl(anyAnime.pageUrl) : null;
+    const cachedBase = explicitBase || (await getSavedAnikotoBaseUrl(anime.malId));
+
+    setActiveDrawer('none');
+    setSnifferExpanded(false);
+    if (cachedBase) {
+      setSnifferStatus(`Загрузка серии ${episode} с Anikoto…`);
+      setSnifferUri(buildAnikotoEpisodeUrl(cachedBase, episode));
+      setSnifferOpen(true);
+    } else {
+      setSnifferStatus(`Ищем «${anime.titleEn || anime.titleRomaji || anime.titleRu}»…`);
+      setSnifferUri(buildAnikotoSearchPageUrl(anime));
+      setSnifferOpen(true);
+    }
+  }, [anime, episode]);
+
   useEffect(() => {
     if (!visible) return;
     setActiveSource(initialSource);
     setPlayerError(null);
-    setActiveDrawer(initialSource ? 'none' : 'source');
+    setActiveDrawer('none');
 
     const startAudio =
       savedProgress && savedProgress.episode === episode && savedProgress.preferredAudio
@@ -172,7 +195,11 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setCustomJpUrl(initialSource?.isDemo ? '' : jpTrack);
     setCustomEnUrl(initialSource?.isDemo ? '' : enTrack);
     setCustomSourceSubUrl(initialSource?.isDemo ? '' : subs[0]?.url || '');
-  }, [visible, anime?.malId, episode, initialSource]);
+
+    if (!initialSource && anime && Platform.OS !== 'web') {
+      startAnikotoAutoSniff();
+    }
+  }, [visible, anime?.malId, episode, initialSource, startAnikotoAutoSniff]);
 
   useEffect(() => {
     if (!visible && isLandscape && Platform.OS !== 'web') {
@@ -186,11 +213,13 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   }, [activeSource]);
 
   useEffect(() => {
-    seenMaster.current = null;
-    seenVtt.current.clear();
-    pendingRef.current = { vtts: [] };
-    setSnifferOpen(false);
-    setSnifferUri('');
+    if (initialSource) {
+      seenMaster.current = null;
+      seenVtt.current.clear();
+      pendingRef.current = { vtts: [] };
+      setSnifferOpen(false);
+      setSnifferUri('');
+    }
   }, [anime?.malId, episode, initialSource]);
 
   const availableAudioKeys = useMemo(() => {
@@ -818,27 +847,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         <Text style={styles.pillText}>🔗 Источник / YouTube</Text>
       </TouchableOpacity>
 
-      <TouchableOpacity
-        style={styles.pill}
-        onPress={async () => {
-          if (!anime) return;
-          const anyAnime = anime as any;
-          const explicitBase = anyAnime.pageUrl ? extractAnikotoBaseUrl(anyAnime.pageUrl) : null;
-          const cachedBase = explicitBase || (await getSavedAnikotoBaseUrl(anime.malId));
-
-          setActiveDrawer('none');
-          setSnifferExpanded(false);
-          if (cachedBase) {
-            setSnifferStatus(`Загрузка серии ${episode} в фоне…`);
-            setSnifferUri(buildAnikotoEpisodeUrl(cachedBase, episode));
-            setSnifferOpen(true);
-          } else {
-            setSnifferStatus(`Ищем «${anime.titleEn || anime.titleRomaji || anime.titleRu}»…`);
-            setSnifferUri(buildAnikotoSearchPageUrl(anime));
-            setSnifferOpen(true);
-          }
-        }}
-      >
+      <TouchableOpacity style={styles.pill} onPress={startAnikotoAutoSniff}>
         <Text style={styles.pillText}>🔍 Найти поток</Text>
       </TouchableOpacity>
     </ScrollView>
@@ -952,14 +961,11 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             ) : (
               <View style={styles.emptyVideoPlaceholder}>
                 <Text style={styles.emptyVideoTitle}>
-                  Источник для серии {episode} ещё не указан
+                  {snifferOpen ? snifferStatus : `Серия ${episode} • Поток не загружен`}
                 </Text>
-                <Text style={styles.emptyVideoSub}>
-                  Вставьте прямую ссылку (.mp4 / .m3u8), легальное видео с YouTube (Ani-One / Muse Asia), импортируйте весь сезон списком или запустите тест 1080p.
-                </Text>
-                <TouchableOpacity style={styles.demoPrimaryBtn} onPress={handleStartBuiltinDemo}>
+                <TouchableOpacity style={styles.demoPrimaryBtn} onPress={startAnikotoAutoSniff}>
                   <Text style={styles.demoPrimaryBtnText}>
-                    ▶ Тест плеера: Демо 1080p (JP/EN + RU сабы)
+                    🔍 Найти и запустить серию с Anikoto
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -990,8 +996,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             {playerError ? (
               <View style={styles.errorBanner}>
                 <Text style={styles.errorText}>{playerError}</Text>
-                <TouchableOpacity style={styles.errorDemoBtn} onPress={handleStartBuiltinDemo}>
-                  <Text style={styles.errorDemoBtnText}>Демо 1080p</Text>
+                <TouchableOpacity style={styles.errorDemoBtn} onPress={startAnikotoAutoSniff}>
+                  <Text style={styles.errorDemoBtnText}>Переискать</Text>
                 </TouchableOpacity>
               </View>
             ) : null}
@@ -1269,9 +1275,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             </View>
 
             <ScrollView style={styles.drawerScroll}>
-              <TouchableOpacity style={styles.demoPrimaryBtn} onPress={handleStartBuiltinDemo}>
+              <TouchableOpacity style={styles.demoPrimaryBtn} onPress={startAnikotoAutoSniff}>
                 <Text style={styles.demoPrimaryBtnText}>
-                  ▶ Запустить Демо-поток 1080p (тест JP/EN дорожек + RU сабов)
+                  🔍 Найти серию {episode} на Anikoto автоматически
                 </Text>
               </TouchableOpacity>
 
@@ -1638,7 +1644,7 @@ const styles = StyleSheet.create({
   bottomBar: {
     paddingHorizontal: 14,
     paddingTop: 10,
-    paddingBottom: Platform.OS === 'ios' ? 28 : 14,
+    paddingBottom: Platform.OS === 'ios' ? 28 : Platform.OS === 'android' ? 46 : 14,
     backgroundColor: 'rgba(7, 9, 15, 0.88)',
   },
   timelineRow: {
@@ -1713,6 +1719,7 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderColor: COLORS.border,
     padding: 16,
+    paddingBottom: Platform.OS === 'android' ? 46 : 16,
     zIndex: 50,
   },
   drawerHeader: {

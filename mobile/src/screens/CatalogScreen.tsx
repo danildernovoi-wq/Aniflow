@@ -50,6 +50,8 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   const [filter, setFilter] = useState<CatalogFilter>('popular');
   const [searchInput, setSearchInput] = useState<string>('');
   const [debouncedSearch, setDebouncedSearch] = useState<string>('');
+  const [suggestions, setSuggestions] = useState<AnimeItem[]>([]);
+  const [showSuggestions, setShowSuggestions] = useState<boolean>(false);
   const [items, setItems] = useState<AnimeItem[]>([]);
   const [page, setPage] = useState<number>(1);
   const [loading, setLoading] = useState<boolean>(false);
@@ -58,10 +60,47 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
+    const q = searchInput.trim();
+    if (q.length < 2) {
+      setSuggestions([]);
+      setShowSuggestions(false);
+    } else {
+      const lower = q.toLowerCase();
+      const localMatches = items.filter((a) =>
+        [a.titleRu, a.titleEn, a.titleRomaji, a.titleJp].some(
+          (t) => t && t.toLowerCase().includes(lower)
+        )
+      );
+      if (localMatches.length > 0) {
+        setSuggestions(localMatches.slice(0, 6));
+        setShowSuggestions(true);
+      }
+    }
+
+    const suggestTimer = setTimeout(async () => {
+      if (q.length < 2) return;
+      try {
+        const res = await fetchAnimeCatalog({
+          page: 1,
+          limit: 6,
+          search: q,
+          filter: 'popular',
+        });
+        setSuggestions(res.slice(0, 6));
+        setShowSuggestions(res.length > 0);
+      } catch {
+        // Ignore suggestion fetch errors
+      }
+    }, 200);
+
     const timer = setTimeout(() => {
-      setDebouncedSearch(searchInput.trim());
-    }, 400);
-    return () => clearTimeout(timer);
+      setDebouncedSearch(q);
+    }, 350);
+
+    return () => {
+      clearTimeout(suggestTimer);
+      clearTimeout(timer);
+    };
   }, [searchInput]);
 
   const loadPage = useCallback(
@@ -109,18 +148,71 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
       <View style={styles.searchRow}>
         <TextInput
           value={searchInput}
-          onChangeText={setSearchInput}
-          placeholder="Поиск аниме на русском или английском..."
+          onChangeText={(txt) => {
+            setSearchInput(txt);
+            if (txt.trim().length >= 2) setShowSuggestions(true);
+          }}
+          onFocus={() => {
+            if (suggestions.length > 0 && searchInput.trim().length >= 2) {
+              setShowSuggestions(true);
+            }
+          }}
+          placeholder="Поиск (RU / EN / Romaji, от 2 букв)..."
           placeholderTextColor={COLORS.textMuted}
           style={styles.searchInput}
           returnKeyType="search"
         />
         {searchInput.length > 0 && (
-          <TouchableOpacity style={styles.clearBtn} onPress={() => setSearchInput('')}>
+          <TouchableOpacity
+            style={styles.clearBtn}
+            onPress={() => {
+              setSearchInput('');
+              setSuggestions([]);
+              setShowSuggestions(false);
+            }}
+          >
             <Text style={styles.clearBtnText}>✕</Text>
           </TouchableOpacity>
         )}
       </View>
+
+      {showSuggestions && suggestions.length > 0 && (
+        <View style={styles.suggestionsBox}>
+          {suggestions.map((sug) => {
+            const subTitle = [sug.titleEn, sug.titleRomaji]
+              .filter((v, idx, arr) => v && v !== sug.titleRu && arr.indexOf(v) === idx)
+              .join(' • ');
+            return (
+              <TouchableOpacity
+                key={sug.malId}
+                style={styles.suggestionRow}
+                onPress={() => {
+                  setShowSuggestions(false);
+                  onSelectAnime(sug);
+                }}
+              >
+                <Image
+                  source={{ uri: resolveAnimePoster(sug, coverQualityMode, customCovers) }}
+                  style={styles.suggestionThumb}
+                />
+                <View style={styles.suggestionMeta}>
+                  <Text numberOfLines={1} style={styles.suggestionTitle}>
+                    {sug.titleRu}
+                  </Text>
+                  {subTitle ? (
+                    <Text numberOfLines={1} style={styles.suggestionSub}>
+                      {subTitle}
+                    </Text>
+                  ) : null}
+                </View>
+                {sug.score > 0 ? (
+                  <Text style={styles.suggestionScore}>★ {sug.score.toFixed(1)}</Text>
+                ) : null}
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      )}
 
       {/* Filter Chips */}
       <View style={styles.filterRow}>
@@ -516,6 +608,49 @@ const styles = StyleSheet.create({
   loadMoreText: {
     color: COLORS.textPrimary,
     fontSize: 14,
+    fontWeight: '700',
+  },
+  suggestionsBox: {
+    marginHorizontal: 14,
+    marginTop: 6,
+    marginBottom: 4,
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 12,
+    overflow: 'hidden',
+  },
+  suggestionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.border,
+  },
+  suggestionThumb: {
+    width: 34,
+    height: 46,
+    borderRadius: 6,
+    backgroundColor: COLORS.surface,
+  },
+  suggestionMeta: {
+    flex: 1,
+  },
+  suggestionTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  suggestionSub: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    marginTop: 2,
+  },
+  suggestionScore: {
+    color: COLORS.warning,
+    fontSize: 12,
     fontWeight: '700',
   },
 });
