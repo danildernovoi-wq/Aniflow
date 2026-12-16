@@ -1,6 +1,14 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const { Readable } = require('stream');
+
+const ANIKOTO_DOMAIN = 'https://anikoto.cz';
+const MEGA_ENC_KEY = 'i?LMTAx0Q6,:}50U';
+const MEGA_ENC_IV = "W0;27ToaUpl_P%'c";
+const MEGA_CDN_SECRET = 'MpCdnT0k3n!9f2K#xQ7vL5mR8wN1pY4s';
+const anikotoBaseCache = new Map();
 
 const PORT = Number(process.env.PORT || 4000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -281,7 +289,340 @@ function isAuthorized(req, parsedUrl) {
   return queryToken === API_TOKEN;
 }
 
-const server = http.createServer((req, res) => {
+function decryptMegaPlayEncNode(encB64Url) {
+  const key = Buffer.alloc(32);
+  Buffer.from(MEGA_ENC_KEY, 'utf8').copy(key);
+  const iv = Buffer.alloc(16);
+  Buffer.from(MEGA_ENC_IV, 'utf8').copy(iv);
+  const b64 = String(encB64Url).replace(/-/g, '+').replace(/_/g, '/');
+  const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
+  const plain = Buffer.concat([decipher.update(Buffer.from(b64, 'base64')), decipher.final()]).toString('utf8');
+  return JSON.parse(plain);
+}
+
+function b64UrlNode(buf) {
+  return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function buildMegaPlaySignedUrlNode(rawUrl, audioType, ttlSec = 7200) {
+  let url = rawUrl;
+  if (/\/master\.m3u8(?:\?|$)/i.test(url) && !/[?&]t=/.test(url)) {
+    url += (url.includes('?') ? '&' : '?') + `t=${encodeURIComponent(audioType)}`;
+  }
+  if (/[?&]token=/.test(url)) return url;
+  const m = url.match(/\/([a-f0-9]{32})\/([a-f0-9]{32})\//i);
+  if (!m) return url;
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const payload = `${exp}|${m[1].toLowerCase()}/${m[2].toLowerCase()}`;
+  const sig = crypto.createHmac('sha256', MEGA_CDN_SECRET).update(payload).digest();
+  const token = `${b64UrlNode(Buffer.from(payload, 'utf8'))}.${b64UrlNode(sig)}`;
+  return `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`;
+}
+
+function normalizeTitleNode(str) {
+  if (!str) return '';
+  return String(str).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function parseAnikotoSearchHtmlNode(html) {
+  const candidates = [];
+  const regex = /<a\b([^>]*\bclass="[^"]*\bname\b[^"]*\bd-title\b[^"]*"[^>]*)>([\s\S]*?)<\/a>/gi;
+  let match;
+  while ((match = regex.exec(html)) !== null) {
+    const attrs = match[1];
+    const titleEn = match[2].replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').trim();
+    const hrefMatch = attrs.match(/\bhref="([^"]+)"/i);
+    if (!hrefMatch) continue;
+    let rawHref = hrefMatch[1].trim();
+    if (rawHref.startsWith('/')) rawHref = `${ANIKOTO_DOMAIN}${rawHref}`;
+    const baseMatch = rawHref.match(/(https?:\/\/[^/]+\/watch\/[a-z0-9._-]+)/i);
+    if (!baseMatch) continue;
+    const jpMatch = attrs.match(/\bdata-jp="([^"]*)"/i);
+    const titleJp = jpMatch ? jpMatch[1].replace(/&amp;/g, '&').trim() : '';
+    const tail = html.slice(match.index, Math.min(html.length, match.index + 500));
+    const ym = tail.match(/\b(19\d{2}|20\d{2})\b/);
+    candidates.push({ baseUrl: baseMatch[1], titleEn, titleJp, year: ym ? ym[1] : undefined });
+  }
+  return candidates;
+}
+
+function pickBestCandidateNode(candidates, targets, year) {
+  let bestUrl = null;
+  let bestScore = 0;
+  for (const cand of candidates) {
+    let score = 0;
+    const cEn = normalizeTitleNode(cand.titleEn);
+    const cJp = normalizeTitleNode(cand.titleJp);
+    for (const t of targets) {
+      if (cEn === t || cJp === t) score += 100;
+      else if ((cEn && (cEn.includes(t) || t.includes(cEn))) || (cJp && (cJp.includes(t) || t.includes(cJp)))) score += 50;
+      else {
+        const tWords = t.split(' ').filter((w) => w.length > 2);
+        const cWords = (cEn || cJp).split(' ');
+        const overlap = tWords.filter((w) => cWords.includes(w)).length;
+        if (overlap > 0 && tWords.length > 0) score += Math.round((overlap / tWords.length) * 40);
+      }
+    }
+    if (score > 0 && year && cand.year === String(year)) score += 25;
+    if (score > bestScore) {
+      bestScore = score;
+      bestUrl = cand.baseUrl;
+    }
+  }
+  return bestUrl;
+}
+
+function extractLinkIdsNode(html, type) {
+  const sec = html.match(new RegExp(`<div[^>]*class="[^"]*\\btype\\b[^"]*"[^>]*data-type="${type}"[^>]*>([\\s\\S]*?)<\\/div>`, 'i'));
+  if (!sec) return [];
+  const ids = [];
+  const re = /data-link-id="([^"]+)"/gi;
+  let m;
+  while ((m = re.exec(sec[1])) !== null) {
+    if (m[1]) ids.push(m[1]);
+  }
+  return ids;
+}
+
+function buildProxyUrlNode(serverBaseUrl, targetUrl, referer) {
+  return `${serverBaseUrl}/api/proxy?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
+}
+
+async function resolveAnikotoTrackNode(linkIds, type, epUrl, serverBaseUrl) {
+  for (const linkId of linkIds) {
+    try {
+      const srvRes = await fetch(`${ANIKOTO_DOMAIN}/ajax/server?get=${encodeURIComponent(linkId)}`, {
+        headers: { Referer: epUrl, 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      if (!srvRes.ok) continue;
+      const srvJson = await srvRes.json();
+      const embedUrl = srvJson && srvJson.result && srvJson.result.url;
+      if (!embedUrl || typeof embedUrl !== 'string') continue;
+
+      const embedOrigin = new URL(embedUrl).origin;
+      const embedHtmlRes = await fetch(embedUrl, { headers: { Referer: `${ANIKOTO_DOMAIN}/` } });
+      if (!embedHtmlRes.ok) continue;
+      const embedHtml = await embedHtmlRes.text();
+      const idMatch = embedHtml.match(/id="megaplay-player"[\s\S]{0,400}?data-id="(\d+)"/i) || embedHtml.match(/data-id="(\d+)"/i);
+      if (!idMatch) continue;
+
+      const gsRes = await fetch(`${embedOrigin}/stream/getSources?id=${encodeURIComponent(idMatch[1])}`, {
+        headers: { Referer: embedUrl, 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      if (!gsRes.ok) continue;
+      const gs = await gsRes.json();
+
+      let rawFileUrl = null;
+      if (typeof gs.enc === 'string' && gs.enc.trim()) {
+        rawFileUrl = decryptMegaPlayEncNode(gs.enc.trim()).file;
+      } else if (Array.isArray(gs.sources) && gs.sources[0] && gs.sources[0].file) {
+        rawFileUrl = gs.sources[0].file;
+      }
+      if (!rawFileUrl) continue;
+
+      const signedUrl = buildMegaPlaySignedUrlNode(rawFileUrl, type, 7200);
+      const ref = `${embedOrigin}/`;
+      const ruSubs = [];
+      for (let i = 0; i < (Array.isArray(gs.tracks) ? gs.tracks.length : 0); i++) {
+        const t = gs.tracks[i];
+        if (!t || t.kind === 'thumbnails' || typeof t.file !== 'string') continue;
+        if (!/(\b|[_-])ru(\b|[_-])|rus|russian/i.test(`${t.label || ''} ${t.file}`)) continue;
+        ruSubs.push({
+          id: `anikoto-ru-${type}-${i}`,
+          lang: 'ru',
+          label: 'Русские (Anikoto)',
+          format: 'vtt',
+          url: buildProxyUrlNode(serverBaseUrl, t.file, ref),
+        });
+      }
+
+      return {
+        variant: {
+          quality: '1080p',
+          url: buildProxyUrlNode(serverBaseUrl, signedUrl, ref),
+          type: 'hls',
+        },
+        ruSubs,
+      };
+    } catch {
+      // Try next mirror
+    }
+  }
+  return null;
+}
+
+async function handleProxyRequest(req, res, parsedUrl, serverBaseUrl) {
+  const targetUrl = parsedUrl.searchParams.get('url') || '';
+  const referer = parsedUrl.searchParams.get('referer') || `${ANIKOTO_DOMAIN}/`;
+  if (!/^https?:\/\//i.test(targetUrl)) {
+    sendJson(res, 400, { error: 'Invalid proxy url' });
+    return;
+  }
+
+  let refOrigin = ANIKOTO_DOMAIN;
+  try {
+    refOrigin = new URL(referer).origin;
+  } catch {}
+
+  const upHeaders = {
+    Referer: referer,
+    Origin: refOrigin,
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36',
+  };
+  if (req.headers.range) {
+    upHeaders.Range = req.headers.range;
+  }
+
+  const upRes = await fetch(targetUrl, { headers: upHeaders });
+  const contentType = upRes.headers.get('content-type') || '';
+  const isM3u8 = /\.m3u8(\?|$)/i.test(targetUrl) || /mpegurl/i.test(contentType);
+
+  if (isM3u8 && upRes.ok) {
+    const text = await upRes.text();
+    const rewritten = text
+      .split(/\r?\n/)
+      .map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+        if (trimmed.startsWith('#')) {
+          return line.replace(/URI="([^"]+)"/gi, (_m, uriVal) => {
+            const abs = new URL(uriVal, targetUrl).href;
+            return `URI="${buildProxyUrlNode(serverBaseUrl, abs, referer)}"`;
+          });
+        }
+        const abs = new URL(trimmed, targetUrl).href;
+        return buildProxyUrlNode(serverBaseUrl, abs, referer);
+      })
+      .join('\n');
+
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+      'Content-Length': Buffer.byteLength(rewritten, 'utf8'),
+      'Cache-Control': 'no-cache',
+    });
+    res.end(rewritten);
+    return;
+  }
+
+  const outHeaders = {};
+  if (/\.vtt(\?|$)/i.test(targetUrl)) {
+    outHeaders['Content-Type'] = 'text/vtt; charset=utf-8';
+  } else if (contentType) {
+    outHeaders['Content-Type'] = contentType;
+  }
+  const contentLength = upRes.headers.get('content-length');
+  if (contentLength) outHeaders['Content-Length'] = contentLength;
+  const contentRange = upRes.headers.get('content-range');
+  if (contentRange) outHeaders['Content-Range'] = contentRange;
+  const acceptRanges = upRes.headers.get('accept-ranges');
+  if (acceptRanges) outHeaders['Accept-Ranges'] = acceptRanges;
+
+  res.writeHead(upRes.status, outHeaders);
+  if (upRes.body) {
+    Readable.fromWeb(upRes.body).pipe(res);
+  } else {
+    res.end();
+  }
+}
+
+async function handleAnikotoResolve(res, parsedUrl, serverBaseUrl) {
+  const malId = (parsedUrl.searchParams.get('malId') || '').trim();
+  const episode = Math.max(1, Number(parsedUrl.searchParams.get('episode') || 1));
+  const titleEn = (parsedUrl.searchParams.get('titleEn') || '').trim();
+  const titleRomaji = (parsedUrl.searchParams.get('titleRomaji') || '').trim();
+  const titleRu = (parsedUrl.searchParams.get('titleRu') || '').trim();
+  const year = (parsedUrl.searchParams.get('year') || '').trim();
+  let baseUrl = (parsedUrl.searchParams.get('baseUrl') || '').trim();
+
+  if (!baseUrl && malId && anikotoBaseCache.has(malId)) {
+    baseUrl = anikotoBaseCache.get(malId);
+  }
+
+  if (!baseUrl) {
+    const targets = [normalizeTitleNode(titleEn), normalizeTitleNode(titleRomaji)].filter(Boolean);
+    const queries = [titleEn, titleRomaji, titleRu].filter((q, i, a) => q && a.indexOf(q) === i);
+    for (const q of queries) {
+      const sRes = await fetch(`${ANIKOTO_DOMAIN}/filter?keyword=${encodeURIComponent(q)}`, {
+        headers: { Referer: `${ANIKOTO_DOMAIN}/` },
+      });
+      if (!sRes.ok) continue;
+      const html = await sRes.text();
+      const candidates = parseAnikotoSearchHtmlNode(html);
+      const picked = pickBestCandidateNode(candidates, targets, year);
+      if (picked) {
+        baseUrl = picked;
+        if (malId) anikotoBaseCache.set(malId, baseUrl);
+        break;
+      }
+    }
+  }
+
+  if (!baseUrl) {
+    sendJson(res, 404, { error: 'Anime not found on Anikoto' });
+    return;
+  }
+
+  const epUrl = `${baseUrl.replace(/\/ep-\d+\/?$/i, '').replace(/\/+$/, '')}/ep-${episode}`;
+  const epRes = await fetch(epUrl, { headers: { Referer: `${ANIKOTO_DOMAIN}/` } });
+  if (!epRes.ok) {
+    sendJson(res, 502, { error: `Failed to fetch episode page (${epRes.status})` });
+    return;
+  }
+  const epHtml = await epRes.text();
+  const dataIdMatch = epHtml.match(/id="watch-main"[\s\S]{0,300}?data-id="(\d+)"/i) || epHtml.match(/watch-wrap[^>]*data-id="(\d+)"/i);
+  if (!dataIdMatch) {
+    sendJson(res, 404, { error: 'Anikoto watch-main data-id not found' });
+    return;
+  }
+
+  const listRes = await fetch(`${ANIKOTO_DOMAIN}/ajax/episode/list/${encodeURIComponent(dataIdMatch[1])}?vrf=`, {
+    headers: { Referer: epUrl, 'X-Requested-With': 'XMLHttpRequest' },
+  });
+  const listJson = await listRes.json();
+  const listHtml = String((listJson && listJson.result) || '');
+  const epAnchorMatch =
+    listHtml.match(new RegExp(`<a\\b[^>]*data-num="${episode}"[^>]*>`, 'i')) ||
+    listHtml.match(new RegExp(`<a\\b[^>]*data-slug="${episode}"[^>]*>`, 'i'));
+  const idsMatch = epAnchorMatch && epAnchorMatch[0].match(/data-ids="([^"]+)"/i);
+  if (!idsMatch) {
+    sendJson(res, 404, { error: `Episode ${episode} not found on Anikoto` });
+    return;
+  }
+
+  const srvListRes = await fetch(`${ANIKOTO_DOMAIN}/ajax/server/list?servers=${encodeURIComponent(idsMatch[1])}`, {
+    headers: { Referer: epUrl, 'X-Requested-With': 'XMLHttpRequest' },
+  });
+  const srvListJson = await srvListRes.json();
+  const srvListHtml = String((srvListJson && srvListJson.result) || '');
+
+  const [subRes, dubRes] = await Promise.all([
+    resolveAnikotoTrackNode(extractLinkIdsNode(srvListHtml, 'sub'), 'sub', epUrl, serverBaseUrl),
+    resolveAnikotoTrackNode(extractLinkIdsNode(srvListHtml, 'dub'), 'dub', epUrl, serverBaseUrl),
+  ]);
+
+  const tracks = {};
+  if (subRes) tracks.JP = [subRes.variant];
+  if (dubRes) tracks.EN = [dubRes.variant];
+  if (Object.keys(tracks).length === 0) {
+    sendJson(res, 502, { error: 'Could not extract MegaPlay stream URLs' });
+    return;
+  }
+
+  const subtitles = [...(subRes ? subRes.ruSubs : []), ...(dubRes ? dubRes.ruSubs : [])].filter(
+    (s, idx, arr) => arr.findIndex((x) => x.url === s.url) === idx
+  );
+
+  sendJson(res, 200, {
+    malId: malId || 'anikoto',
+    episode,
+    title: `${titleRu || titleEn || 'Anime'} — Серия ${episode}`,
+    tracks,
+    subtitles,
+    sourceLabel: 'Anikoto Direct',
+  });
+}
+
+const server = http.createServer(async (req, res) => {
   setCorsHeaders(res);
 
   if (req.method === 'OPTIONS') {
@@ -293,6 +634,24 @@ const server = http.createServer((req, res) => {
   const baseUrl = getBaseUrl(req);
   const parsedUrl = new URL(req.url || '/', baseUrl);
   const pathname = parsedUrl.pathname;
+
+  if (pathname === '/api/proxy') {
+    try {
+      await handleProxyRequest(req, res, parsedUrl, baseUrl);
+    } catch (err) {
+      if (!res.headersSent) sendJson(res, 502, { error: err.message || 'Proxy error' });
+    }
+    return;
+  }
+
+  if (pathname === '/api/anikoto/resolve') {
+    try {
+      await handleAnikotoResolve(res, parsedUrl, baseUrl);
+    } catch (err) {
+      if (!res.headersSent) sendJson(res, 502, { error: err.message || 'Anikoto resolve error' });
+    }
+    return;
+  }
 
   if (!isAuthorized(req, parsedUrl)) {
     sendJson(res, 401, { error: 'Unauthorized: invalid or missing API token' });

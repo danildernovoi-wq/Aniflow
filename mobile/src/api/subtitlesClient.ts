@@ -2,6 +2,8 @@ import { Platform } from 'react-native';
 import { Directory, File as ExpoFile, Paths } from 'expo-file-system';
 
 const OPENSUBTITLES_API_BASE = 'https://api.opensubtitles.com/api/v1';
+const OPENSUBTITLES_REST_ORG = 'https://rest.opensubtitles.org/search';
+const ARM_API_BASE = 'https://arm.haglund.dev/api/v2/ids';
 
 export interface OpenSubtitleSearchResult {
   id: string;
@@ -10,6 +12,8 @@ export interface OpenSubtitleSearchResult {
   release: string;
   language: string;
   downloadCount: number;
+  directDownloadUrl?: string;
+  formatHint?: 'srt' | 'ass' | 'vtt';
 }
 
 export interface DownloadedSubtitleFile {
@@ -33,67 +37,193 @@ function buildOpenSubtitlesHeaders(apiKey: string): Record<string, string> {
   return headers;
 }
 
+function scoreWebSyncRelease(entry: any): number {
+  const fileName = String(entry?.SubFileName || '');
+  const releaseName = String(entry?.MovieReleaseName || '');
+  const subFormat = String(entry?.SubFormat || '');
+  const text = `${releaseName} ${fileName}`;
+
+  let score = 0;
+  if (/web-?dl|webrip|crunchyroll|\bcr\b|subsplease|erai|amzn|\bnf\b|b-global|multiple subtitles/i.test(text)) {
+    score += 60;
+  }
+  if (/bdrip|blu-?ray|\bbd\b|dvdrip|tvrip|raws?\b/i.test(text)) {
+    score -= 50;
+  }
+  if (/\.(ass|ssa)$/i.test(fileName) || /^(ass|ssa)$/i.test(subFormat)) {
+    score += 20;
+  }
+  if (/\bsigns?\b|\bsongs?\b|\bforced\b|надписи/i.test(text)) {
+    score -= 120;
+  }
+  const dlCount = Number(entry?.SubDownloadsCnt || 0);
+  if (dlCount > 0) {
+    score += Math.min(15, Math.log10(dlCount + 1) * 5);
+  }
+  return score;
+}
+
+async function fetchRestOpenSubtitlesOrg(path: string): Promise<any[]> {
+  try {
+    const res = await fetch(`${OPENSUBTITLES_REST_ORG}${path}`, {
+      headers: { 'X-User-Agent': 'VLSub 0.10.2' },
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data) ? data : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
- * Search Russian subtitles via the official OpenSubtitles.com REST API v1.
- * Requires a free user API key from https://www.opensubtitles.com/consumers
+ * Key-free Russian subtitle search using MAL -> IMDb/Season mapping (arm.haglund.dev)
+ * and public OpenSubtitles REST (.org), ranked for 1:1 WEB-DL sync.
+ */
+export async function searchFreeRussianSubtitles(params: {
+  malId?: string;
+  query: string;
+  episode: number;
+}): Promise<OpenSubtitleSearchResult[]> {
+  let imdbNum = '';
+  let season = 1;
+  let isMovie = false;
+
+  if (params.malId) {
+    try {
+      const armRes = await fetch(
+        `${ARM_API_BASE}?source=myanimelist&id=${encodeURIComponent(params.malId)}`
+      );
+      if (armRes.ok) {
+        const arm = await armRes.json();
+        imdbNum = String(arm?.imdb || '').replace(/^tt/i, '');
+        season = Number(arm?.['themoviedb-season'] || arm?.['thetvdb-season'] || 1) || 1;
+        isMovie = String(arm?.media || '').toLowerCase() === 'movie';
+      }
+    } catch {
+      // Fallback to query search below
+    }
+  }
+
+  let rawEntries: any[] = [];
+  if (imdbNum && !isMovie) {
+    rawEntries = await fetchRestOpenSubtitlesOrg(
+      `/episode-${encodeURIComponent(String(params.episode))}/imdbid-${encodeURIComponent(imdbNum)}/season-${encodeURIComponent(String(season))}/sublanguageid-rus`
+    );
+  }
+  if (rawEntries.length === 0 && imdbNum && (isMovie || params.episode === 1)) {
+    rawEntries = await fetchRestOpenSubtitlesOrg(
+      `/imdbid-${encodeURIComponent(imdbNum)}/sublanguageid-rus`
+    );
+  }
+  const cleanQuery = params.query.trim().toLowerCase();
+  if (rawEntries.length === 0 && cleanQuery) {
+    rawEntries = await fetchRestOpenSubtitlesOrg(
+      `/episode-${encodeURIComponent(String(params.episode))}/query-${encodeURIComponent(cleanQuery)}/season-1/sublanguageid-rus`
+    );
+  }
+
+  const valid = rawEntries
+    .filter((entry) => entry && typeof entry.SubDownloadLink === 'string' && entry.SubDownloadLink)
+    .sort((a, b) => scoreWebSyncRelease(b) - scoreWebSyncRelease(a));
+
+  return valid.map((entry, idx) => {
+    const fileName = String(entry.SubFileName || `sub_${idx}.srt`);
+    const subFormat = String(entry.SubFormat || '').toLowerCase();
+    const formatHint: 'srt' | 'ass' | 'vtt' =
+      /\.(ass|ssa)$/i.test(fileName) || subFormat === 'ass' || subFormat === 'ssa'
+        ? 'ass'
+        : /\.vtt$/i.test(fileName) || subFormat === 'vtt'
+          ? 'vtt'
+          : 'srt';
+    const fileIdNum = Number(entry.IDSubtitleFile || entry.IDSubtitle || 900000 + idx);
+    return {
+      id: `osorg-${fileIdNum}`,
+      fileId: fileIdNum,
+      fileName,
+      release: String(entry.MovieReleaseName || fileName || 'Русские субтитры').trim(),
+      language: 'ru',
+      downloadCount: Number(entry.SubDownloadsCnt || 0),
+      directDownloadUrl: String(entry.SubDownloadLink).replace(/\.gz$/i, ''),
+      formatHint,
+    };
+  });
+}
+
+/**
+ * Search Russian subtitles (key-free ARM + OpenSubtitles.org primary,
+ * optional OpenSubtitles.com REST API v1 supplement if user provided Api-Key).
  */
 export async function searchOpenSubtitles(params: {
-  apiKey: string;
+  apiKey?: string;
+  malId?: string;
   query: string;
   episode: number;
   language?: string;
 }): Promise<OpenSubtitleSearchResult[]> {
-  const key = params.apiKey.trim();
+  const freeResults = await searchFreeRussianSubtitles({
+    malId: params.malId,
+    query: params.query,
+    episode: params.episode,
+  });
+
+  const key = (params.apiKey || '').trim();
   if (!key) {
-    throw new Error(
-      'Укажите бесплатный API-ключ OpenSubtitles.com во вкладке «Источники».'
-    );
+    return freeResults;
   }
 
   const cleanQuery = params.query.trim();
   if (!cleanQuery) {
-    return [];
+    return freeResults;
   }
 
-  const lang = (params.language || 'ru').toLowerCase();
-  const url =
-    `${OPENSUBTITLES_API_BASE}/subtitles` +
-    `?query=${encodeURIComponent(cleanQuery)}` +
-    `&episode_number=${encodeURIComponent(String(params.episode))}` +
-    `&languages=${encodeURIComponent(lang)}`;
+  try {
+    const lang = (params.language || 'ru').toLowerCase();
+    const url =
+      `${OPENSUBTITLES_API_BASE}/subtitles` +
+      `?query=${encodeURIComponent(cleanQuery)}` +
+      `&episode_number=${encodeURIComponent(String(params.episode))}` +
+      `&languages=${encodeURIComponent(lang)}`;
 
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: buildOpenSubtitlesHeaders(key),
-  });
-
-  if (!res.ok) {
-    if (res.status === 401 || res.status === 403) {
-      throw new Error('Неверный API-ключ OpenSubtitles (401/403). Проверьте ключ во вкладке «Источники».');
-    }
-    throw new Error(`OpenSubtitles API вернул HTTP ${res.status}`);
-  }
-
-  const json = await res.json();
-  const list = Array.isArray(json?.data) ? json.data : [];
-
-  const results: OpenSubtitleSearchResult[] = [];
-  for (const entry of list) {
-    const attrs = entry?.attributes;
-    const firstFile = Array.isArray(attrs?.files) ? attrs.files[0] : null;
-    if (!firstFile?.file_id) continue;
-
-    results.push({
-      id: String(entry.id || firstFile.file_id),
-      fileId: Number(firstFile.file_id),
-      fileName: String(firstFile.file_name || `sub_${firstFile.file_id}.srt`),
-      release: String(attrs.release || firstFile.file_name || 'Русские субтитры'),
-      language: String(attrs.language || lang),
-      downloadCount: Number(attrs.download_count || 0),
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: buildOpenSubtitlesHeaders(key),
     });
-  }
 
-  return results;
+    if (!res.ok) {
+      return freeResults;
+    }
+
+    const json = await res.json();
+    const list = Array.isArray(json?.data) ? json.data : [];
+
+    const apiResults: OpenSubtitleSearchResult[] = [];
+    for (const entry of list) {
+      const attrs = entry?.attributes;
+      const firstFile = Array.isArray(attrs?.files) ? attrs.files[0] : null;
+      if (!firstFile?.file_id) continue;
+
+      apiResults.push({
+        id: String(entry.id || firstFile.file_id),
+        fileId: Number(firstFile.file_id),
+        fileName: String(firstFile.file_name || `sub_${firstFile.file_id}.srt`),
+        release: String(attrs.release || firstFile.file_name || 'Русские субтитры'),
+        language: String(attrs.language || lang),
+        downloadCount: Number(attrs.download_count || 0),
+      });
+    }
+
+    const seenNames = new Set(freeResults.map((r) => r.fileName.toLowerCase()));
+    const merged = [...freeResults];
+    for (const item of apiResults) {
+      if (!seenNames.has(item.fileName.toLowerCase())) {
+        merged.push(item);
+      }
+    }
+    return merged;
+  } catch {
+    return freeResults;
+  }
 }
 
 /**
@@ -101,13 +231,15 @@ export async function searchOpenSubtitles(params: {
  * and cache it in the device's local cache directory (Paths.cache/subtitles).
  */
 export async function downloadOpenSubtitleFile(params: {
-  apiKey: string;
+  apiKey?: string;
   fileId: number;
   fileName?: string;
+  directDownloadUrl?: string;
 }): Promise<DownloadedSubtitleFile> {
-  const key = params.apiKey.trim();
-  if (!key) {
-    throw new Error('Не указан API-ключ OpenSubtitles.');
+  const key = (params.apiKey || '').trim();
+  const directUrl = (params.directDownloadUrl || '').trim();
+  if (!directUrl && !key) {
+    throw new Error('Не указан URL или API-ключ OpenSubtitles.');
   }
 
   const safeName = (params.fileName || `opensub_${params.fileId}.srt`).replace(
@@ -129,7 +261,7 @@ export async function downloadOpenSubtitleFile(params: {
         if (cachedText.trim()) {
           return {
             fileName: safeName,
-            rawContent: cachedText,
+            rawContent: cachedText.replace(/^\uFEFF/, ''),
             cachedUri: cachedFile.uri,
           };
         }
@@ -139,28 +271,36 @@ export async function downloadOpenSubtitleFile(params: {
     }
   }
 
-  // Request temporary download link via official POST /api/v1/download
-  const dlRes = await fetch(`${OPENSUBTITLES_API_BASE}/download`, {
-    method: 'POST',
-    headers: buildOpenSubtitlesHeaders(key),
-    body: JSON.stringify({ file_id: params.fileId }),
-  });
+  let downloadLink = directUrl;
+  let resolvedFileName = safeName;
 
-  if (!dlRes.ok) {
-    throw new Error(`Не удалось получить ссылку скачивания OpenSubtitles (HTTP ${dlRes.status})`);
-  }
+  if (!downloadLink) {
+    // Request temporary download link via official POST /api/v1/download
+    const dlRes = await fetch(`${OPENSUBTITLES_API_BASE}/download`, {
+      method: 'POST',
+      headers: buildOpenSubtitlesHeaders(key),
+      body: JSON.stringify({ file_id: params.fileId }),
+    });
 
-  const dlJson = await dlRes.json();
-  const downloadLink = dlJson?.link;
-  if (!downloadLink || typeof downloadLink !== 'string') {
-    throw new Error('OpenSubtitles не вернул ссылку на файл (возможно, исчерпан дневной лимит).');
+    if (!dlRes.ok) {
+      throw new Error(`Не удалось получить ссылку скачивания OpenSubtitles (HTTP ${dlRes.status})`);
+    }
+
+    const dlJson = await dlRes.json();
+    downloadLink = dlJson?.link;
+    if (dlJson?.file_name) {
+      resolvedFileName = dlJson.file_name;
+    }
+    if (!downloadLink || typeof downloadLink !== 'string') {
+      throw new Error('OpenSubtitles не вернул ссылку на файл (возможно, исчерпан дневной лимит).');
+    }
   }
 
   const fileRes = await fetch(downloadLink);
   if (!fileRes.ok) {
     throw new Error(`Ошибка загрузки файла субтитров (HTTP ${fileRes.status})`);
   }
-  const rawContent = await fileRes.text();
+  const rawContent = (await fileRes.text()).replace(/^\uFEFF/, '');
 
   // Save into device cache directory on Android/iOS
   let cachedUri: string | undefined;
@@ -179,7 +319,7 @@ export async function downloadOpenSubtitleFile(params: {
   }
 
   return {
-    fileName: dlJson?.file_name || safeName,
+    fileName: resolvedFileName,
     rawContent,
     cachedUri,
   };

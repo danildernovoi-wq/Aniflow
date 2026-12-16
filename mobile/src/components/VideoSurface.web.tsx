@@ -6,6 +6,38 @@ import {
   VideoSurfaceProps,
 } from './VideoSurface.types';
 
+let hlsLoaderPromise: Promise<any> | null = null;
+
+function loadHlsJs(): Promise<any> {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  const w = window as any;
+  if (w.Hls) return Promise.resolve(w.Hls);
+  if (!hlsLoaderPromise) {
+    hlsLoaderPromise = new Promise((resolve) => {
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js';
+      script.async = true;
+      script.onload = () => resolve((window as any).Hls || null);
+      script.onerror = () => resolve(null);
+      document.head.appendChild(script);
+    });
+  }
+  return hlsLoaderPromise;
+}
+
+function isHlsStreamUri(url: string): boolean {
+  if (/\.m3u8(\?|$)/i.test(url)) return true;
+  if (url.includes('/api/proxy?')) {
+    try {
+      const decoded = decodeURIComponent(url);
+      return /\.m3u8(\?|$)/i.test(decoded);
+    } catch {
+      return /m3u8/i.test(url);
+    }
+  }
+  return false;
+}
+
 export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
   (
     {
@@ -48,6 +80,41 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
 
     useEffect(() => {
       const el = videoRef.current;
+      if (!el || !uri) return;
+      let hlsInstance: any = null;
+      let cancelled = false;
+
+      if (isHlsStreamUri(uri) && !el.canPlayType('application/vnd.apple.mpegurl')) {
+        loadHlsJs().then((Hls) => {
+          if (cancelled || !videoRef.current) return;
+          if (Hls && Hls.isSupported()) {
+            hlsInstance = new Hls({ enableWorker: true });
+            hlsInstance.loadSource(uri);
+            hlsInstance.attachMedia(el);
+            hlsInstance.on(Hls.Events.ERROR, (_ev: any, data: any) => {
+              if (data?.fatal) {
+                onBufferingChange?.(false);
+                onError('Ошибка загрузки HLS-потока (.m3u8).');
+              }
+            });
+          } else {
+            el.src = uri;
+          }
+        });
+      } else {
+        el.src = uri;
+      }
+
+      return () => {
+        cancelled = true;
+        if (hlsInstance && typeof hlsInstance.destroy === 'function') {
+          hlsInstance.destroy();
+        }
+      };
+    }, [uri]);
+
+    useEffect(() => {
+      const el = videoRef.current;
       if (!el) return;
       if (playing) {
         const p = el.play?.();
@@ -63,7 +130,6 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
       <View style={styles.container}>
         {React.createElement('video', {
           ref: videoRef,
-          src: uri,
           playsInline: true,
           style: {
             width: '100%',

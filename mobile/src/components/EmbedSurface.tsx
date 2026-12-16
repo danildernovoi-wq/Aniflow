@@ -47,10 +47,30 @@ const SNIFFER_HOOK = `
   }
 
   var rawOpen = XMLHttpRequest.prototype.open;
+  var rawSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function(method, url) {
+    this.__aniflowUrl = typeof url === 'string' ? url : '';
     var t = classify(url);
     if (t) send(t, url);
     return rawOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function() {
+    var xhr = this;
+    var u = xhr.__aniflowUrl || '';
+    if (u.indexOf('ajax/server?get=') !== -1) {
+      xhr.addEventListener('load', function() {
+        try {
+          var j = JSON.parse(xhr.responseText);
+          if (j && j.result && j.result.url) {
+            window.ReactNativeWebView.postMessage(JSON.stringify({
+              type: 'anikoto-embed',
+              embedUrl: j.result.url
+            }));
+          }
+        } catch (e) {}
+      });
+    }
+    return rawSend.apply(this, arguments);
   };
 
   var attachObserver = function() {
@@ -65,6 +85,11 @@ const SNIFFER_HOOK = `
             var s = n.currentSrc || n.src;
             var t = classify(s);
             if (t) send(t, s);
+          } else if (n.tagName === 'IFRAME' && n.src && /megaplay|vidtube|megacloud|vidplay|rabbit/i.test(n.src)) {
+            window.ReactNativeWebView.postMessage(JSON.stringify({
+              type: 'anikoto-embed',
+              embedUrl: n.src
+            }));
           }
         }
       }
@@ -219,7 +244,8 @@ export const EmbedSurface: React.FC<EmbedSurfaceProps> = ({
         (parsed?.type === 'hls-master' ||
           parsed?.type === 'hls-variant' ||
           parsed?.type === 'vtt' ||
-          parsed?.type === 'anikoto-search')
+          parsed?.type === 'anikoto-search' ||
+          parsed?.type === 'anikoto-embed')
       ) {
         onSnifferMessage(raw);
       }
@@ -260,7 +286,15 @@ export const EmbedSurface: React.FC<EmbedSurfaceProps> = ({
           allowsInlineMediaPlayback
           mediaPlaybackRequiresUserAction={false}
           setSupportMultipleWindows={false}
-          onShouldStartLoadWithRequest={(req) => /^(https?|about|blob|data):/i.test(req.url)}
+          onShouldStartLoadWithRequest={(req) => {
+            const u = req.url || '';
+            if (!/^(https?|about|blob|data):/i.test(u)) return false;
+            if (/t\.me|telegram\.|nekostream\.site|pahe\.win/i.test(u)) return false;
+            if (snifferMode && req.isTopFrame !== false && /^https?:/i.test(u)) {
+              return /anikoto\.|megaplay\.|vidtube\.|megacloud\.|vidplay\.|rabbitstream\./i.test(u);
+            }
+            return true;
+          }}
           injectedJavaScriptBeforeContentLoaded={snifferMode ? SNIFFER_HOOK : undefined}
           injectedJavaScriptForMainFrameOnly={snifferMode ? false : true}
           onMessage={handleMessage}

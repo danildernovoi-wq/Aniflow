@@ -405,6 +405,7 @@ export default function App() {
         savedProgress={playingAnime ? watchHistory[playingAnime.malId] : undefined}
         streamHeaders={memoizedStreamHeaders}
         openSubtitlesApiKey={serverConfig.openSubtitlesApiKey || ''}
+        serverUrl={serverConfig.serverUrl || ''}
         onClose={() => setPlayerVisible(false)}
         onChangeEpisode={handleChangeEpisodeInsidePlayer}
         onSaveProgress={handleSaveProgress}

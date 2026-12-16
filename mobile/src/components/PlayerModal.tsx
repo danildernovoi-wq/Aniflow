@@ -1,9 +1,11 @@
 import {
+  ANIKOTO_DOMAIN,
   buildAnikotoEpisodeUrl,
   buildAnikotoSearchPageUrl,
   extractAnikotoBaseUrl,
   getSavedAnikotoBaseUrl,
   pickBestAnikotoCandidate,
+  resolveAnikotoEpisodeDirect,
   saveAnikotoBaseUrl,
 } from '../utils/anikotoResolver';
 
@@ -59,6 +61,7 @@ interface PlayerModalProps {
   savedProgress?: WatchProgress;
   streamHeaders?: Record<string, string>;
   openSubtitlesApiKey?: string;
+  serverUrl?: string;
   onClose: () => void;
   onChangeEpisode: (nextEpisode: number) => void;
   onSaveProgress: (progress: WatchProgress) => void;
@@ -80,6 +83,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   savedProgress,
   streamHeaders,
   openSubtitlesApiKey = '',
+  serverUrl = '',
   onClose,
   onChangeEpisode,
   onSaveProgress,
@@ -139,34 +143,163 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const [snifferStatus, setSnifferStatus] = useState<string>('Поиск потока…');
   const [manualAnikotoUrl, setManualAnikotoUrl] = useState<string>('');
   const [snifferUri, setSnifferUri] = useState<string>('');
+  const [snifferHeaders, setSnifferHeaders] = useState<Record<string, string> | undefined>(
+    undefined
+  );
   const autoSubAttemptedRef = useRef<string | null>(null);
+
+  const ensureAutoRussianSubtitles = useCallback(
+    async (sourceForEp: EpisodeSource) => {
+      if (!anime) return;
+      if (sourceForEp.subtitles && sourceForEp.subtitles.length > 0) {
+        return;
+      }
+      const attemptKey = `${anime.malId}:${episode}`;
+      if (autoSubAttemptedRef.current === attemptKey) return;
+      autoSubAttemptedRef.current = attemptKey;
+
+      try {
+        const q = anime.titleEn || anime.titleRomaji || anime.titleRu;
+        const found = await searchOpenSubtitles({
+          apiKey: openSubtitlesApiKey,
+          malId: anime.malId,
+          query: q,
+          episode,
+          language: 'ru',
+        });
+        if (!found.length) return;
+        const top = found[0];
+        const dl = await downloadOpenSubtitleFile({
+          apiKey: openSubtitlesApiKey,
+          fileId: top.fileId,
+          fileName: top.fileName,
+          directDownloadUrl: top.directDownloadUrl,
+        });
+        const autoTrack: SubtitleTrack = {
+          id: `os-auto-${top.fileId}`,
+          lang: 'ru',
+          label: 'Русские (автосинхрон)',
+          format: top.formatHint || detectSubtitleFormat(top.fileName),
+          rawContent: dl.rawContent,
+        };
+        const updated: EpisodeSource = {
+          ...sourceForEp,
+          subtitles: [...(sourceForEp.subtitles || []), autoTrack],
+        };
+        currentSourceRef.current = updated;
+        setActiveSource(updated);
+        setSubtitleTracks(updated.subtitles);
+        setSelectedSubId(autoTrack.id);
+        setSubtitlesEnabled(true);
+      } catch {
+        // Ignore silent background subtitle lookup errors
+      }
+    },
+    [anime, episode, openSubtitlesApiKey]
+  );
 
   const startAnikotoAutoSniff = useCallback(async () => {
     if (!anime) return;
     seenMaster.current = null;
     seenVtt.current.clear();
     pendingRef.current = { vtts: [] };
+    setSnifferHeaders(undefined);
+    setActiveDrawer('none');
+    setSnifferExpanded(false);
+    setPlayerError(null);
 
     const anyAnime = anime as any;
     const explicitBase = anyAnime.pageUrl ? extractAnikotoBaseUrl(anyAnime.pageUrl) : null;
-    const cachedBase = explicitBase || (await getSavedAnikotoBaseUrl(anime.malId));
 
-    setActiveDrawer('none');
-    setSnifferExpanded(false);
-    if (cachedBase) {
-      setSnifferStatus(`Загрузка серии ${episode} с Anikoto…`);
-      setSnifferUri(buildAnikotoEpisodeUrl(cachedBase, episode));
+    if (Platform.OS === 'web') {
+      const apiBase = (serverUrl || 'http://localhost:4000').trim().replace(/\/+$/, '');
+      setSnifferUri('');
+      setSnifferStatus(`Загружаем серию ${episode} (JP/EN + RU сабы)…`);
       setSnifferOpen(true);
+      try {
+        const qs = new URLSearchParams({
+          malId: anime.malId,
+          episode: String(episode),
+          titleEn: anime.titleEn || '',
+          titleRomaji: anime.titleRomaji || '',
+          titleRu: anime.titleRu || '',
+          year: anime.year ? String(anime.year) : '',
+          baseUrl: explicitBase || '',
+        });
+        const res = await fetch(`${apiBase}/api/anikoto/resolve?${qs.toString()}`);
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson?.error || `HTTP ${res.status}`);
+        }
+        const resolved: EpisodeSource = await res.json();
+        currentSourceRef.current = resolved;
+        setActiveSource(resolved);
+        const subs = resolved.subtitles || [];
+        setSubtitleTracks(subs);
+        setSelectedSubId(subs[0]?.id || null);
+        if (subs.length > 0) setSubtitlesEnabled(true);
+
+        const audioPref =
+          savedProgress && savedProgress.episode === episode && savedProgress.preferredAudio
+            ? savedProgress.preferredAudio
+            : 'JP';
+        const avail = Object.keys(resolved.tracks || {});
+        setSelectedAudio(avail.includes(audioPref) ? audioPref : avail[0] || 'JP');
+        setSnifferOpen(false);
+        ensureAutoRussianSubtitles(resolved);
+      } catch (err: any) {
+        setSnifferOpen(false);
+        setPlayerError(
+          `Не удалось получить поток с локального сервера (${apiBase}): ${err?.message || 'запустите node server/index.js'}`
+        );
+      }
+      return;
+    }
+
+    // Native Android/iOS: try pure-HTTP Anikoto + MegaPlay direct resolver first
+    setSnifferUri('');
+    setSnifferStatus(`Загружаем серию ${episode} с Anikoto…`);
+    setSnifferOpen(true);
+
+    const direct = await resolveAnikotoEpisodeDirect(anime, episode, explicitBase);
+    if (direct && Object.keys(direct.tracks || {}).length > 0) {
+      currentSourceRef.current = direct;
+      setActiveSource(direct);
+      const subs = direct.subtitles || [];
+      setSubtitleTracks(subs);
+      setSelectedSubId(subs[0]?.id || null);
+      if (subs.length > 0) setSubtitlesEnabled(true);
+
+      const audioPref =
+        savedProgress && savedProgress.episode === episode && savedProgress.preferredAudio
+          ? savedProgress.preferredAudio
+          : 'JP';
+      const avail = Object.keys(direct.tracks || {});
+      setSelectedAudio(avail.includes(audioPref) ? audioPref : avail[0] || 'JP');
+      setSnifferOpen(false);
+      ensureAutoRussianSubtitles(direct);
+      return;
+    }
+
+    // Fallback to background WebView sniffer with iframe unwrapping
+    const cachedBase = explicitBase || (await getSavedAnikotoBaseUrl(anime.malId));
+    if (cachedBase) {
+      setSnifferStatus(`Резервный поиск серии ${episode}…`);
+      setSnifferUri(buildAnikotoEpisodeUrl(cachedBase, episode));
     } else {
       setSnifferStatus(`Ищем «${anime.titleEn || anime.titleRomaji || anime.titleRu}»…`);
       setSnifferUri(buildAnikotoSearchPageUrl(anime));
-      setSnifferOpen(true);
     }
-  }, [anime, episode]);
+  }, [anime, episode, serverUrl, savedProgress, ensureAutoRussianSubtitles]);
 
   useEffect(() => {
     if (!visible) return;
-    setActiveSource(initialSource);
+    const isEphemeralAnikoto =
+      initialSource?.sourceLabel === 'Web-плеер' ||
+      initialSource?.sourceLabel === 'Anikoto Direct';
+    const effectiveInitial = isEphemeralAnikoto ? null : initialSource;
+
+    setActiveSource(effectiveInitial);
     setPlayerError(null);
     setActiveDrawer('none');
 
@@ -185,18 +318,18 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setSubtitleOffsetSec(startOffset);
     setPlaying(true);
 
-    const subs = initialSource?.subtitles || [];
+    const subs = effectiveInitial?.subtitles || [];
     setSubtitleTracks(subs);
     setSelectedSubId(subs[0]?.id || null);
     setOpenSubResults([]);
 
-    const jpTrack = initialSource?.tracks?.JP?.[0]?.url || '';
-    const enTrack = initialSource?.tracks?.EN?.[0]?.url || '';
-    setCustomJpUrl(initialSource?.isDemo ? '' : jpTrack);
-    setCustomEnUrl(initialSource?.isDemo ? '' : enTrack);
-    setCustomSourceSubUrl(initialSource?.isDemo ? '' : subs[0]?.url || '');
+    const jpTrack = effectiveInitial?.tracks?.JP?.[0]?.url || '';
+    const enTrack = effectiveInitial?.tracks?.EN?.[0]?.url || '';
+    setCustomJpUrl(effectiveInitial?.isDemo ? '' : jpTrack);
+    setCustomEnUrl(effectiveInitial?.isDemo ? '' : enTrack);
+    setCustomSourceSubUrl(effectiveInitial?.isDemo ? '' : subs[0]?.url || '');
 
-    if (!initialSource && anime && Platform.OS !== 'web') {
+    if (!effectiveInitial && anime) {
       startAnikotoAutoSniff();
     }
   }, [visible, anime?.malId, episode, initialSource, startAnikotoAutoSniff]);
@@ -647,7 +780,6 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     };
 
     currentSourceRef.current = next;
-    onSaveCustomSource(next);
     setActiveSource(next);
     if (mergedSubs.length > 0) {
       setSubtitleTracks(mergedSubs);
@@ -656,56 +788,13 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       );
       setSubtitlesEnabled(true);
     }
-    setSelectedAudio('EN');
+    setSelectedAudio(tracks.JP ? 'JP' : 'EN');
     setPlayerError(null);
     setSnifferOpen(false);
     setSnifferExpanded(false);
 
-    const attemptKey = `${anime.malId}:${episode}`;
-    if (
-      mergedSubs.length === 0 &&
-      openSubtitlesApiKey.trim() &&
-      autoSubAttemptedRef.current !== attemptKey
-    ) {
-      autoSubAttemptedRef.current = attemptKey;
-      const q = anime.titleEn || anime.titleRomaji || anime.titleRu;
-      searchOpenSubtitles({
-        apiKey: openSubtitlesApiKey,
-        query: q,
-        episode,
-        language: 'ru',
-      })
-        .then(async (found) => {
-          if (!found.length) return;
-          const top = found[0];
-          const dl = await downloadOpenSubtitleFile({
-            apiKey: openSubtitlesApiKey,
-            fileId: top.fileId,
-            fileName: top.fileName,
-          });
-          const autoTrack: SubtitleTrack = {
-            id: `os-auto-${top.fileId}`,
-            lang: 'ru',
-            label: `RU (OpenSubtitles)`,
-            format: detectSubtitleFormat(top.fileName),
-            rawContent: dl.rawContent,
-          };
-          const updated: EpisodeSource = {
-            ...next,
-            subtitles: [...next.subtitles, autoTrack],
-          };
-          currentSourceRef.current = updated;
-          onSaveCustomSource(updated);
-          setActiveSource(updated);
-          setSubtitleTracks(updated.subtitles);
-          setSelectedSubId(autoTrack.id);
-          setSubtitlesEnabled(true);
-        })
-        .catch(() => {
-          // Ignore silent background OpenSubtitles errors
-        });
-    }
-  }, [anime, episode, onSaveCustomSource, openSubtitlesApiKey]);
+    ensureAutoRussianSubtitles(next);
+  }, [anime, episode, ensureAutoRussianSubtitles]);
 
   const handleSnifferMessage = useCallback(
     (raw: string) => {
@@ -721,10 +810,18 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         if (bestBase) {
           saveAnikotoBaseUrl(anime.malId, bestBase);
           setSnifferStatus(`Найдено! Открываем серию ${episode}…`);
+          setSnifferHeaders({ Referer: `${ANIKOTO_DOMAIN}/` });
           setSnifferUri(buildAnikotoEpisodeUrl(bestBase, episode));
         } else {
           setSnifferStatus('Тайтл не найден автоматически — вставьте ссылку вручную в Источниках');
         }
+        return;
+      }
+
+      if (msg?.type === 'anikoto-embed' && typeof msg.embedUrl === 'string' && msg.embedUrl) {
+        setSnifferStatus(`Подключаем видеопоток серии ${episode}…`);
+        setSnifferHeaders({ Referer: `${ANIKOTO_DOMAIN}/` });
+        setSnifferUri(msg.embedUrl);
         return;
       }
 
@@ -1176,6 +1273,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                     const q = anime.titleEn || anime.titleRomaji || anime.titleRu;
                     const found = await searchOpenSubtitles({
                       apiKey: openSubtitlesApiKey,
+                      malId: anime.malId,
                       query: q,
                       episode,
                       language: 'ru',
@@ -1213,12 +1311,13 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                             apiKey: openSubtitlesApiKey,
                             fileId: resItem.fileId,
                             fileName: resItem.fileName,
+                            directDownloadUrl: resItem.directDownloadUrl,
                           });
                           const newTrack: SubtitleTrack = {
                             id: `opensub-${resItem.fileId}`,
                             lang: 'ru',
                             label: `OS: ${resItem.release.slice(0, 32)}`,
-                            format: detectSubtitleFormat(resItem.fileName),
+                            format: resItem.formatHint || detectSubtitleFormat(resItem.fileName),
                             rawContent: dl.rawContent,
                           };
                           setSubtitleTracks((prev) => [
@@ -1419,6 +1518,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               )}
               <EmbedSurface
                 uri={snifferUri}
+                headers={snifferHeaders}
                 onSnifferMessage={handleSnifferMessage}
                 snifferMode
               />
