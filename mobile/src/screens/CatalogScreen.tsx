@@ -1,0 +1,521 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  ActivityIndicator,
+  FlatList,
+  Image,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  useWindowDimensions,
+  View,
+} from 'react-native';
+import { fetchAnimeCatalog, resolveAnimePoster } from '../api/catalog';
+import { COLORS } from '../theme/colors';
+import { AnimeItem, CatalogFilter, CoverQualityMode } from '../types/anime';
+
+interface CatalogScreenProps {
+  serverAnimeIds: Set<string>;
+  customLinkedAnimeIds: Set<string>;
+  coverQualityMode: CoverQualityMode;
+  customCovers: Record<string, string>;
+  onChangeCoverQualityMode: (mode: CoverQualityMode) => void;
+  onSelectAnime: (anime: AnimeItem) => void;
+}
+
+const FILTERS: { key: CatalogFilter; label: string }[] = [
+  { key: 'popular', label: '🔥 Популярное' },
+  { key: 'ongoing', label: '📺 Онгоинги' },
+  { key: 'top', label: '⭐ Топ рейтинга' },
+  { key: 'movie', label: '🎬 Фильмы' },
+];
+
+const COVER_MODES: { key: CoverQualityMode; label: string }[] = [
+  { key: 'anilist_uhd', label: 'Ultra HD (AniList)' },
+  { key: 'shikimori_hd', label: 'Full HD (Оригинал)' },
+  { key: 'compact', label: 'Экономия' },
+];
+
+export const CatalogScreen: React.FC<CatalogScreenProps> = ({
+  serverAnimeIds,
+  customLinkedAnimeIds,
+  coverQualityMode,
+  customCovers,
+  onChangeCoverQualityMode,
+  onSelectAnime,
+}) => {
+  const { width } = useWindowDimensions();
+  const numColumns = width >= 900 ? 4 : width >= 620 ? 3 : 2;
+
+  const [filter, setFilter] = useState<CatalogFilter>('popular');
+  const [searchInput, setSearchInput] = useState<string>('');
+  const [debouncedSearch, setDebouncedSearch] = useState<string>('');
+  const [items, setItems] = useState<AnimeItem[]>([]);
+  const [page, setPage] = useState<number>(1);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
+  const [hasMore, setHasMore] = useState<boolean>(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  const loadPage = useCallback(
+    async (targetPage: number, replace: boolean) => {
+      try {
+        if (replace) {
+          setLoading(true);
+          setErrorMsg(null);
+        } else {
+          setLoadingMore(true);
+        }
+
+        const data = await fetchAnimeCatalog({
+          page: targetPage,
+          limit: 20,
+          search: debouncedSearch,
+          filter,
+        });
+
+        setHasMore(data.length >= 16);
+        setPage(targetPage);
+        setItems((prev) => {
+          if (replace) return data;
+          const seen = new Set(prev.map((a) => a.malId));
+          const uniqueNext = data.filter((a) => !seen.has(a.malId));
+          return [...prev, ...uniqueNext];
+        });
+      } catch (err: any) {
+        setErrorMsg(err?.message || 'Не удалось загрузить каталог аниме.');
+      } finally {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [debouncedSearch, filter]
+  );
+
+  useEffect(() => {
+    loadPage(1, true);
+  }, [loadPage]);
+
+  return (
+    <View style={styles.container}>
+      {/* Search Bar */}
+      <View style={styles.searchRow}>
+        <TextInput
+          value={searchInput}
+          onChangeText={setSearchInput}
+          placeholder="Поиск аниме на русском или английском..."
+          placeholderTextColor={COLORS.textMuted}
+          style={styles.searchInput}
+          returnKeyType="search"
+        />
+        {searchInput.length > 0 && (
+          <TouchableOpacity style={styles.clearBtn} onPress={() => setSearchInput('')}>
+            <Text style={styles.clearBtnText}>✕</Text>
+          </TouchableOpacity>
+        )}
+      </View>
+
+      {/* Filter Chips */}
+      <View style={styles.filterRow}>
+        {FILTERS.map((f) => {
+          const active = filter === f.key;
+          return (
+            <TouchableOpacity
+              key={f.key}
+              style={[styles.filterChip, active && styles.filterChipActive]}
+              onPress={() => setFilter(f.key)}
+            >
+              <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
+                {f.label}
+              </Text>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
+
+      {/* Cover Art Quality / Source Switcher */}
+      <View style={styles.coverModeBar}>
+        <Text style={styles.coverModeLabel}>🖼 Обложки:</Text>
+        <View style={styles.coverModeGroup}>
+          {COVER_MODES.map((m) => {
+            const active = coverQualityMode === m.key;
+            return (
+              <TouchableOpacity
+                key={m.key}
+                style={[styles.coverModeBtn, active && styles.coverModeBtnActive]}
+                onPress={() => onChangeCoverQualityMode(m.key)}
+              >
+                <Text
+                  style={[
+                    styles.coverModeBtnText,
+                    active && styles.coverModeBtnTextActive,
+                  ]}
+                >
+                  {m.label}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      </View>
+
+      {/* Content */}
+      {loading ? (
+        <View style={styles.centerBox}>
+          <ActivityIndicator size="large" color={COLORS.accent} />
+          <Text style={styles.loadingText}>Загрузка каталога и HD-обложек...</Text>
+        </View>
+      ) : errorMsg ? (
+        <View style={styles.centerBox}>
+          <Text style={styles.errorTitle}>{errorMsg}</Text>
+          <TouchableOpacity style={styles.retryBtn} onPress={() => loadPage(1, true)}>
+            <Text style={styles.retryBtnText}>Повторить</Text>
+          </TouchableOpacity>
+        </View>
+      ) : (
+        <FlatList
+          key={`grid-${numColumns}`}
+          data={items}
+          numColumns={numColumns}
+          keyExtractor={(item) => item.malId}
+          contentContainerStyle={styles.listContent}
+          columnWrapperStyle={styles.columnWrapper}
+          renderItem={({ item }) => {
+            const onServer = serverAnimeIds.has(item.malId);
+            const hasCustomPlaylist = customLinkedAnimeIds.has(item.malId);
+            const hasCustomCover = Boolean(customCovers[item.malId]);
+            const resolvedPoster = resolveAnimePoster(item, coverQualityMode, customCovers);
+
+            const epText =
+              item.episodesTotal > 0
+                ? `${item.episodesTotal} эп.`
+                : item.episodesAired > 0
+                ? `${item.episodesAired}+ эп.`
+                : 'Онгоинг';
+
+            return (
+              <TouchableOpacity
+                style={styles.card}
+                activeOpacity={0.85}
+                onPress={() => onSelectAnime(item)}
+              >
+                <View style={styles.posterContainer}>
+                  <Image
+                    source={{ uri: resolvedPoster }}
+                    style={styles.poster}
+                    resizeMode="cover"
+                  />
+                  {item.score > 0 && (
+                    <View style={styles.scoreBadge}>
+                      <Text style={styles.scoreText}>★ {item.score.toFixed(1)}</Text>
+                    </View>
+                  )}
+                  {hasCustomCover && (
+                    <View style={styles.customCoverDot}>
+                      <Text style={styles.customCoverDotText}>HD</Text>
+                    </View>
+                  )}
+                  {onServer ? (
+                    <View style={styles.serverBadge}>
+                      <Text style={styles.serverBadgeText}>На сервере</Text>
+                    </View>
+                  ) : hasCustomPlaylist ? (
+                    <View style={styles.playlistBadge}>
+                      <Text style={styles.serverBadgeText}>Добавлено</Text>
+                    </View>
+                  ) : null}
+                </View>
+
+                <View style={styles.cardBody}>
+                  <Text numberOfLines={2} style={styles.cardTitle}>
+                    {item.titleRu}
+                  </Text>
+                  {item.titleEn ? (
+                    <Text numberOfLines={1} style={styles.cardSubtitle}>
+                      {item.titleEn}
+                    </Text>
+                  ) : null}
+                  <Text style={styles.cardMeta}>
+                    {item.year ? `${item.year} • ` : ''}
+                    {epText}
+                  </Text>
+                </View>
+              </TouchableOpacity>
+            );
+          }}
+          ListEmptyComponent={
+            <View style={styles.centerBox}>
+              <Text style={styles.loadingText}>По запросу ничего не найдено</Text>
+            </View>
+          }
+          ListFooterComponent={
+            items.length > 0 && hasMore ? (
+              <TouchableOpacity
+                style={styles.loadMoreBtn}
+                disabled={loadingMore}
+                onPress={() => loadPage(page + 1, false)}
+              >
+                {loadingMore ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Text style={styles.loadMoreText}>Загрузить ещё</Text>
+                )}
+              </TouchableOpacity>
+            ) : undefined
+          }
+        />
+      )}
+    </View>
+  );
+};
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  searchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    gap: 8,
+  },
+  searchInput: {
+    flex: 1,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    color: COLORS.textPrimary,
+    fontSize: 14,
+  },
+  clearBtn: {
+    backgroundColor: COLORS.surfaceElevated,
+    width: 38,
+    height: 38,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  clearBtnText: {
+    color: COLORS.textSecondary,
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  filterRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    paddingBottom: 6,
+    gap: 8,
+  },
+  filterChip: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 18,
+  },
+  filterChipActive: {
+    backgroundColor: COLORS.accent,
+    borderColor: COLORS.accent,
+  },
+  filterChipText: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  filterChipTextActive: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+  },
+  coverModeBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    paddingHorizontal: 14,
+    paddingBottom: 10,
+    gap: 8,
+  },
+  coverModeLabel: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  coverModeGroup: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  coverModeBtn: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 10,
+  },
+  coverModeBtnActive: {
+    backgroundColor: COLORS.accentSoft,
+    borderColor: COLORS.accent,
+  },
+  coverModeBtnText: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  coverModeBtnTextActive: {
+    color: '#E0E7FF',
+    fontWeight: '700',
+  },
+  listContent: {
+    paddingHorizontal: 14,
+    paddingBottom: 24,
+  },
+  columnWrapper: {
+    gap: 12,
+    marginBottom: 12,
+  },
+  card: {
+    flex: 1,
+    backgroundColor: COLORS.surface,
+    borderRadius: 14,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  posterContainer: {
+    width: '100%',
+    aspectRatio: 0.71,
+    backgroundColor: '#1E2438',
+    position: 'relative',
+  },
+  poster: {
+    width: '100%',
+    height: '100%',
+  },
+  scoreBadge: {
+    position: 'absolute',
+    top: 8,
+    left: 8,
+    backgroundColor: 'rgba(11, 13, 20, 0.85)',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 8,
+  },
+  scoreText: {
+    color: '#FBBF24',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  customCoverDot: {
+    position: 'absolute',
+    top: 8,
+    right: 8,
+    backgroundColor: 'rgba(124, 92, 255, 0.9)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  customCoverDotText: {
+    color: '#FFFFFF',
+    fontSize: 9,
+    fontWeight: '800',
+  },
+  serverBadge: {
+    position: 'absolute',
+    bottom: 8,
+    right: 8,
+    backgroundColor: 'rgba(22, 163, 74, 0.92)',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 8,
+  },
+  playlistBadge: {
+    position: 'absolute',
+    bottom: 8,
+    right: 8,
+    backgroundColor: 'rgba(37, 99, 235, 0.92)',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 8,
+  },
+  serverBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  cardBody: {
+    padding: 10,
+  },
+  cardTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 13,
+    fontWeight: '700',
+    lineHeight: 18,
+  },
+  cardSubtitle: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    marginTop: 2,
+  },
+  cardMeta: {
+    color: COLORS.textSecondary,
+    fontSize: 11,
+    marginTop: 5,
+    fontWeight: '600',
+  },
+  centerBox: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 32,
+  },
+  loadingText: {
+    color: COLORS.textSecondary,
+    fontSize: 14,
+    marginTop: 10,
+  },
+  errorTitle: {
+    color: COLORS.danger,
+    fontSize: 14,
+    textAlign: 'center',
+    marginBottom: 12,
+  },
+  retryBtn: {
+    backgroundColor: COLORS.accent,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 10,
+  },
+  retryBtnText: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+  },
+  loadMoreBtn: {
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingVertical: 13,
+    borderRadius: 12,
+    alignItems: 'center',
+    marginTop: 6,
+  },
+  loadMoreText: {
+    color: COLORS.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+});

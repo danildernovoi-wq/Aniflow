@@ -1,0 +1,190 @@
+{
+  "anime": {
+    "16498": {
+      "title": "Атака титанов (Демо 1080p)",
+      "episodes": {
+        "1": {
+          "title": "Серия 1 — Демо (JP/EN + RU сабы)",
+          "tracks": {
+            "JP": [
+              {
+                "quality": "1080p",
+                "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+                "type": "mp4"
+              }
+            ],
+            "EN": [
+              {
+                "quality": "1080p",
+                "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4",
+                "type": "mp4"
+              }
+            ]
+          },
+          "subtitles": [
+            {
+              "id": "demo-ass",
+              "lang": "ru",
+              "label": "Русские (.ass)",
+              "format": "ass",
+              "url": "${BASE_URL}/demo/demo_ru.ass"
+            },
+            {
+              "id": "demo-srt",
+              "lang": "ru",
+              "label": "Русские (.srt)",
+              "format": "srt",
+              "url": "${BASE_URL}/demo/demo_ru.srt"
+            }
+          ]
+        }
+      }
+    },
+    "20": {
+      "title": "Наруто (Демо 1080p)",
+      "episodes": {
+        "1": {
+          "title": "Серия 1 — Демо (JP/EN + RU сабы)",
+          "tracks": {
+            "JP": [
+              {
+                "quality": "1080p",
+                "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+                "type": "mp4"
+              }
+            ],
+            "EN": [
+              {
+                "quality": "1080p",
+                "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4",
+                "type": "mp4"
+              }
+            ]
+          },
+          "subtitles": [
+            {
+              "id": "demo-ass",
+              "lang": "ru",
+              "label": "Русские (.ass)",
+              "format": "ass",
+              "url": "${BASE_URL}/demo/demo_ru.ass"
+            },
+            {
+              "id": "demo-srt",
+              "lang": "ru",
+              "label": "Русские (.srt)",
+              "format": "srt",
+              "url": "${BASE_URL}/demo/demo_ru.srt"
+            }
+          ]
+        }
+      }
+    },
+    "40748": {
+      "title": "Магическая битва (Демо 1080p)",
+      "episodes": {
+        "1": {
+          "title": "Серия 1 — Демо (JP/EN + RU сабы)",
+          "tracks": {
+            "JP": [
+              {
+                "quality": "1080p",
+                "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+                "type": "mp4"
+              }
+            ],
+            "EN": [
+              {
+                "quality": "1080p",
+                "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4",
+                "type": "mp4"
+              }
+            ]
+          },
+          "subtitles": [
+            {
+              "id": "demo-ass",
+              "lang": "ru",
+              "label": "Русские (.ass)",
+              "format": "ass",
+              "url": "${BASE_URL}/demo/demo_ru.ass"
+            }
+          ]
+        }
+      }
+    },
+    "52991": {
+      "title": "Провожающая в последний путь Фрирен (Демо 1080p)",
+      "episodes": {
+        "1": {
+          "title": "Серия 1 — Демо (JP/EN + RU сабы)",
+          "tracks": {
+            "JP": [
+              {
+                "quality": "1080p",
+                "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+                "type": "mp4"
+              }
+            ],
+            "EN": [
+              {
+                "quality": "1080p",
+                "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4",
+                "type": "mp4"
+              }
+            ]
+          },
+          "subtitles": [
+            {
+              "id": "demo-ass",
+              "lang": "ru",
+              "label": "Русские (.ass)",
+              "format": "ass",
+              "url": "${BASE_URL}/demo/demo_ru.ass"
+            }
+          ]
+        }
+      }
+    },
+    "demo": {
+      "title": "Универсальный демо-поток 1080p",
+      "episodes": {
+        "1": {
+          "title": "Демо-серия (JP/EN + RU сабы)",
+          "tracks": {
+            "JP": [
+              {
+                "quality": "1080p",
+                "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+                "type": "mp4"
+              }
+            ],
+            "EN": [
+              {
+                "quality": "1080p",
+                "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4",
+                "type": "mp4"
+              }
+            ]
+          },
+          "subtitles": [
+            {
+              "id": "demo-ass",
+              "lang": "ru",
+              "label": "Русские (.ass)",
+              "format": "ass",
+              "url": "${BASE_URL}/demo/demo_ru.ass"
+            },
+            {
+              "id": "demo-srt",
+              "lang": "ru",
+              "label": "Русские (.srt)",
+              "format": "srt",
+              "url": "${BASE_URL}/demo/demo_ru.srt"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

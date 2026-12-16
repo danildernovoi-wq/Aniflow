@@ -1,0 +1,24 @@
+export interface EmbeddedAudioTrack {
+  id: string;
+  label: string;
+  language?: string;
+}
+
+export interface VideoSurfaceHandle {
+  seekTo: (seconds: number) => void;
+  getCurrentTime: () => number;
+  setEmbeddedAudioTrack?: (trackId: string) => void;
+}
+
+export interface VideoSurfaceProps {
+  uri: string;
+  headers?: Record<string, string>;
+  playing: boolean;
+  playbackRate: number;
+  initialPositionSec?: number;
+  onProgress: (currentTimeSec: number, durationSec: number) => void;
+  onReady: (durationSec: number, embeddedAudioTracks: EmbeddedAudioTrack[]) => void;
+  onBufferingChange?: (buffering: boolean) => void;
+  onEnded: () => void;
+  onError: (errMessage: string) => void;
+}

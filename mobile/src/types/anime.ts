@@ -1,0 +1,107 @@
+export type CoverQualityMode = 'anilist_uhd' | 'shikimori_hd' | 'compact';
+
+export interface CoverOption {
+  id: string;
+  label: string;
+  badge: string;
+  url: string;
+}
+
+export interface AnimeItem {
+  id: string;
+  malId: string;
+  titleRu: string;
+  titleEn: string;
+  titleJp: string;
+  titleRomaji: string;
+  posterUrl: string;
+  posterAnilistUhd?: string;
+  posterShikimoriHd?: string;
+  posterCompact?: string;
+  bannerUrl?: string;
+  screenshots?: string[];
+  score: number;
+  year: number | null;
+  kind: string;
+  status: string;
+  episodesTotal: number;
+  episodesAired: number;
+  descriptionRu: string;
+  genres: string[];
+}
+
+export type StreamKind = 'mp4' | 'hls' | 'youtube' | 'embed';
+
+export interface VideoStreamVariant {
+  quality: string;
+  url: string;
+  type?: StreamKind;
+  headers?: Record<string, string>;
+}
+
+export type SubtitleFormat = 'srt' | 'ass' | 'vtt';
+
+export interface SubtitleTrack {
+  id: string;
+  lang: string;
+  label: string;
+  format: SubtitleFormat;
+  url?: string;
+  rawContent?: string;
+  headers?: Record<string, string>;
+}
+
+export interface EpisodeSource {
+  malId: string;
+  episode: number;
+  title?: string;
+  tracks: Record<string, VideoStreamVariant[]>;
+  subtitles: SubtitleTrack[];
+  headers?: Record<string, string>;
+  isDemo?: boolean;
+  sourceLabel?: string;
+}
+
+export interface ServerEpisodeSummary {
+  number: number;
+  title: string;
+  audioTracks: string[];
+  qualities: string[];
+  hasRuSub: boolean;
+}
+
+export interface SubtitleCue {
+  id: number;
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface WatchProgress {
+  malId: string;
+  animeTitle: string;
+  posterUrl: string;
+  episode: number;
+  positionSec: number;
+  durationSec: number;
+  preferredAudio: string;
+  subtitleOffsetSec: number;
+  updatedAt: number;
+}
+
+export interface ServerConfig {
+  mode: 'server' | 'manifest';
+  serverUrl: string;
+  apiToken: string;
+  openSubtitlesApiKey?: string;
+}
+
+export interface ExternalSourceMapping {
+  malId: string;
+  provider: string;       
+  externalSlug: string;   
+  updatedAt: number;
+}
+
+
+export type CatalogFilter = 'popular' | 'ongoing' | 'top' | 'movie';

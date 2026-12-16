@@ -1,0 +1,20 @@
+[Script Info]
+Title: AniFlow Demo Russian Subtitles
+ScriptType: v4.00+
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,45,204
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:06.50,Default,,0,0,0,,{\an2}Добро пожаловать в {\b1}AniFlow{\b0} — чистый плеер без рекламы!
+Dialogue: 0,0:00:07.00,0:00:13.50,Default,,0,0,0,,{\an2}Это русские субтитры формата .ASS.\NПереключайте озвучку JP / EN без потери текущей секунды!
+Dialogue: 0,0:00:14.00,0:00:21.50,Default,,0,0,0,,{\an2}Сабы отстают или спешат?\NОткройте «Сабы» и сдвиньте тайминг на -0.5с или +0.5с.
+Dialogue: 0,0:00:22.00,0:00:34.00,Default,,0,0,0,,{\an2}Личный сервер на VPS работает в РФ напрямую в 1080p,\Nбез VPN, баннеров и редиректов.
+Dialogue: 0,0:00:35.00,0:00:52.00,Default,,0,0,0,,{\an2}Просто закиньте файлы в server/media/<MAL_ID>/:\Nep1_jp.mp4, ep1_en.mp4 и ep1_ru.ass
+Dialogue: 0,0:00:54.00,0:02:00.00,Default,,0,0,0,,{\an2}Тест длинного блока субтитров AniFlow (1080p, JP/EN + RU).\NПриятного просмотра!
