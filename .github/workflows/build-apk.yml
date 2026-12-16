@@ -54,9 +54,10 @@ jobs:
 
       - name: Build Release APK
         run: |
+          sed -i '/foojay-resolver-convention/d' node_modules/@react-native/gradle-plugin/settings.gradle.kts || true
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease
+          ./gradlew assembleRelease --no-daemon
 
       - name: Upload AniFlow APK Artifact
         uses: actions/upload-artifact@v4
