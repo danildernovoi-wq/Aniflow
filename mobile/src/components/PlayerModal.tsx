@@ -663,9 +663,6 @@ const [manualAnikotoUrl, setManualAnikotoUrl] = useState<string>('');
       };
 
       if (msg.type === 'hls-master') {
-        const tMatch = /[?&]t=([^&]+)/.exec(msg.url);
-        const track = tMatch ? tMatch[1].toLowerCase() : '';
-        if (track && track !== 'dub' && track !== 'en') return;
         if (seenMaster.current === msg.url) return;
         seenMaster.current = msg.url;
         pendingRef.current.hls = msg.url;

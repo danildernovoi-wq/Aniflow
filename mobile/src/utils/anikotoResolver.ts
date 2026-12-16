@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AnimeItem } from '../types/anime';
 
-const STORAGE_PREFIX = 'aniflow_anikoto_base_';
+const STORAGE_PREFIX = 'aniflow_anikoto_base_v2_';
 export const ANIKOTO_DOMAIN = 'https://anikoto.cz';
 
 export interface AnikotoCandidate {
@@ -85,8 +85,8 @@ export function pickBestAnikotoCandidate(
 
   const animeYear = (anime as any).year ? String((anime as any).year) : undefined;
 
-  let bestUrl = candidates[0].baseUrl;
-  let bestScore = -1;
+  let bestUrl: string | null = null;
+  let bestScore = 0;
 
   for (const cand of candidates) {
     let score = 0;
@@ -97,15 +97,21 @@ export function pickBestAnikotoCandidate(
       if (cEn === t || cJp === t) {
         score += 100;
       } else if (
-        cEn.includes(t) ||
-        t.includes(cEn) ||
+        (cEn && (cEn.includes(t) || t.includes(cEn))) ||
         (cJp && (cJp.includes(t) || t.includes(cJp)))
       ) {
         score += 50;
+      } else {
+        const tWords = t.split(' ').filter((w) => w.length > 2);
+        const cWords = (cEn || cJp).split(' ');
+        const overlap = tWords.filter((w) => cWords.includes(w)).length;
+        if (overlap > 0 && tWords.length > 0) {
+          score += Math.round((overlap / tWords.length) * 40);
+        }
       }
     }
 
-    if (animeYear && cand.year === animeYear) {
+    if (score > 0 && animeYear && cand.year === animeYear) {
       score += 25;
     }
 

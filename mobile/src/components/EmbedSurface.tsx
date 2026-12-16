@@ -80,28 +80,50 @@ const SNIFFER_HOOK = `
   function collectAnikotoSearch() {
     if (window.location.pathname.indexOf('/filter') !== 0) return;
     setTimeout(function() {
-      var items = Array.prototype.slice.call(document.querySelectorAll('a.item'));
-      var candidates = items.map(function(el) {
+      var nameLinks = Array.prototype.slice.call(
+        document.querySelectorAll('a.name.d-title[href*="/watch/"]')
+      );
+      var candidates = nameLinks.map(function(el) {
         var href = el.getAttribute('href') || '';
         try {
           href = new URL(href, window.location.origin).href;
         } catch (e) {}
         href = href.split('#')[0].split('?')[0].replace(/\\/ep-\\d+\\/?$/i, '');
-        var nameEl = el.querySelector('.name.d-title');
-        var titleEn = nameEl ? (nameEl.textContent || '').trim() : '';
-        var titleJp = nameEl ? (nameEl.getAttribute('data-jp') || '').trim() : '';
-        var dots = Array.prototype.slice.call(el.querySelectorAll('.meta .dot')).map(function(d) {
-          return (d.textContent || '').trim();
-        });
-        var year = dots.find(function(d) { return /^\\d{4}$/.test(d); });
+        var titleEn = (el.textContent || '').trim();
+        var titleJp = (el.getAttribute('data-jp') || '').trim();
+        var card = el.closest('.item') || el.parentElement;
+        var year = '';
+        if (card) {
+          var metaText = (card.textContent || '');
+          var ym = metaText.match(/\\b(19\\d{2}|20\\d{2})\\b/);
+          if (ym) year = ym[1];
+        }
         return { baseUrl: href, titleEn: titleEn, titleJp: titleJp, year: year };
-      }).filter(function(c) { return c.baseUrl.indexOf('/watch/') !== -1; });
+      }).filter(function(c) { return c.baseUrl.indexOf('/watch/') !== -1 && (c.titleEn || c.titleJp); });
 
       window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'anikoto-search',
         candidates: candidates
       }));
-    }, 800);
+    }, 900);
+  }
+
+  if (window.location.pathname.indexOf('/filter') !== 0 && window.performance && performance.getEntriesByType) {
+    var seenPerf = {};
+    setInterval(function() {
+      try {
+        var entries = performance.getEntriesByType('resource') || [];
+        for (var i = 0; i < entries.length; i++) {
+          var ru = entries[i].name;
+          if (!ru || seenPerf[ru]) continue;
+          var rt = classify(ru);
+          if (rt) {
+            seenPerf[ru] = true;
+            send(rt, ru);
+          }
+        }
+      } catch (e) {}
+    }, 1500);
   }
 
   if (document.readyState === 'loading') {
