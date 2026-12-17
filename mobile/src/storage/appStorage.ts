@@ -14,6 +14,8 @@ const KEYS = {
   SERVER_CONFIG: '@aniflow/server_config_v1',
   FAVORITES: '@aniflow/favorites_v1',
   WATCH_HISTORY: '@aniflow/watch_history_v1',
+  WATCHED_IDS: '@aniflow/watched_ids_v1',
+  PREFERRED_AUDIO: '@aniflow/preferred_audio_v1',
   CUSTOM_LINKS: '@aniflow/custom_episode_links_v1',
   COVER_QUALITY_MODE: '@aniflow/cover_quality_mode_v1',
   CUSTOM_COVERS: '@aniflow/custom_covers_v1',
@@ -309,4 +311,44 @@ export async function removeSearchHistoryEntry(query: string): Promise<string[]>
 export async function clearSearchHistory(): Promise<string[]> {
   await AsyncStorage.setItem(KEYS.SEARCH_HISTORY, JSON.stringify([]));
   return [];
+}
+
+export async function loadWatchedIds(): Promise<string[]> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.WATCHED_IDS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveWatchedIds(ids: string[]): Promise<void> {
+  await AsyncStorage.setItem(KEYS.WATCHED_IDS, JSON.stringify(ids));
+}
+
+export async function getPreferredAudioForAnime(malId: string): Promise<string | null> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.PREFERRED_AUDIO);
+    if (!raw) return null;
+    const map = JSON.parse(raw) || {};
+    return typeof map[malId] === 'string' ? map[malId] : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function savePreferredAudioForAnime(
+  malId: string,
+  audioKey: string
+): Promise<void> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.PREFERRED_AUDIO);
+    const map = raw ? JSON.parse(raw) || {} : {};
+    map[malId] = audioKey;
+    await AsyncStorage.setItem(KEYS.PREFERRED_AUDIO, JSON.stringify(map));
+  } catch {
+    // Ignore storage error
+  }
 }

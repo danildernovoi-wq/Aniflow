@@ -13,13 +13,16 @@ import { AnimeItem, CoverQualityMode, WatchProgress } from '../types/anime';
 
 interface LibraryScreenProps {
   favorites: AnimeItem[];
+  watchedIds: Set<string>;
   watchHistory: Record<string, WatchProgress>;
   coverQualityMode: CoverQualityMode;
   customCovers: Record<string, string>;
   onSelectAnime: (anime: AnimeItem) => void;
+  onOpenHistoryDetail: (item: WatchProgress) => void;
   onResumeHistory: (item: WatchProgress) => void;
   onRemoveHistoryEntry: (malId: string) => void;
   onRemoveFavorite: (anime: AnimeItem) => void;
+  onToggleWatched: (malId: string) => void;
 }
 
 const MONTHS_RU = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
@@ -43,19 +46,94 @@ function formatHistoryDate(ts: number): string {
 
 export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   favorites,
+  watchedIds,
   watchHistory,
   coverQualityMode,
   customCovers,
   onSelectAnime,
+  onOpenHistoryDetail,
   onResumeHistory,
   onRemoveHistoryEntry,
   onRemoveFavorite,
+  onToggleWatched,
 }) => {
-  const [tab, setTab] = useState<'history' | 'favorites'>('history');
+  const [tab, setTab] = useState<'history' | 'favorites' | 'watched'>('history');
 
-  const sortedHistory = useMemo(() => {
-    return Object.values(watchHistory).sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [watchHistory]);
+  const activeHistory = useMemo(() => {
+    return Object.values(watchHistory)
+      .filter((item) => !watchedIds.has(item.malId))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }, [watchHistory, watchedIds]);
+
+  const watchedHistory = useMemo(() => {
+    return Object.values(watchHistory)
+      .filter((item) => watchedIds.has(item.malId))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }, [watchHistory, watchedIds]);
+
+  const renderProgressRow = (item: WatchProgress, isWatchedTab: boolean) => {
+    const pct =
+      item.durationSec > 0
+        ? Math.min(100, Math.round((item.positionSec / item.durationSec) * 100))
+        : 0;
+    const thumbUri = customCovers[item.malId] || item.posterUrl;
+    return (
+      <TouchableOpacity style={styles.rowCard} onPress={() => onOpenHistoryDetail(item)}>
+        <Image source={{ uri: thumbUri }} style={styles.thumb} />
+        <View style={styles.rowBody}>
+          <Text style={styles.historyDateText}>🕒 {formatHistoryDate(item.updatedAt)}</Text>
+          <Text numberOfLines={2} style={styles.rowTitle}>
+            {item.animeTitle}
+          </Text>
+          <Text style={styles.rowSub}>
+            Последняя: Серия {item.episode} • {formatTime(item.positionSec)}
+            {item.durationSec > 0 ? ` / ${formatTime(item.durationSec)}` : ''} •{' '}
+            {item.preferredAudio}
+          </Text>
+          {item.subtitleOffsetSec !== 0 && (
+            <Text style={styles.offsetTag}>
+              Сдвиг RU сабов: {item.subtitleOffsetSec > 0 ? '+' : ''}
+              {item.subtitleOffsetSec}с
+            </Text>
+          )}
+          <View style={styles.progressTrack}>
+            <View style={[styles.progressFill, { width: `${pct}%` }]} />
+          </View>
+        </View>
+        <View style={styles.cardActions}>
+          <TouchableOpacity
+            style={styles.playPill}
+            onPress={(e) => {
+              e.stopPropagation?.();
+              onResumeHistory(item);
+            }}
+          >
+            <Text style={styles.playPillText}>▶</Text>
+          </TouchableOpacity>
+          <View style={styles.cardSubActions}>
+            <TouchableOpacity
+              style={[styles.watchedToggleBtn, isWatchedTab && styles.watchedToggleBtnActive]}
+              onPress={(e) => {
+                e.stopPropagation?.();
+                onToggleWatched(item.malId);
+              }}
+            >
+              <Text style={styles.watchedToggleText}>{isWatchedTab ? '✓' : '○'}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.deleteBtn}
+              onPress={(e) => {
+                e.stopPropagation?.();
+                onRemoveHistoryEntry(item.malId);
+              }}
+            >
+              <Text style={styles.deleteBtnText}>✕</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </TouchableOpacity>
+    );
+  };
 
   return (
     <View style={styles.container}>
@@ -65,7 +143,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           onPress={() => setTab('history')}
         >
           <Text style={[styles.switchText, tab === 'history' && styles.switchTextActive]}>
-            ▶ История ({sortedHistory.length})
+            ▶ История ({activeHistory.length})
           </Text>
         </TouchableOpacity>
         <TouchableOpacity
@@ -76,69 +154,42 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             ♥ Избранное ({favorites.length})
           </Text>
         </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.switchTab, tab === 'watched' && styles.switchTabActive]}
+          onPress={() => setTab('watched')}
+        >
+          <Text style={[styles.switchText, tab === 'watched' && styles.switchTextActive]}>
+            ✓ Просмотрено ({watchedHistory.length})
+          </Text>
+        </TouchableOpacity>
       </View>
 
       {tab === 'history' ? (
         <FlatList
-          data={sortedHistory}
+          data={activeHistory}
           keyExtractor={(item) => item.malId}
           contentContainerStyle={styles.listContent}
-          renderItem={({ item }) => {
-            const pct =
-              item.durationSec > 0
-                ? Math.min(100, Math.round((item.positionSec / item.durationSec) * 100))
-                : 0;
-            const thumbUri = customCovers[item.malId] || item.posterUrl;
-            return (
-              <TouchableOpacity
-                style={styles.rowCard}
-                onPress={() => onResumeHistory(item)}
-              >
-                <Image source={{ uri: thumbUri }} style={styles.thumb} />
-                <View style={styles.rowBody}>
-                  <Text style={styles.historyDateText}>
-                    🕒 {formatHistoryDate(item.updatedAt)}
-                  </Text>
-                  <Text numberOfLines={2} style={styles.rowTitle}>
-                    {item.animeTitle}
-                  </Text>
-                  <Text style={styles.rowSub}>
-                    Последняя: Серия {item.episode} • {formatTime(item.positionSec)}
-                    {item.durationSec > 0 ? ` / ${formatTime(item.durationSec)}` : ''} •{' '}
-                    {item.preferredAudio}
-                  </Text>
-                  {item.subtitleOffsetSec !== 0 && (
-                    <Text style={styles.offsetTag}>
-                      Сдвиг RU сабов: {item.subtitleOffsetSec > 0 ? '+' : ''}
-                      {item.subtitleOffsetSec}с
-                    </Text>
-                  )}
-                  <View style={styles.progressTrack}>
-                    <View style={[styles.progressFill, { width: `${pct}%` }]} />
-                  </View>
-                </View>
-                <View style={styles.cardActions}>
-                  <View style={styles.playPill}>
-                    <Text style={styles.playPillText}>▶</Text>
-                  </View>
-                  <TouchableOpacity
-                    style={styles.deleteBtn}
-                    onPress={(e) => {
-                      e.stopPropagation?.();
-                      onRemoveHistoryEntry(item.malId);
-                    }}
-                  >
-                    <Text style={styles.deleteBtnText}>✕</Text>
-                  </TouchableOpacity>
-                </View>
-              </TouchableOpacity>
-            );
-          }}
+          renderItem={({ item }) => renderProgressRow(item, false)}
           ListEmptyComponent={
             <View style={styles.emptyBox}>
               <Text style={styles.emptyTitle}>История просмотра пока пуста</Text>
               <Text style={styles.emptySub}>
                 Откройте любое аниме в каталоге — приложение запомнит серию, секунду, выбранную озвучку (JP/EN) и сдвиг русских субтитров.
+              </Text>
+            </View>
+          }
+        />
+      ) : tab === 'watched' ? (
+        <FlatList
+          data={watchedHistory}
+          keyExtractor={(item) => item.malId}
+          contentContainerStyle={styles.listContent}
+          renderItem={({ item }) => renderProgressRow(item, true)}
+          ListEmptyComponent={
+            <View style={styles.emptyBox}>
+              <Text style={styles.emptyTitle}>Список «Просмотрено» пуст</Text>
+              <Text style={styles.emptySub}>
+                Нажмите «✓ Просмотрено» на карточке аниме или в истории — тайтл перенесётся сюда с сохранением серии, даты и времени.
               </Text>
             </View>
           }
@@ -218,7 +269,7 @@ const styles = StyleSheet.create({
   },
   switchText: {
     color: COLORS.textSecondary,
-    fontSize: 13,
+    fontSize: 11.5,
     fontWeight: '700',
   },
   switchTextActive: {
@@ -306,6 +357,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
+  cardSubActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
   deleteBtn: {
     width: 30,
     height: 30,
@@ -320,6 +376,25 @@ const styles = StyleSheet.create({
     color: '#FCA5A5',
     fontSize: 13,
     fontWeight: '700',
+  },
+  watchedToggleBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.22)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  watchedToggleBtnActive: {
+    backgroundColor: 'rgba(34, 197, 94, 0.25)',
+    borderColor: COLORS.success,
+  },
+  watchedToggleText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '800',
   },
   emptyBox: {
     padding: 36,

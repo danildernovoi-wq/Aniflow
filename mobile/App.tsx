@@ -28,6 +28,7 @@ import {
   loadCustomEpisodeLinks,
   loadFavorites,
   loadServerConfig,
+  loadWatchedIds,
   loadWatchHistory,
   removeWatchHistoryEntry,
   saveCoverQualityMode,
@@ -36,6 +37,7 @@ import {
   saveCustomEpisodeLinksBatch,
   saveFavorites,
   saveServerConfig,
+  saveWatchedIds,
   saveWatchProgressEntry,
 } from './src/storage/appStorage';
 import { COLORS } from './src/theme/colors';
@@ -109,6 +111,7 @@ export default function App() {
   const [customCovers, setCustomCovers] = useState<Record<string, string>>({});
 
   const [favorites, setFavorites] = useState<AnimeItem[]>([]);
+  const [watchedIds, setWatchedIds] = useState<string[]>([]);
   const [watchHistory, setWatchHistory] = useState<Record<string, WatchProgress>>({});
   const [customLinks, setCustomLinks] = useState<Record<string, EpisodeSource>>({});
 
@@ -160,13 +163,14 @@ export default function App() {
 
   useEffect(() => {
     async function bootstrap() {
-      const [cfg, favs, hist, links, coverMode, savedCovers] = await Promise.all([
+      const [cfg, favs, hist, links, coverMode, savedCovers, watched] = await Promise.all([
         loadServerConfig(),
         loadFavorites(),
         loadWatchHistory(),
         loadCustomEpisodeLinks(),
         loadCoverQualityMode(),
         loadCustomCovers(),
+        loadWatchedIds(),
       ]);
       setServerConfig(cfg);
       setFavorites(favs);
@@ -174,6 +178,7 @@ export default function App() {
       setCustomLinks(links);
       setCoverQualityMode(coverMode);
       setCustomCovers(savedCovers);
+      setWatchedIds(watched);
       if (cfg.serverUrl) {
         refreshServerHealth(cfg);
       }
@@ -198,6 +203,10 @@ export default function App() {
     return new Set(favorites.map((f) => f.malId));
   }, [favorites]);
 
+  const watchedIdSet = useMemo(() => {
+    return new Set(watchedIds);
+  }, [watchedIds]);
+
   const handleChangeCoverQualityMode = useCallback(async (mode: CoverQualityMode) => {
     setCoverQualityMode(mode);
     await saveCoverQualityMode(mode);
@@ -221,6 +230,33 @@ export default function App() {
       await saveFavorites(next);
     },
     [favorites]
+  );
+
+  const handleToggleWatchedByMalId = useCallback(
+    async (malId: string, animeMeta?: AnimeItem) => {
+      const exists = watchedIds.includes(malId);
+      const next = exists
+        ? watchedIds.filter((id) => id !== malId)
+        : [malId, ...watchedIds];
+      setWatchedIds(next);
+      await saveWatchedIds(next);
+
+      if (!exists && !watchHistory[malId] && animeMeta) {
+        const created = await saveWatchProgressEntry({
+          malId,
+          animeTitle: animeMeta.titleRu || animeMeta.titleEn || `Anime #${malId}`,
+          posterUrl: animeMeta.posterUrl,
+          episode: Math.max(1, animeMeta.episodesAired || animeMeta.episodesTotal || 1),
+          positionSec: 0,
+          durationSec: 0,
+          preferredAudio: 'JP',
+          subtitleOffsetSec: 0,
+          updatedAt: Date.now(),
+        });
+        setWatchHistory(created);
+      }
+    },
+    [watchedIds, watchHistory]
   );
 
   const handleOpenEpisode = useCallback(
@@ -315,8 +351,8 @@ export default function App() {
     [refreshServerHealth]
   );
 
-  const handleResumeFromHistory = useCallback(
-    async (progress: WatchProgress) => {
+  const resolveAnimeFromProgress = useCallback(
+    async (progress: WatchProgress): Promise<AnimeItem> => {
       let anime =
         favorites.find((f) => f.malId === progress.malId) ||
         (await fetchAnimeByMalId(progress.malId));
@@ -340,14 +376,30 @@ export default function App() {
           genres: [],
         };
       }
+      return anime;
+    },
+    [favorites]
+  );
 
+  const handleResumeFromHistory = useCallback(
+    async (progress: WatchProgress) => {
+      const anime = await resolveAnimeFromProgress(progress);
       const total = Math.max(
         1,
         anime.episodesAired || anime.episodesTotal || progress.episode
       );
       await handleOpenEpisode(anime, progress.episode, total);
     },
-    [favorites, handleOpenEpisode]
+    [resolveAnimeFromProgress, handleOpenEpisode]
+  );
+
+  const handleOpenHistoryDetail = useCallback(
+    async (progress: WatchProgress) => {
+      const anime = await resolveAnimeFromProgress(progress);
+      setSelectedAnime(anime);
+      setDetailVisible(true);
+    },
+    [resolveAnimeFromProgress]
   );
 
   return (
@@ -386,11 +438,13 @@ export default function App() {
             serverAnimeIds={serverAnimeIds}
             customLinkedAnimeIds={customLinkedAnimeIds}
             favoriteIds={favoriteIds}
+            watchedIds={watchedIdSet}
             watchHistory={watchHistory}
             coverQualityMode={coverQualityMode}
             customCovers={customCovers}
             onChangeCoverQualityMode={handleChangeCoverQualityMode}
             onToggleFavorite={handleToggleFavorite}
+            onToggleWatched={(anime) => handleToggleWatchedByMalId(anime.malId, anime)}
             onResumeHistory={handleResumeFromHistory}
             onSelectAnime={(anime) => {
               setSelectedAnime(anime);
@@ -402,6 +456,7 @@ export default function App() {
         {activeTab === 'library' && (
           <LibraryScreen
             favorites={favorites}
+            watchedIds={watchedIdSet}
             watchHistory={watchHistory}
             coverQualityMode={coverQualityMode}
             customCovers={customCovers}
@@ -409,9 +464,11 @@ export default function App() {
               setSelectedAnime(anime);
               setDetailVisible(true);
             }}
+            onOpenHistoryDetail={handleOpenHistoryDetail}
             onResumeHistory={handleResumeFromHistory}
             onRemoveHistoryEntry={handleRemoveHistoryEntry}
             onRemoveFavorite={handleToggleFavorite}
+            onToggleWatched={(malId) => handleToggleWatchedByMalId(malId)}
           />
         )}
 
@@ -469,6 +526,7 @@ export default function App() {
         visible={detailVisible}
         anime={selectedAnime}
         isFavorite={selectedAnime ? favoriteIds.has(selectedAnime.malId) : false}
+        isWatched={selectedAnime ? watchedIdSet.has(selectedAnime.malId) : false}
         serverConfig={serverConfig}
         savedProgress={selectedAnime ? watchHistory[selectedAnime.malId] : undefined}
         customLinks={customLinks}
@@ -476,6 +534,7 @@ export default function App() {
         customCovers={customCovers}
         onClose={() => setDetailVisible(false)}
         onToggleFavorite={handleToggleFavorite}
+        onToggleWatched={(anime) => handleToggleWatchedByMalId(anime.malId, anime)}
         onPlayEpisode={handleOpenEpisode}
         onSelectCustomCover={handleSelectCustomCover}
         onBatchImportSeason={handleBatchImportSeason}

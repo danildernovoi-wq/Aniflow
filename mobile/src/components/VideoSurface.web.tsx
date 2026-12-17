@@ -41,6 +41,8 @@ function isHlsStreamUri(url: string): boolean {
 function applyHlsQuality(hls: any, mode: 'auto' | '1080p') {
   if (!hls || !Array.isArray(hls.levels) || hls.levels.length === 0) return;
   if (mode === 'auto') {
+    hls.autoLevelCapping = -1;
+    hls.nextLevel = -1;
     hls.currentLevel = -1;
     hls.loadLevel = -1;
     return;
@@ -56,6 +58,9 @@ function applyHlsQuality(hls: any, mode: 'auto' | '1080p') {
       bestIdx = idx;
     }
   });
+  hls.autoLevelCapping = -1;
+  hls.startLevel = bestIdx;
+  hls.nextLevel = bestIdx;
   hls.currentLevel = bestIdx;
   hls.loadLevel = bestIdx;
 }

@@ -32,11 +32,15 @@ import { getBuiltinDemoSource } from '../api/sourceClient';
 import {
   downloadOpenSubtitleFile,
   OpenSubtitleSearchResult,
+  resolveYummyAnimeSubPlayers,
   searchSubtitlesWaterfall,
   SubtitleProvider,
+  YummySubPlayerOption,
 } from '../api/subtitlesClient';
 import {
+  getPreferredAudioForAnime,
   getSubtitleOffsetForAudio,
+  savePreferredAudioForAnime,
   saveSubtitleOffsetForAudio,
 } from '../storage/appStorage';
 import { COLORS, formatTime } from '../theme/colors';
@@ -55,6 +59,7 @@ import {
 } from '../utils/streamUrl';
 import { detectSubtitleFormat, findActiveCues, parseSubtitles } from '../utils/subtitles';
 import { alignSubtitlesToReference } from '../utils/subtitleAutoSync';
+import { translateCuesEnToRu } from '../utils/subtitleTranslator';
 import { findThumbnailCue, parseThumbnailVtt, ThumbnailCue } from '../utils/thumbnails';
 import { EmbedSurface } from './EmbedSurface';
 import { VideoSurface } from './VideoSurface';
@@ -140,6 +145,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const [subLoadStatus, setSubLoadStatus] = useState<string>('');
   const [openSubResults, setOpenSubResults] = useState<OpenSubtitleSearchResult[]>([]);
   const [openSubSearching, setOpenSubSearching] = useState<boolean>(false);
+  const [yummyPlayers, setYummyPlayers] = useState<YummySubPlayerOption[]>([]);
+  const [yummySearching, setYummySearching] = useState<boolean>(false);
+  const [translatingSubs, setTranslatingSubs] = useState<boolean>(false);
 
   // In-player drawers
   const [activeDrawer, setActiveDrawer] = useState<'none' | 'subtitles' | 'source'>('none');
@@ -230,7 +238,42 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         if (refCues.length > 0) {
           setReferenceCues(refCues);
         }
-        if (!found.length) return;
+
+        const runAutoTranslateFallback = async () => {
+          if (refCues.length === 0) return;
+          const trId = `auto-tr-en-ru-${episode}`;
+          const applyTranslatedTrack = (cues: SubtitleCue[]) => {
+            const trTrack: SubtitleTrack = {
+              id: trId,
+              lang: 'ru',
+              label: 'Русские (автоперевод EN→RU)',
+              format: 'vtt',
+              alignedCues: cues,
+            };
+            const base = currentSourceRef.current || sourceForEp;
+            const prevSubs = (base.subtitles || []).filter((s) => s.id !== trId);
+            const updated: EpisodeSource = {
+              ...base,
+              subtitles: [...prevSubs, trTrack],
+            };
+            currentSourceRef.current = updated;
+            setActiveSource(updated);
+            setSubtitleTracks(updated.subtitles);
+            setSelectedSubId(trId);
+            setSubtitlesEnabled(true);
+            setSubtitleOffsetSec(0);
+          };
+
+          const fullCues = await translateCuesEnToRu(refCues, serverUrl, applyTranslatedTrack);
+          if (fullCues.length > 0) {
+            applyTranslatedTrack(fullCues);
+          }
+        };
+
+        if (!found.length) {
+          await runAutoTranslateFallback();
+          return;
+        }
 
         // Download top 3 candidates and pick the one with highest alignment confidence
         const topCandidates = found.slice(0, 3);
@@ -268,7 +311,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           )
           .map((r) => r.value);
 
-        if (!fulfilled.length) return;
+        if (!fulfilled.length) {
+          await runAutoTranslateFallback();
+          return;
+        }
 
         fulfilled.sort((a, b) => {
           if (a.syncRes.applied !== b.syncRes.applied) {
@@ -366,10 +412,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         if (subs.length > 0) setSubtitlesEnabled(true);
 
         const sp = savedProgressRef.current;
-        const audioPref =
-          sp && sp.episode === episode && sp.preferredAudio
-            ? sp.preferredAudio
-            : 'JP';
+        const savedAnimeAudio = await getPreferredAudioForAnime(anime.malId);
+        const audioPref = savedAnimeAudio || sp?.preferredAudio || 'JP';
         const avail = Object.keys(resolved.tracks || {});
         setSelectedAudio(avail.includes(audioPref) ? audioPref : avail[0] || 'JP');
         setSnifferOpen(false);
@@ -398,10 +442,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       if (subs.length > 0) setSubtitlesEnabled(true);
 
       const sp = savedProgressRef.current;
-      const audioPref =
-        sp && sp.episode === episode && sp.preferredAudio
-          ? sp.preferredAudio
-          : 'JP';
+      const savedAnimeAudio = await getPreferredAudioForAnime(anime.malId);
+      const audioPref = savedAnimeAudio || sp?.preferredAudio || 'JP';
       const avail = Object.keys(direct.tracks || {});
       setSelectedAudio(avail.includes(audioPref) ? audioPref : avail[0] || 'JP');
       setSnifferOpen(false);
@@ -441,10 +483,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setActiveDrawer('none');
 
     const sp = savedProgressRef.current;
-    const startAudio =
-      sp && sp.episode === episode && sp.preferredAudio
-        ? sp.preferredAudio
-        : 'JP';
+    const startAudio = sp?.preferredAudio || 'JP';
     const startPos =
       sp && sp.episode === episode ? sp.positionSec : 0;
     const startOffset = sp ? sp.subtitleOffsetSec || 0 : 0;
@@ -460,10 +499,16 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setPlaying(true);
 
     if (anime) {
-      getSubtitleOffsetForAudio(anime.malId, startAudio).then((savedAudioOffset) => {
-        if (savedAudioOffset !== null) {
-          setSubtitleOffsetSec(savedAudioOffset);
+      getPreferredAudioForAnime(anime.malId).then((savedAudio) => {
+        const effectiveAudio = savedAudio || startAudio;
+        if (savedAudio) {
+          setSelectedAudio(savedAudio);
         }
+        getSubtitleOffsetForAudio(anime.malId, effectiveAudio).then((savedAudioOffset) => {
+          if (savedAudioOffset !== null) {
+            setSubtitleOffsetSec(savedAudioOffset);
+          }
+        });
       });
     }
 
@@ -471,6 +516,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setSubtitleTracks(subs);
     setSelectedSubId(subs[0]?.id || null);
     setOpenSubResults([]);
+    setYummyPlayers([]);
 
     const jpTrack = effectiveInitial?.tracks?.JP?.[0]?.url || '';
     const enTrack = effectiveInitial?.tracks?.EN?.[0]?.url || '';
@@ -536,7 +582,6 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const effectiveVideoUri = useMemo(() => {
     if (!currentStreamUri) return '';
     if (
-      Platform.OS !== 'web' &&
       qualityMode === '1080p' &&
       currentStreamUri.includes('/api/proxy?') &&
       !/[?&]quality=/.test(currentStreamUri)
@@ -625,6 +670,22 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     effectiveStreamHeaders,
   ]);
 
+  const displayedSubtitleTracks = useMemo<SubtitleTrack[]>(() => {
+    if (referenceCues.length === 0) return subtitleTracks;
+    if (subtitleTracks.some((t) => t.id === 'en-orig-ref')) return subtitleTracks;
+    return [
+      ...subtitleTracks,
+      {
+        id: 'en-orig-ref',
+        lang: 'en',
+        label: '🇬🇧 English (Оригинал)',
+        format: 'vtt',
+        isStreamNative: true,
+        alignedCues: referenceCues,
+      },
+    ];
+  }, [subtitleTracks, referenceCues]);
+
   // Load & parse active subtitle track
   useEffect(() => {
     let cancelled = false;
@@ -634,7 +695,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         setSubLoadStatus('');
         return;
       }
-      const track = subtitleTracks.find((t) => t.id === selectedSubId);
+      const track = displayedSubtitleTracks.find((t) => t.id === selectedSubId);
       if (!track) {
         setParsedCues([]);
         return;
@@ -702,7 +763,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     };
   }, [
     selectedSubId,
-    subtitleTracks,
+    displayedSubtitleTracks,
     referenceCues,
     activeSource?.isDemo,
     activeSource?.headers,
@@ -770,6 +831,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setResumePositionSec(nowPos);
     setPlayerError(null);
     setSelectedAudio(nextAudio);
+    if (anime) {
+      savePreferredAudioForAnime(anime.malId, nextAudio).catch(() => {});
+    }
     const savedNextOffset = anime
       ? await getSubtitleOffsetForAudio(anime.malId, nextAudio)
       : null;
@@ -1321,7 +1385,11 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                       style={[styles.qualityOption, active && styles.qualityOptionActive]}
                       onPress={(e) => {
                         e.stopPropagation?.();
-                        setQualityMode(opt.key);
+                        if (qualityMode !== opt.key) {
+                          const nowPos = videoRef.current?.getCurrentTime() ?? currentTimeSec;
+                          setResumePositionSec(nowPos);
+                          setQualityMode(opt.key);
+                        }
                         setQualityMenuOpen(false);
                       }}
                     >
@@ -1794,8 +1862,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 <TouchableOpacity
                   style={[styles.chipBtn, subtitlesEnabled && styles.chipBtnSelected]}
                   onPress={() => {
-                    if (!selectedSubId && subtitleTracks.length > 0) {
-                      setSelectedSubId(subtitleTracks[0].id);
+                    if (!selectedSubId && displayedSubtitleTracks.length > 0) {
+                      setSelectedSubId(displayedSubtitleTracks[0].id);
                     }
                     setSubtitlesEnabled(true);
                   }}
@@ -1810,7 +1878,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                   <Text style={styles.chipBtnText}>Выключить</Text>
                 </TouchableOpacity>
 
-                {subtitleTracks.map((t) => {
+                {displayedSubtitleTracks.map((t) => {
                   const active = subtitlesEnabled && selectedSubId === t.id;
                   return (
                     <TouchableOpacity
@@ -2002,6 +2070,134 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                   <Text style={styles.inlineAddBtnText}>Загрузить</Text>
                 </TouchableOpacity>
               </View>
+
+              {referenceCues.length > 0 && (
+                <TouchableOpacity
+                  style={styles.uploadFileBtn}
+                  disabled={translatingSubs}
+                  onPress={async () => {
+                    try {
+                      setTranslatingSubs(true);
+                      setSubLoadStatus(
+                        `Переводим ${referenceCues.length} фраз EN→RU (тайминг 1:1)...`
+                      );
+                      const trId = `auto-tr-en-ru-${episode}`;
+                      const applyTr = (cues: SubtitleCue[]) => {
+                        const trTrack: SubtitleTrack = {
+                          id: trId,
+                          lang: 'ru',
+                          label: 'Русские (автоперевод EN→RU)',
+                          format: 'vtt',
+                          alignedCues: cues,
+                        };
+                        setSubtitleTracks((prev) => [
+                          trTrack,
+                          ...prev.filter((p) => p.id !== trId),
+                        ]);
+                        setSelectedSubId(trId);
+                        setSubtitlesEnabled(true);
+                        setSubtitleOffsetSec(0);
+                      };
+                      const full = await translateCuesEnToRu(referenceCues, serverUrl, applyTr);
+                      if (full.length > 0) {
+                        applyTr(full);
+                        setSubLoadStatus(
+                          `Переведено фраз EN→RU: ${full.length} (синхронно 1:1)`
+                        );
+                      }
+                    } catch {
+                      setSubLoadStatus('Не удалось перевести EN субтитры');
+                    } finally {
+                      setTranslatingSubs(false);
+                    }
+                  }}
+                >
+                  <Text style={styles.uploadFileBtnText}>
+                    {translatingSubs
+                      ? '⏳ Переводим EN→RU...'
+                      : `🌐 Перевести встроенные EN сабы на русский (${referenceCues.length} фраз)`}
+                  </Text>
+                </TouchableOpacity>
+              )}
+
+              <Text style={styles.sectionLabel}>
+                Резерв: YummyAnime (плеер со встроенными RU субтитрами)
+              </Text>
+              <TouchableOpacity
+                style={styles.uploadFileBtn}
+                disabled={yummySearching}
+                onPress={async () => {
+                  if (!anime) return;
+                  try {
+                    setYummySearching(true);
+                    setSubLoadStatus('Ищем плееры с RU субтитрами на YummyAnime...');
+                    const found = await resolveYummyAnimeSubPlayers({
+                      malId: anime.malId,
+                      episode,
+                      titleRu: anime.titleRu,
+                      titleEn: anime.titleEn,
+                      titleRomaji: anime.titleRomaji,
+                      serverUrl,
+                    });
+                    setYummyPlayers(found);
+                    setSubLoadStatus(
+                      found.length > 0
+                        ? `Найдено плееров на YummyAnime: ${found.length}. Выберите ниже:`
+                        : 'На YummyAnime плееры с субтитрами для этой серии не найдены.'
+                    );
+                  } catch {
+                    setSubLoadStatus('Не удалось получить плееры YummyAnime');
+                  } finally {
+                    setYummySearching(false);
+                  }
+                }}
+              >
+                <Text style={styles.uploadFileBtnText}>
+                  {yummySearching
+                    ? '⏳ Ищем на YummyAnime...'
+                    : `🎬 Найти на YummyAnime (серия ${episode})`}
+                </Text>
+              </TouchableOpacity>
+
+              {yummyPlayers.length > 0 && (
+                <View style={{ gap: 6, marginBottom: 10 }}>
+                  {yummyPlayers.slice(0, 6).map((yp) => (
+                    <TouchableOpacity
+                      key={yp.id}
+                      style={styles.chipBtn}
+                      onPress={() => {
+                        if (!anime) return;
+                        const embedSource: EpisodeSource = {
+                          malId: anime.malId,
+                          episode,
+                          title: `${anime.titleRu} — Серия ${episode}`,
+                          tracks: {
+                            JP: [
+                              {
+                                quality: '720p',
+                                url: yp.embedUrl,
+                                type: 'embed',
+                                headers: { Referer: 'https://old.yummyani.me/' },
+                              },
+                            ],
+                          },
+                          subtitles: [],
+                          headers: { Referer: 'https://old.yummyani.me/' },
+                          sourceLabel: `YummyAnime • ${yp.dubbing}`,
+                        };
+                        currentSourceRef.current = embedSource;
+                        setActiveSource(embedSource);
+                        setSelectedAudio('JP');
+                        setActiveDrawer('none');
+                      }}
+                    >
+                      <Text style={styles.chipBtnText}>
+                        ▶ {yp.dubbing} ({yp.player})
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              )}
             </ScrollView>
           </View>
         )}

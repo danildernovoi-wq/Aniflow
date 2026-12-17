@@ -419,6 +419,94 @@ export async function searchSubtitlesWaterfall(params: {
   return { provider: null, results: [] };
 }
 
+export interface YummySubPlayerOption {
+  id: string;
+  player: string;
+  dubbing: string;
+  embedUrl: string;
+}
+
+export async function resolveYummyAnimeSubPlayers(params: {
+  malId?: string;
+  episode: number;
+  titleRu?: string;
+  titleEn?: string;
+  titleRomaji?: string;
+  serverUrl?: string;
+}): Promise<YummySubPlayerOption[]> {
+  const rawServer = (params.serverUrl || '').trim().replace(/\/+$/, '');
+  const apiBase = Platform.OS === 'web' ? rawServer || 'http://localhost:4000' : rawServer;
+
+  if (apiBase) {
+    try {
+      const qs = new URLSearchParams({
+        malId: params.malId || '',
+        episode: String(params.episode),
+        titleRu: params.titleRu || '',
+        titleEn: params.titleEn || '',
+        titleRomaji: params.titleRomaji || '',
+      });
+      const res = await fetch(`${apiBase}/api/yummyanime/resolve?${qs.toString()}`);
+      if (res.ok) {
+        const json = await res.json();
+        if (Array.isArray(json?.players)) return json.players;
+      }
+    } catch {
+      // Fallback to direct api.yani.tv on native
+    }
+  }
+
+  if (Platform.OS === 'web') return [];
+
+  const queries = [params.titleRu, params.titleEn, params.titleRomaji]
+    .map((q) => (q || '').trim())
+    .filter((q, i, a) => Boolean(q) && a.indexOf(q) === i);
+
+  for (const q of queries) {
+    try {
+      const sRes = await fetch(`https://api.yani.tv/search?q=${encodeURIComponent(q)}`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (!sRes.ok) continue;
+      const sJson = await sRes.json();
+      const list = Array.isArray(sJson?.response) ? sJson.response : [];
+      if (!list.length) continue;
+
+      const matched =
+        (params.malId &&
+          list.find((it: any) => String(it?.remote_ids?.myanimelist_id || '') === params.malId)) ||
+        list[0];
+      if (!matched?.anime_id) continue;
+
+      const vRes = await fetch(
+        `https://api.yani.tv/anime/${encodeURIComponent(String(matched.anime_id))}/videos`,
+        { headers: { Accept: 'application/json' } }
+      );
+      if (!vRes.ok) continue;
+      const vJson = await vRes.json();
+      const videos = Array.isArray(vJson?.response) ? vJson.response : [];
+      return videos
+        .filter(
+          (v: any) =>
+            v &&
+            String(v.number) === String(params.episode) &&
+            typeof v.iframe_url === 'string' &&
+            v.iframe_url &&
+            /субтитр|\bsub\b/i.test(String(v.data?.dubbing || ''))
+        )
+        .map((v: any) => ({
+          id: String(v.video_id || Math.random()),
+          player: String(v.data?.player || 'Плеер'),
+          dubbing: String(v.data?.dubbing || 'Субтитры'),
+          embedUrl: v.iframe_url.startsWith('//') ? `https:${v.iframe_url}` : v.iframe_url,
+        }));
+    } catch {
+      // Try next query
+    }
+  }
+  return [];
+}
+
 /**
  * Download a subtitle file by fileId from OpenSubtitles REST API v1
  * and cache it in the device's local cache directory (Paths.cache/subtitles).

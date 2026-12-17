@@ -40,7 +40,7 @@ const MIME_TYPES = {
 
 function setCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Range');
   res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
 }
@@ -1209,6 +1209,147 @@ async function handleSubtitleDownload(res, parsedUrl) {
   res.end(outBuf);
 }
 
+async function translateLinesNode(lines) {
+  if (!Array.isArray(lines) || lines.length === 0) return [];
+  const q = lines.join('\n');
+  const url =
+    'https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ru&dt=t&q=' +
+    encodeURIComponent(q);
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!res.ok) throw new Error(`Translate HTTP ${res.status}`);
+  const data = await res.json();
+  const joined = Array.isArray(data && data[0])
+    ? data[0].map((seg) => String((seg && seg[0]) || '')).join('')
+    : '';
+  const out = joined.split('\n').map((s) => s.trim());
+  if (out.length === lines.length) return out;
+  if (lines.length === 1) return [joined.trim() || lines[0]];
+  const mid = Math.ceil(lines.length / 2);
+  const [left, right] = await Promise.all([
+    translateLinesNode(lines.slice(0, mid)),
+    translateLinesNode(lines.slice(mid)),
+  ]);
+  return [...left, ...right];
+}
+
+async function handleSubtitleTranslate(req, res) {
+  const chunks = [];
+  for await (const chunk of req) {
+    chunks.push(chunk);
+  }
+  const rawBody = Buffer.concat(chunks).toString('utf8');
+  let payload = {};
+  try {
+    payload = JSON.parse(rawBody || '{}');
+  } catch {
+    sendJson(res, 400, { error: 'Invalid JSON body' });
+    return;
+  }
+  const lines = Array.isArray(payload.lines) ? payload.lines.map((x) => String(x || '')) : [];
+  if (lines.length === 0) {
+    sendJson(res, 200, { translated: [] });
+    return;
+  }
+  const translated = await translateLinesNode(lines);
+  sendJson(res, 200, { translated });
+}
+
+async function handleYummyAnimeResolve(res, parsedUrl) {
+  const malId = (parsedUrl.searchParams.get('malId') || '').trim();
+  const episode = Math.max(1, Number(parsedUrl.searchParams.get('episode') || 1));
+  const titleRu = (parsedUrl.searchParams.get('titleRu') || '').trim();
+  const titleEn = (parsedUrl.searchParams.get('titleEn') || '').trim();
+  const titleRomaji = (parsedUrl.searchParams.get('titleRomaji') || '').trim();
+
+  const queries = [titleRu, titleEn, titleRomaji].filter((q, i, a) => q && a.indexOf(q) === i);
+  let matchedAnime = null;
+
+  for (const q of queries) {
+    try {
+      const sRes = await fetch(`https://api.yani.tv/search?q=${encodeURIComponent(q)}`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!sRes.ok) continue;
+      const sJson = await sRes.json();
+      const list = Array.isArray(sJson?.response) ? sJson.response : [];
+      if (list.length === 0) continue;
+
+      if (malId) {
+        const byMal = list.find(
+          (item) => String(item?.remote_ids?.myanimelist_id || '') === malId
+        );
+        if (byMal) {
+          matchedAnime = byMal;
+          break;
+        }
+      }
+      if (!matchedAnime) {
+        matchedAnime = list[0];
+        break;
+      }
+    } catch {
+      // Try next query
+    }
+  }
+
+  if (!matchedAnime?.anime_id) {
+    sendJson(res, 200, { players: [] });
+    return;
+  }
+
+  try {
+    const vRes = await fetch(
+      `https://api.yani.tv/anime/${encodeURIComponent(String(matchedAnime.anime_id))}/videos`,
+      {
+        headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' },
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+    if (!vRes.ok) {
+      sendJson(res, 200, { players: [] });
+      return;
+    }
+    const vJson = await vRes.json();
+    const videos = Array.isArray(vJson?.response) ? vJson.response : [];
+    const subVideos = videos
+      .filter(
+        (v) =>
+          v &&
+          String(v.number) === String(episode) &&
+          typeof v.iframe_url === 'string' &&
+          v.iframe_url &&
+          /субтитр|\bsub\b/i.test(String(v.data?.dubbing || ''))
+      )
+      .sort((a, b) => {
+        const scoreP = (x) => {
+          const p = String(x.data?.player || '').toLowerCase();
+          if (p.includes('kodik')) return 30;
+          if (p.includes('cvh')) return 20;
+          if (p.includes('alloha')) return 10;
+          return 5;
+        };
+        return scoreP(b) - scoreP(a);
+      })
+      .map((v) => ({
+        id: String(v.video_id || Math.random()),
+        player: String(v.data?.player || 'Плеер'),
+        dubbing: String(v.data?.dubbing || 'Субтитры'),
+        embedUrl: v.iframe_url.startsWith('//') ? `https:${v.iframe_url}` : v.iframe_url,
+      }));
+
+    sendJson(res, 200, {
+      animeTitle: matchedAnime.title || titleRu || titleEn,
+      players: subVideos,
+    });
+  } catch {
+    sendJson(res, 200, { players: [] });
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   setCorsHeaders(res);
 
@@ -1254,6 +1395,24 @@ const server = http.createServer(async (req, res) => {
       await handleSubtitleDownload(res, parsedUrl);
     } catch (err) {
       if (!res.headersSent) sendJson(res, 502, { error: err.message || 'Subtitle download error' });
+    }
+    return;
+  }
+
+  if (pathname === '/api/subtitles/translate' && req.method === 'POST') {
+    try {
+      await handleSubtitleTranslate(req, res);
+    } catch (err) {
+      if (!res.headersSent) sendJson(res, 502, { error: err.message || 'Translate error' });
+    }
+    return;
+  }
+
+  if (pathname === '/api/yummyanime/resolve') {
+    try {
+      await handleYummyAnimeResolve(res, parsedUrl);
+    } catch {
+      if (!res.headersSent) sendJson(res, 200, { players: [] });
     }
     return;
   }

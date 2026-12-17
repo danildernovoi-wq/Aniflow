@@ -25,12 +25,14 @@ interface CatalogScreenProps {
   serverAnimeIds: Set<string>;
   customLinkedAnimeIds: Set<string>;
   favoriteIds: Set<string>;
+  watchedIds?: Set<string>;
   watchHistory: Record<string, WatchProgress>;
   coverQualityMode: CoverQualityMode;
   customCovers: Record<string, string>;
   onChangeCoverQualityMode: (mode: CoverQualityMode) => void;
   onSelectAnime: (anime: AnimeItem) => void;
   onToggleFavorite: (anime: AnimeItem) => void;
+  onToggleWatched?: (anime: AnimeItem) => void;
   onResumeHistory: (progress: WatchProgress) => void;
 }
 
@@ -51,12 +53,14 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   serverAnimeIds,
   customLinkedAnimeIds,
   favoriteIds,
+  watchedIds,
   watchHistory,
   coverQualityMode,
   customCovers,
   onChangeCoverQualityMode,
   onSelectAnime,
   onToggleFavorite,
+  onToggleWatched,
   onResumeHistory,
 }) => {
   const { width } = useWindowDimensions();
@@ -64,9 +68,10 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
 
   const continueWatchingList = useMemo(() => {
     return Object.values(watchHistory || {})
+      .filter((entry) => !watchedIds?.has(entry.malId))
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
       .slice(0, 12);
-  }, [watchHistory]);
+  }, [watchHistory, watchedIds]);
 
   const [filter, setFilter] = useState<CatalogFilter>('popular');
   const [searchInput, setSearchInput] = useState<string>('');
@@ -473,6 +478,23 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                       {favoriteIds.has(item.malId) ? '♥' : '♡'}
                     </Text>
                   </TouchableOpacity>
+                  {onToggleWatched && (
+                    <TouchableOpacity
+                      style={[
+                        styles.watchedCornerBtn,
+                        watchedIds?.has(item.malId) && styles.watchedCornerBtnActive,
+                      ]}
+                      activeOpacity={0.8}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        onToggleWatched(item);
+                      }}
+                    >
+                      <Text style={styles.watchedCornerText}>
+                        {watchedIds?.has(item.malId) ? '✓' : '○'}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
                   {hasCustomCover && (
                     <View style={styles.customCoverDot}>
                       <Text style={styles.customCoverDotText}>HD</Text>
@@ -710,6 +732,28 @@ const styles = StyleSheet.create({
   },
   favHeartTextActive: {
     color: '#FFFFFF',
+  },
+  watchedCornerBtn: {
+    position: 'absolute',
+    top: 46,
+    right: 8,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(11, 13, 20, 0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.2)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  watchedCornerBtnActive: {
+    backgroundColor: 'rgba(22, 163, 74, 0.9)',
+    borderColor: '#4ADE80',
+  },
+  watchedCornerText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '800',
   },
   customCoverDotText: {
     color: '#FFFFFF',

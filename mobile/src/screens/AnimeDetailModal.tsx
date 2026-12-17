@@ -39,6 +39,7 @@ interface AnimeDetailModalProps {
   visible: boolean;
   anime: AnimeItem | null;
   isFavorite: boolean;
+  isWatched?: boolean;
   serverConfig: ServerConfig;
   savedProgress?: WatchProgress;
   customLinks: Record<string, EpisodeSource>;
@@ -46,6 +47,7 @@ interface AnimeDetailModalProps {
   customCovers: Record<string, string>;
   onClose: () => void;
   onToggleFavorite: (anime: AnimeItem) => void;
+  onToggleWatched?: (anime: AnimeItem) => void;
   onPlayEpisode: (anime: AnimeItem, episode: number, totalEpisodes: number) => void;
   onSelectCustomCover: (malId: string, coverUrl: string | null) => void;
   onBatchImportSeason: (params: {
@@ -61,6 +63,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
   visible,
   anime,
   isFavorite,
+  isWatched = false,
   serverConfig,
   savedProgress,
   customLinks,
@@ -68,6 +71,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
   customCovers,
   onClose,
   onToggleFavorite,
+  onToggleWatched,
   onPlayEpisode,
   onSelectCustomCover,
   onBatchImportSeason,
@@ -281,14 +285,26 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
             MAL #{anime.malId}
           </Text>
 
-          <TouchableOpacity
-            style={[styles.favBtn, isFavorite && styles.favBtnActive]}
-            onPress={() => onToggleFavorite(anime)}
-          >
-            <Text style={styles.favBtnText}>
-              {isFavorite ? '♥ В избранном' : '♡ В избранное'}
-            </Text>
-          </TouchableOpacity>
+          <View style={styles.headerActions}>
+            {onToggleWatched && (
+              <TouchableOpacity
+                style={[styles.favBtn, isWatched && styles.watchedBtnActive]}
+                onPress={() => onToggleWatched(anime)}
+              >
+                <Text style={styles.favBtnText}>
+                  {isWatched ? '✓ Просмотрено' : '○ Просмотрено'}
+                </Text>
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity
+              style={[styles.favBtn, isFavorite && styles.favBtnActive]}
+              onPress={() => onToggleFavorite(anime)}
+            >
+              <Text style={styles.favBtnText}>
+                {isFavorite ? '♥ В избранном' : '♡ В избранное'}
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
 
         <ScrollView contentContainerStyle={styles.scrollContent}>
@@ -456,189 +472,16 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
             <Text style={styles.descriptionText}>{anime.descriptionRu}</Text>
           </View>
 
-          {/* Episodes & Serverless Batch Season Importer */}
+          {/* Episodes */}
           <View style={styles.sectionCard}>
             <View style={styles.episodesHeaderWrap}>
               <View>
                 <Text style={styles.sectionTitle}>Серии ({totalEpisodes})</Text>
                 <Text style={styles.episodesHint}>
-                  Без сервера: .mp4 / .m3u8 / YouTube + русские сабы .ass/.srt
+                  Нажмите на серию, чтобы запустить воспроизведение
                 </Text>
               </View>
-
-              <TouchableOpacity
-                style={styles.batchImportToggleBtn}
-                onPress={() => setShowBatchImporter((v) => !v)}
-              >
-                <Text style={styles.batchImportToggleText}>
-                  📥 {showBatchImporter ? 'Скрыть импорт' : 'Импорт сезона'}
-                </Text>
-              </TouchableOpacity>
             </View>
-
-            {/* Batch Importer Panel */}
-            {showBatchImporter && (
-              <View style={styles.importerBox}>
-                <Text style={styles.importerTitle}>
-                  Пакетное добавление серий без сервера
-                </Text>
-                <Text style={styles.importerHint}>
-                  Загрузите весь сезон сразу (.m3u плейлист, список ссылок YouTube / .mp4 / .m3u8 по одной на строку или авто-шаблон по номеру серии). Сначала можно загрузить JP, а затем EN — дорожки объединятся!
-                </Text>
-
-                {/* Target Audio Selector */}
-                <View style={styles.importerRow}>
-                  <TouchableOpacity
-                    style={[
-                      styles.smallModeBtn,
-                      importAudio === 'JP' && styles.smallModeBtnActive,
-                    ]}
-                    onPress={() => setImportAudio('JP')}
-                  >
-                    <Text style={styles.smallModeBtnText}>🇯🇵 В дорожку JP</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[
-                      styles.smallModeBtn,
-                      importAudio === 'EN' && styles.smallModeBtnActive,
-                    ]}
-                    onPress={() => setImportAudio('EN')}
-                  >
-                    <Text style={styles.smallModeBtnText}>🇬🇧 В дорожку EN</Text>
-                  </TouchableOpacity>
-                </View>
-
-                {/* Import Mode Selector */}
-                <View style={styles.importerRow}>
-                  <TouchableOpacity
-                    style={[
-                      styles.smallModeBtn,
-                      importMode === 'list' && styles.smallModeBtnActive,
-                    ]}
-                    onPress={() => setImportMode('list')}
-                  >
-                    <Text style={styles.smallModeBtnText}>📋 Список / .M3U / YouTube</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[
-                      styles.smallModeBtn,
-                      importMode === 'template' && styles.smallModeBtnActive,
-                    ]}
-                    onPress={() => setImportMode('template')}
-                  >
-                    <Text style={styles.smallModeBtnText}>⚙ Шаблон {'{ep}'} / {'{ep02}'}</Text>
-                  </TouchableOpacity>
-                </View>
-
-                {importMode === 'list' ? (
-                  <>
-                    <View style={styles.importerRow}>
-                      <TouchableOpacity
-                        style={styles.pickM3uBtn}
-                        onPress={handlePickPlaylistFile}
-                      >
-                        <Text style={styles.pickM3uBtnText}>
-                          📂 Выбрать файл .m3u / .txt с телефона
-                        </Text>
-                      </TouchableOpacity>
-                      <View style={styles.startEpBox}>
-                        <Text style={styles.startEpLabel}>С серии:</Text>
-                        <TextInput
-                          value={startEpInput}
-                          onChangeText={setStartEpInput}
-                          keyboardType="numeric"
-                          style={styles.startEpInput}
-                        />
-                      </View>
-                    </View>
-
-                    <TextInput
-                      value={playlistText}
-                      onChangeText={setPlaylistText}
-                      multiline
-                      placeholder={
-                        'Вставьте ссылки (по одной на строку или #EXTM3U):\nhttps://youtu.be/xxxx\nhttps://.../ep2.mp4\nhttps://.../ep3.m3u8'
-                      }
-                      placeholderTextColor={COLORS.textMuted}
-                      style={styles.multilineInput}
-                      autoCapitalize="none"
-                    />
-                  </>
-                ) : (
-                  <>
-                    <TextInput
-                      value={templateVideoUrl}
-                      onChangeText={setTemplateVideoUrl}
-                      placeholder="Видео шаблон: https://.../Ep_{ep02}_1080p.mp4"
-                      placeholderTextColor={COLORS.textMuted}
-                      style={[styles.inlineInput, { marginBottom: 8 }]}
-                      autoCapitalize="none"
-                    />
-                    <TextInput
-                      value={templateSubUrl}
-                      onChangeText={setTemplateSubUrl}
-                      placeholder="RU Сабы шаблон (необязательно): https://.../Ep_{ep02}_ru.ass"
-                      placeholderTextColor={COLORS.textMuted}
-                      style={[styles.inlineInput, { marginBottom: 8 }]}
-                      autoCapitalize="none"
-                    />
-                    <View style={styles.importerRow}>
-                      <View style={styles.startEpBox}>
-                        <Text style={styles.startEpLabel}>С серии:</Text>
-                        <TextInput
-                          value={templateFromEp}
-                          onChangeText={setTemplateFromEp}
-                          keyboardType="numeric"
-                          style={styles.startEpInput}
-                        />
-                      </View>
-                      <View style={styles.startEpBox}>
-                        <Text style={styles.startEpLabel}>По серию:</Text>
-                        <TextInput
-                          value={templateToEp}
-                          onChangeText={setTemplateToEp}
-                          keyboardType="numeric"
-                          style={styles.startEpInput}
-                        />
-                      </View>
-                    </View>
-                  </>
-                )}
-
-                <Text style={styles.previewCountText}>
-                  Распознано серий к импорту: {previewParsedList.length}
-                </Text>
-
-                {importStatusMsg ? (
-                  <Text style={styles.importStatusText}>{importStatusMsg}</Text>
-                ) : null}
-
-                <View style={styles.importerActionsRow}>
-                  <TouchableOpacity
-                    style={styles.applyBatchBtn}
-                    onPress={handleRunBatchImport}
-                  >
-                    <Text style={styles.applyBatchBtnText}>
-                      Сохранить в сезон ({previewParsedList.length} эп.)
-                    </Text>
-                  </TouchableOpacity>
-
-                  {customEpisodeCountForAnime > 0 && (
-                    <TouchableOpacity
-                      style={styles.clearSeasonBtn}
-                      onPress={() => {
-                        onClearSeasonLinks(anime.malId);
-                        setImportStatusMsg('Ссылки этого сезона очищены.');
-                      }}
-                    >
-                      <Text style={styles.clearSeasonBtnText}>
-                        Очистить ({customEpisodeCountForAnime})
-                      </Text>
-                    </TouchableOpacity>
-                  )}
-                </View>
-              </View>
-            )}
 
             {/* Episode Grid */}
             <View style={styles.episodeGrid}>
@@ -724,9 +567,18 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.surfaceElevated,
     borderWidth: 1,
     borderColor: COLORS.border,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingVertical: 8,
     borderRadius: 10,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  watchedBtnActive: {
+    backgroundColor: 'rgba(34, 197, 94, 0.22)',
+    borderColor: COLORS.success,
   },
   favBtnActive: {
     backgroundColor: 'rgba(239, 68, 68, 0.2)',
