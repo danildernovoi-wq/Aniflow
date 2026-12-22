@@ -3,16 +3,24 @@ import type { FranchiseNode } from '../types/anime';
 
 const franchiseCache = new Map<string, { ts: number; nodes: FranchiseNode[] }>();
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const pageUrlCache = new Map<string, { ts: number; url: string | null }>();
-const PAGE_URL_CACHE_TTL_MS = 30 * 60 * 1000;
 
-export async function fetchAnimeOnPageUrl(malId: string): Promise<string | null> {
+export interface AnimeOnMeta {
+  pageUrl: string | null;
+  hasSelfHosted: boolean;
+  selfHostedEpisodes: string[];
+}
+
+const metaCache = new Map<string, { ts: number; meta: AnimeOnMeta }>();
+const META_CACHE_TTL_MS = 30 * 60 * 1000;
+
+export async function fetchAnimeOnMeta(malId: string): Promise<AnimeOnMeta> {
+  const empty: AnimeOnMeta = { pageUrl: null, hasSelfHosted: false, selfHostedEpisodes: [] };
   const cleanId = String(malId || '').trim();
-  if (!cleanId) return null;
+  if (!cleanId) return empty;
 
-  const cached = pageUrlCache.get(cleanId);
-  if (cached && Date.now() - cached.ts < PAGE_URL_CACHE_TTL_MS) {
-    return cached.url;
+  const cached = metaCache.get(cleanId);
+  if (cached && Date.now() - cached.ts < META_CACHE_TTL_MS) {
+    return cached.meta;
   }
 
   try {
@@ -21,28 +29,37 @@ export async function fetchAnimeOnPageUrl(malId: string): Promise<string | null>
       { headers: { Accept: 'application/json' } }
     );
     if (!res.ok) {
-      pageUrlCache.set(cleanId, { ts: Date.now(), url: null });
-      return null;
+      metaCache.set(cleanId, { ts: Date.now(), meta: empty });
+      return empty;
     }
     const data = await res.json();
     const raw = typeof data?.anime_url === 'string' ? data.anime_url.trim() : '';
-    let fullUrl: string | null = null;
+    let pageUrl: string | null = null;
     if (raw) {
       if (/^https?:\/\//i.test(raw)) {
-        fullUrl = raw;
-      } else if (raw.startsWith('/anime/')) {
-        fullUrl = `https://animeon.cc${raw}`;
+        pageUrl = raw;
       } else if (raw.startsWith('/')) {
-        fullUrl = `https://animeon.cc${raw}`;
+        pageUrl = `https://animeon.cc${raw}`;
       } else {
-        fullUrl = `https://animeon.cc/anime/${raw}`;
+        pageUrl = `https://animeon.cc/anime/${raw}`;
       }
     }
-    pageUrlCache.set(cleanId, { ts: Date.now(), url: fullUrl });
-    return fullUrl;
+    const hasSelfHosted =
+      Boolean(data?.has_self_hosted) && data?.self_hosted?.available !== false;
+    const selfHostedEpisodes = Array.isArray(data?.self_hosted?.episodes)
+      ? data.self_hosted.episodes.map((e: any) => String(e))
+      : [];
+    const meta: AnimeOnMeta = { pageUrl, hasSelfHosted, selfHostedEpisodes };
+    metaCache.set(cleanId, { ts: Date.now(), meta });
+    return meta;
   } catch {
-    return null;
+    return empty;
   }
+}
+
+export async function fetchAnimeOnPageUrl(malId: string): Promise<string | null> {
+  const meta = await fetchAnimeOnMeta(malId);
+  return meta.pageUrl;
 }
 
 function normalizeFranchiseNodes(rawNodes: any[]): FranchiseNode[] {

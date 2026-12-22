@@ -28,7 +28,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import { File as ExpoFile } from 'expo-file-system';
 import * as ScreenOrientation from 'expo-screen-orientation';
 import { useKeepAwake } from 'expo-keep-awake';
-import { fetchAnimeOnPageUrl } from '../api/franchiseClient';
+import { fetchAnimeOnMeta } from '../api/franchiseClient';
 import { getBuiltinDemoSource } from '../api/sourceClient';
 import {
   downloadOpenSubtitleFile,
@@ -184,7 +184,12 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   // AnimeOn 2.0 native-only in-app session state
   const [aoPageUrl, setAoPageUrl] = useState<string | null>(null);
   const [aoResolved, setAoResolved] = useState<AnimeOnResolved | null>(null);
-  const [aoSnifferActive, setAoSnifferActive] = useState<boolean>(false);
+  const [aoResolving, setAoResolving] = useState<boolean>(false);
+  const [aoHoldFallback, setAoHoldFallback] = useState<boolean>(false);
+  const aoHoldFallbackRef = useRef<boolean>(false);
+  aoHoldFallbackRef.current = aoHoldFallback;
+  const aoHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aoAnimeIdRef = useRef<string>('');
   const [aoRequestKey, setAoRequestKey] = useState<number>(0);
   const [aoTrackName, setAoTrackName] = useState<string | null>(null);
   const [aoFailed, setAoFailed] = useState<boolean>(false);
@@ -222,6 +227,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     return () => {
       if (playerErrorTimerRef.current) {
         clearTimeout(playerErrorTimerRef.current);
+      }
+      if (aoHoldTimerRef.current) {
+        clearTimeout(aoHoldTimerRef.current);
       }
     };
   }, []);
@@ -610,9 +618,18 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setSelectedRuVoiceId(null);
     setRuVoiceOptions([]);
     ruAutoAppliedEpRef.current = '';
-    setAoPageUrl(null);
+    const nextMalId = anime?.malId || '';
+    if (aoAnimeIdRef.current !== nextMalId) {
+      aoAnimeIdRef.current = nextMalId;
+      setAoPageUrl(null);
+    }
     setAoResolved(null);
-    setAoSnifferActive(false);
+    setAoResolving(false);
+    setAoHoldFallback(false);
+    if (aoHoldTimerRef.current) {
+      clearTimeout(aoHoldTimerRef.current);
+      aoHoldTimerRef.current = null;
+    }
     setAoTrackName(null);
     setAoFailed(false);
     setAoSnifferExpanded(false);
@@ -706,14 +723,14 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   useEffect(() => {
     if (
       (selectedAudio === 'RU' && (ruVoiceLoading || resolvingRuStreamId !== null)) ||
-      (selectedAudio === 'AO' && aoSnifferActive)
+      (selectedAudio === 'AO' && aoResolving)
     ) {
       return;
     }
     if (availableAudioKeys.length > 0 && !availableAudioKeys.includes(selectedAudio)) {
       setSelectedAudio(availableAudioKeys[0]);
     }
-  }, [availableAudioKeys, selectedAudio, ruVoiceLoading, resolvingRuStreamId, aoSnifferActive]);
+  }, [availableAudioKeys, selectedAudio, ruVoiceLoading, resolvingRuStreamId, aoResolving]);
 
   const parseVariantHeight = (v: VideoStreamVariant): number => {
     if (typeof v.height === 'number' && v.height > 0) return v.height;
@@ -787,6 +804,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   }, [currentStreamUri, currentTrackVariants.length]);
 
   const effectiveVideoUri = useMemo(() => {
+    // While briefly holding for AnimeOn 2.0 (1080p) at episode start, don't spin up a temporary fallback video
+    if (aoHoldFallback && selectedAudio !== 'AO') return '';
     if (!currentStreamUri) return '';
     // On native Android AnimeOn 2.0: serve filtered local master-*.m3u8 containing ONLY
     // the locked video height (e.g. 1080p) + ALL audio tracks so ExoPlayer can never drop to 720p/480p.
@@ -810,7 +829,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       return `${currentStreamUri}&quality=${qualityTarget}p`;
     }
     return currentStreamUri;
-  }, [selectedAudio, aoFilteredUri, currentStreamUri, currentTrackVariants.length, qualityTarget]);
+  }, [aoHoldFallback, selectedAudio, aoFilteredUri, currentStreamUri, currentTrackVariants.length, qualityTarget]);
 
   // PC keyboard arrow seeking (Left/Right) + Space play/pause
   useEffect(() => {
@@ -1146,6 +1165,11 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             return;
           }
 
+          if (aoHoldFallbackRef.current) {
+            // Defer fallback selection until AnimeOn 2.0 resolves or hold expires
+            return;
+          }
+
           if (prefAudio === 'RU') {
             ruAutoAppliedEpRef.current = epTag;
             const chosen =
@@ -1188,31 +1212,109 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     };
   }, [visible, anime?.malId, episode, serverUrl]);
 
-  // Native-only: resolve AnimeOn 2.0 page URL & start hidden WebView sniffer
+  // Apply deferred RU Dub / EN / JP fallback if AnimeOn 2.0 hold ended without resolving
+  useEffect(() => {
+    if (!visible || !anime || aoHoldFallback || aoResolved || selectedAudio === 'AO') return;
+    if (ruVoiceOptions.length === 0) return;
+    const epTag = `${anime.malId}:${episode}`;
+    if (ruAutoAppliedEpRef.current === epTag || aoAutoAppliedEpRef.current === epTag) return;
+    let cancelled = false;
+    Promise.all([
+      getPreferredAudioForAnime(anime.malId),
+      getPreferredRuStudioForAnime(anime.malId),
+    ]).then(([prefAudio, prefStudio]) => {
+      if (cancelled || aoAutoAppliedEpRef.current === epTag || ruAutoAppliedEpRef.current === epTag) {
+        return;
+      }
+      if (prefStudio?.startsWith('AO:') || prefAudio === 'AO') {
+        if (!aoFailed) return;
+      }
+      if (prefAudio === 'RU') {
+        ruAutoAppliedEpRef.current = epTag;
+        const chosen =
+          (prefStudio &&
+            ruVoiceOptions.find((o) => o.studio.toLowerCase() === prefStudio.toLowerCase())) ||
+          ruVoiceOptions.find((o) => o.isDub) ||
+          ruVoiceOptions[0];
+        if (chosen) handleSelectRuVoice(chosen, true, false);
+      } else if (!prefAudio) {
+        const topDub = ruVoiceOptions.find((o) => o.isDub);
+        if (topDub) {
+          ruAutoAppliedEpRef.current = epTag;
+          handleSelectRuVoice(topDub, true, false);
+        } else {
+          const curTracks = currentSourceRef.current?.tracks || {};
+          if (curTracks.EN?.length) {
+            setSelectedAudio('EN');
+          } else if (curTracks.JP?.length) {
+            setSelectedAudio('JP');
+          } else if (ruVoiceOptions[0]) {
+            ruAutoAppliedEpRef.current = epTag;
+            handleSelectRuVoice(ruVoiceOptions[0], true, false);
+          }
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, anime?.malId, episode, aoHoldFallback, aoResolved, aoFailed, selectedAudio, ruVoiceOptions, handleSelectRuVoice]);
+
+  // Native-only: pre-flight AnimeOn 2.0 availability and keep ONE warm WebView per anime
   useEffect(() => {
     if (!visible || Platform.OS === 'web' || !animeonLoggedIn || !anime) return;
     let cancelled = false;
-    fetchAnimeOnPageUrl(anime.malId)
-      .then((url) => {
+    if (aoHoldTimerRef.current) {
+      clearTimeout(aoHoldTimerRef.current);
+      aoHoldTimerRef.current = null;
+    }
+    fetchAnimeOnMeta(anime.malId)
+      .then(async (meta) => {
         if (cancelled) return;
-        if (url) {
-          setAoPageUrl(url);
-          setAoFailed(false);
-          setAoRequestKey((k) => k + 1);
-          setAoSnifferActive(true);
-        } else {
+        const epSupported =
+          meta.hasSelfHosted &&
+          Boolean(meta.pageUrl) &&
+          (meta.selfHostedEpisodes.length === 0 ||
+            meta.selfHostedEpisodes.includes(String(episode)));
+        if (!epSupported) {
           setAoPageUrl(null);
-          setAoSnifferActive(false);
+          setAoResolving(false);
+          setAoHoldFallback(false);
+          setAoFailed(true);
+          setAoStatusText('Нет в AnimeOn 2.0 для этой серии');
+          return;
+        }
+        setAoPageUrl(meta.pageUrl);
+        setAoFailed(false);
+        setAoResolving(true);
+        setAoStatusText('Подключаем AnimeOn 2.0 (1080p)…');
+        const prefAudio = await getPreferredAudioForAnime(anime.malId);
+        if (cancelled) return;
+        if (prefAudio !== 'EN' && prefAudio !== 'JP') {
+          setAoHoldFallback(true);
+          aoHoldTimerRef.current = setTimeout(() => {
+            aoHoldTimerRef.current = null;
+            setAoHoldFallback(false);
+          }, 4200);
+        } else {
+          setAoHoldFallback(false);
         }
       })
       .catch(() => {
         if (!cancelled) {
           setAoPageUrl(null);
-          setAoSnifferActive(false);
+          setAoResolving(false);
+          setAoHoldFallback(false);
+          setAoFailed(true);
+          setAoStatusText('Ошибка проверки AnimeOn 2.0');
         }
       });
     return () => {
       cancelled = true;
+      if (aoHoldTimerRef.current) {
+        clearTimeout(aoHoldTimerRef.current);
+        aoHoldTimerRef.current = null;
+      }
     };
   }, [visible, animeonLoggedIn, anime?.malId, episode]);
 
@@ -1300,7 +1402,12 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const handleAoResolved = useCallback(
     async (resolved: AnimeOnResolved) => {
       if (!anime) return;
-      setAoSnifferActive(false);
+      setAoResolving(false);
+      setAoHoldFallback(false);
+      if (aoHoldTimerRef.current) {
+        clearTimeout(aoHoldTimerRef.current);
+        aoHoldTimerRef.current = null;
+      }
       setAoSnifferExpanded(false);
       setAoFailed(false);
       setAoErrorReason('');
@@ -1435,7 +1542,12 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
   const handleAoError = useCallback(
     (reason: string) => {
-      setAoSnifferActive(false);
+      setAoResolving(false);
+      setAoHoldFallback(false);
+      if (aoHoldTimerRef.current) {
+        clearTimeout(aoHoldTimerRef.current);
+        aoHoldTimerRef.current = null;
+      }
       setAoSnifferExpanded(false);
       setAoErrorReason(reason);
       if (reason === 'login_required') {
@@ -1451,7 +1563,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         aoRetryCountRef.current += 1;
         setAoStatusText('Повторный запрос 1080p…');
         setAoRequestKey((k) => k + 1);
-        setAoSnifferActive(true);
+        setAoResolving(true);
         return;
       }
       setAoFailed(true);
@@ -1475,14 +1587,14 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setAoStatusText('Загружаем AnimeOn 2.0…');
     if (aoPageUrl) {
       setAoRequestKey((k) => k + 1);
-      setAoSnifferActive(true);
+      setAoResolving(true);
     } else {
-      fetchAnimeOnPageUrl(anime.malId)
-        .then((url) => {
-          if (url) {
-            setAoPageUrl(url);
+      fetchAnimeOnMeta(anime.malId)
+        .then((meta) => {
+          if (meta.pageUrl && meta.hasSelfHosted) {
+            setAoPageUrl(meta.pageUrl);
             setAoRequestKey((k) => k + 1);
-            setAoSnifferActive(true);
+            setAoResolving(true);
           } else {
             setAoFailed(true);
             setAoStatusText('Тайтл не найден на AnimeOn');
@@ -1504,13 +1616,13 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       setAoErrorReason('');
       setAoSnifferExpanded(true);
       setAoRequestKey((k) => k + 1);
-      setAoSnifferActive(true);
+      setAoResolving(true);
     };
     if (aoPageUrl) {
       startExpanded(aoPageUrl);
     } else {
-      fetchAnimeOnPageUrl(anime.malId).then((url) => {
-        if (url) startExpanded(url);
+      fetchAnimeOnMeta(anime.malId).then((meta) => {
+        if (meta.pageUrl) startExpanded(meta.pageUrl);
         else showAoToast('Тайтл не найден на AnimeOn');
       });
     }
@@ -1527,7 +1639,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       ) {
         aoRetryCountRef.current += 1;
         setAoRequestKey((k) => k + 1);
-        setAoSnifferActive(true);
+        setAoResolving(true);
       }
       const nowPos = isEmbedMode
         ? currentTimeSec
@@ -2054,7 +2166,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       activeVoiceLabel = '🇬🇧 EN Дубляж';
     } else if (selectedAudio === 'JP') {
       activeVoiceLabel = '🇯🇵 JP Оригинал';
-    } else if (ruVoiceLoading || aoSnifferActive) {
+    } else if (ruVoiceLoading || aoResolving) {
       activeVoiceLabel = '🎙 Озвучки…';
     } else if (totalVoicesCount > 0) {
       activeVoiceLabel = `🎙 Озвучка (${totalVoicesCount})`;
@@ -2257,6 +2369,20 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       onRequestClose={handleClose}
     >
       <View style={styles.root}>
+        {/* Persistent warm AnimeOn 2.0 WebView mounted FIRST so opaque <VideoSurface> covers it */}
+        {visible && Platform.OS !== 'web' && animeonLoggedIn && aoPageUrl ? (
+          <AnimeOnStreamSniffer
+            pageUrl={aoPageUrl}
+            episode={episode}
+            requestKey={aoRequestKey}
+            expanded={aoSnifferExpanded}
+            onCloseExpanded={() => setAoSnifferExpanded(false)}
+            onStatus={(txt) => setAoStatusText(txt)}
+            onResolved={handleAoResolved}
+            onError={handleAoError}
+          />
+        ) : null}
+
         {isEmbedMode && currentStreamUri ? (
           <View style={styles.embedLayout}>
             {renderTopHeader()}
@@ -2384,7 +2510,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                     if (aoRetryCountRef.current < 1 && aoPageUrl) {
                       aoRetryCountRef.current += 1;
                       setAoRequestKey((k) => k + 1);
-                      setAoSnifferActive(true);
+                      setAoResolving(true);
                       return;
                     }
                     setAoFailed(true);
@@ -2396,14 +2522,25 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               />
             ) : (
               <View style={styles.emptyVideoPlaceholder}>
-                <Text style={styles.emptyVideoTitle}>
-                  {snifferOpen ? snifferStatus : `Серия ${episode} • Поток не загружен`}
-                </Text>
-                <TouchableOpacity style={styles.demoPrimaryBtn} onPress={startAnikotoAutoSniff}>
-                  <Text style={styles.demoPrimaryBtnText}>
-                    🔍 Найти и запустить серию с Anikoto
-                  </Text>
-                </TouchableOpacity>
+                {aoHoldFallback || (aoResolving && selectedAudio === 'AO') ? (
+                  <>
+                    <ActivityIndicator size="large" color={COLORS.accent} style={{ marginBottom: 14 }} />
+                    <Text style={styles.emptyVideoTitle}>
+                      {aoStatusText || 'Загружаем AnimeOn 2.0 (1080p)…'}
+                    </Text>
+                  </>
+                ) : (
+                  <>
+                    <Text style={styles.emptyVideoTitle}>
+                      {snifferOpen ? snifferStatus : `Серия ${episode} • Поток не загружен`}
+                    </Text>
+                    <TouchableOpacity style={styles.demoPrimaryBtn} onPress={startAnikotoAutoSniff}>
+                      <Text style={styles.demoPrimaryBtnText}>
+                        🔍 Найти и запустить серию с Anikoto
+                      </Text>
+                    </TouchableOpacity>
+                  </>
+                )}
               </View>
             )}
 
@@ -3215,7 +3352,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                       <Text style={styles.aoStatusBarSub}>
                         {aoResolved
                           ? `Готово • ${sortedAoTracks.length} дорожек${aoMasterParsed?.heights?.length ? ` (${aoMasterParsed.heights[0]}p)` : ''}`
-                          : aoSnifferActive
+                          : aoResolving
                           ? aoStatusText || 'Загружаем 1080p поток…'
                           : aoFailed
                           ? aoStatusText || `Ошибка (${aoErrorReason || 'не найдено'})`
@@ -3575,23 +3712,6 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               />
             </View>
           </>
-        ) : null}
-
-        {visible &&
-        Platform.OS !== 'web' &&
-        animeonLoggedIn &&
-        aoPageUrl &&
-        aoSnifferActive ? (
-          <AnimeOnStreamSniffer
-            pageUrl={aoPageUrl}
-            episode={episode}
-            requestKey={aoRequestKey}
-            expanded={aoSnifferExpanded}
-            onCloseExpanded={() => setAoSnifferExpanded(false)}
-            onStatus={(txt) => setAoStatusText(txt)}
-            onResolved={handleAoResolved}
-            onError={handleAoError}
-          />
         ) : null}
 
         {aoToast ? (
