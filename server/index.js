@@ -1549,7 +1549,61 @@ async function handleAnimeOnInfo(res, parsedUrl) {
   });
 }
 
-async function fetchAnilibriaEpisodeOptionNode({ episode, titleRu, titleEn, titleRomaji }) {
+function normalizeMatchTitleNode(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[^a-zа-я0-9\s]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function scoreAnilibriaCandidateNode(item, queries, targetYear) {
+  const candidates = [item?.name?.main, item?.name?.english, item?.alias]
+    .filter(Boolean)
+    .map((s) => normalizeMatchTitleNode(String(s)));
+  if (!candidates.length) return -1;
+
+  let bestTextScore = 0;
+  for (const qRaw of queries) {
+    const q = normalizeMatchTitleNode(qRaw);
+    if (!q) continue;
+    const qWords = q.split(' ').filter((w) => w.length >= 2);
+    for (const c of candidates) {
+      if (c === q) {
+        bestTextScore = Math.max(bestTextScore, 100);
+        continue;
+      }
+      if (c.startsWith(q + ' ') || q.startsWith(c + ' ')) {
+        bestTextScore = Math.max(bestTextScore, 65);
+        continue;
+      }
+      if (qWords.length > 0) {
+        const cWords = new Set(c.split(' ').filter((w) => w.length >= 2));
+        let hits = 0;
+        for (const w of qWords) {
+          if (cWords.has(w)) hits += 1;
+        }
+        const ratio = hits / qWords.length;
+        if (hits === qWords.length) {
+          bestTextScore = Math.max(bestTextScore, 75);
+        } else if (ratio >= 0.75 && qWords.length >= 2) {
+          bestTextScore = Math.max(bestTextScore, 50);
+        }
+      }
+    }
+  }
+  if (bestTextScore < 50) return -1;
+  let score = bestTextScore;
+  if (targetYear && Number(item?.year) === Number(targetYear)) {
+    score += 40;
+  } else if (targetYear && Number(item?.year) > 0 && Math.abs(Number(item.year) - Number(targetYear)) <= 1) {
+    score += 10;
+  }
+  return score;
+}
+
+async function fetchAnilibriaEpisodeOptionNode({ episode, titleRu, titleEn, titleRomaji, year }) {
   const queries = [titleRu, titleEn, titleRomaji].filter((q, i, a) => q && a.indexOf(q) === i);
   for (const q of queries) {
     try {
@@ -1559,8 +1613,18 @@ async function fetchAnilibriaEpisodeOptionNode({ episode, titleRu, titleEn, titl
       );
       if (!sRes.ok) continue;
       const list = await sRes.json();
-      if (!Array.isArray(list) || !list.length || !list[0]?.id) continue;
-      const relId = list[0].id;
+      if (!Array.isArray(list) || !list.length) continue;
+      let bestItem = null;
+      let bestScore = -1;
+      for (const item of list) {
+        const sc = scoreAnilibriaCandidateNode(item, queries, year);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestItem = item;
+        }
+      }
+      const relId = bestItem?.id;
+      if (!relId) continue;
       const dRes = await fetch(
         `https://api.anilibria.app/api/v1/anime/releases/${encodeURIComponent(String(relId))}`,
         { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(6000) }
@@ -1611,6 +1675,8 @@ async function handleRuVoiceList(res, parsedUrl) {
   const titleRu = (parsedUrl.searchParams.get('titleRu') || '').trim();
   const titleEn = (parsedUrl.searchParams.get('titleEn') || '').trim();
   const titleRomaji = (parsedUrl.searchParams.get('titleRomaji') || '').trim();
+  const yearParam = Number(parsedUrl.searchParams.get('year') || 0);
+  const year = yearParam > 1900 ? yearParam : null;
 
   const fetchYaniKodik = async () => {
     let yaniId = malId && yaniIdCacheNode.has(malId) ? yaniIdCacheNode.get(malId) : '';
@@ -1676,7 +1742,7 @@ async function handleRuVoiceList(res, parsedUrl) {
 
   // Run AniLibria (1080p!), AnimeOn (exact malId), and YummyAnime in parallel!
   const [alOpts, aoInfo, yaniOpts] = await Promise.all([
-    fetchAnilibriaEpisodeOptionNode({ episode, titleRu, titleEn, titleRomaji }),
+    fetchAnilibriaEpisodeOptionNode({ episode, titleRu, titleEn, titleRomaji, year }),
     fetchAnimeOnInfoNode(malId),
     fetchYaniKodik(),
   ]);

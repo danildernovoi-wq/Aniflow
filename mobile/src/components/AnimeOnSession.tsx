@@ -34,7 +34,7 @@ const LOGIN_POLL_JS = `
     } catch (e) {}
   }
   check();
-  setInterval(check, 1500);
+  setInterval(check, 1200);
 })();
 true;
 `;
@@ -48,6 +48,15 @@ const SNIFFER_BEFORE_LOAD_JS = `
   function post(payload) {
     try {
       window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify(payload));
+    } catch (e) {}
+  }
+
+  function silenceVideos() {
+    try {
+      document.querySelectorAll('video').forEach(function(v) {
+        v.muted = true;
+        v.pause();
+      });
     } catch (e) {}
   }
 
@@ -65,13 +74,8 @@ const SNIFFER_BEFORE_LOAD_JS = `
           episode_duration: typeof json.episode_duration === 'number' ? json.episode_duration : 0,
         },
       });
-      try {
-        document.querySelectorAll('video').forEach(function(v) {
-          v.muted = true;
-          v.pause();
-        });
-      } catch (e) {}
-    } else {
+      silenceVideos();
+    } else if (status >= 400) {
       post({
         type: 'animeon-resolve-error',
         status: status || 0,
@@ -85,6 +89,9 @@ const SNIFFER_BEFORE_LOAD_JS = `
     window.fetch = function(input, init) {
       var url = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
       var isResolve = url.indexOf('/api/playback/resolve') !== -1;
+      if (isResolve) {
+        post({ type: 'animeon-status', text: 'Запрос 1080p потока AnimeOn 2.0…' });
+      }
       var p = origFetch.apply(this, arguments);
       if (isResolve) {
         p.then(function(resp) {
@@ -113,6 +120,7 @@ const SNIFFER_BEFORE_LOAD_JS = `
   XMLHttpRequest.prototype.send = function() {
     var xhr = this;
     if (xhr.__aniflowAoUrl && xhr.__aniflowAoUrl.indexOf('/api/playback/resolve') !== -1) {
+      post({ type: 'animeon-status', text: 'Запрос 1080p потока AnimeOn 2.0…' });
       xhr.addEventListener('load', function() {
         try {
           var data = JSON.parse(xhr.responseText || '{}');
@@ -128,16 +136,18 @@ const SNIFFER_BEFORE_LOAD_JS = `
 true;
 `;
 
-function buildSnifferDriverJs(episode: number): string {
+function buildSnifferDriverJs(episode: number, isExpanded: boolean): string {
   const ep = Math.max(1, Math.floor(episode));
   return `
 (function() {
   if (window.__aniflowAoDriverStarted) return;
   window.__aniflowAoDriverStarted = true;
   var targetEp = ${ep};
+  var isExpanded = ${isExpanded ? 'true' : 'false'};
   var startedAt = Date.now();
   var clickedEp = false;
-  var clickedPlay = false;
+  var playClicks = 0;
+  var lastPlayClickAt = 0;
   var sentLoginReq = false;
 
   function post(payload) {
@@ -156,11 +166,20 @@ function buildSnifferDriverJs(episode: number): string {
     } catch (e) {}
   }
 
-  function findButtonByExactText(txt) {
-    var btns = document.querySelectorAll('button');
-    for (var i = 0; i < btns.length; i++) {
-      var t = (btns[i].textContent || '').trim();
-      if (t === txt) return btns[i];
+  function isVisible(el) {
+    if (!el) return false;
+    try {
+      var style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    } catch (e) {}
+    return true;
+  }
+
+  function findButtonByText(re) {
+    var nodes = document.querySelectorAll('button, [role="button"]');
+    for (var i = 0; i < nodes.length; i++) {
+      var t = (nodes[i].textContent || '').trim();
+      if (re.test(t) && isVisible(nodes[i])) return nodes[i];
     }
     return null;
   }
@@ -168,13 +187,15 @@ function buildSnifferDriverJs(episode: number): string {
   function findEpisodeButton() {
     var exact = document.querySelector('button[aria-label="Серия ' + targetEp + '"]');
     if (exact) return exact;
+    var exactAny = document.querySelector('[aria-label="Серия ' + targetEp + '"], [aria-label*="Эпизод ' + targetEp + '"]');
+    if (exactAny) return exactAny;
     var btns = document.querySelectorAll('button');
     var epStr = String(targetEp);
     for (var i = 0; i < btns.length; i++) {
       var t = (btns[i].textContent || '').trim();
       if (t === epStr) {
         var aria = (btns[i].getAttribute('aria-label') || '');
-        if (!aria || aria.indexOf('Серия') !== -1 || aria.indexOf('эпизод') !== -1) {
+        if (!aria || /серия|эпизод|ep/i.test(aria)) {
           return btns[i];
         }
       }
@@ -183,15 +204,21 @@ function buildSnifferDriverJs(episode: number): string {
   }
 
   function findPlayButton() {
-    var btns = document.querySelectorAll('button');
-    var re = /смотреть|продолжить|воспроизвести/i;
+    var btns = document.querySelectorAll('button, [role="button"]');
+    var re = /смотреть|продолжить|воспроизвести|play/i;
     for (var i = 0; i < btns.length; i++) {
       var aria = btns[i].getAttribute('aria-label') || '';
       var t = (btns[i].textContent || '').trim();
-      if (re.test(aria) || re.test(t)) return btns[i];
+      if ((re.test(aria) || re.test(t)) && isVisible(btns[i])) {
+        if (!/трейлер|trailer/i.test(aria) && !/трейлер|trailer/i.test(t)) {
+          return btns[i];
+        }
+      }
     }
     return null;
   }
+
+  post({ type: 'animeon-status', text: 'Открываем страницу AnimeOn…' });
 
   var timer = setInterval(function() {
     if (window.__aniflowAoResolved) {
@@ -199,15 +226,23 @@ function buildSnifferDriverJs(episode: number): string {
       return;
     }
 
-    if (Date.now() - startedAt > 25000) {
+    var elapsed = Date.now() - startedAt;
+    if (elapsed > 30000) {
       clearInterval(timer);
       return;
     }
 
+    if (isExpanded) {
+      // In manual expanded mode, let the user tap freely while hook observes resolve!
+      return;
+    }
+
     try {
-      var hasAccount = Boolean(document.querySelector('[aria-label^="Меню аккаунта"]'));
-      var loginBtn = findButtonByExactText('Войти');
-      if (loginBtn && !hasAccount && Date.now() - startedAt > 2100) {
+      // Never falsely claim login_required during initial SPA hydration / cookie refresh.
+      // Wait at least 12s before assuming user really is logged out.
+      var hasAccount = Boolean(document.querySelector('[aria-label^="Меню аккаунта"], [aria-label*="профиль"]'));
+      var loginBtn = findButtonByText(/^Войти$/i);
+      if (loginBtn && !hasAccount && elapsed > 12000) {
         if (!sentLoginReq) {
           sentLoginReq = true;
           post({ type: 'animeon-login-required' });
@@ -216,8 +251,9 @@ function buildSnifferDriverJs(episode: number): string {
         return;
       }
 
-      var aoBtn = findButtonByExactText('AnimeOn 2.0');
+      var aoBtn = findButtonByText(/^AnimeOn\\s*2\\.0$/i);
       if (aoBtn && aoBtn.getAttribute('aria-pressed') !== 'true') {
+        post({ type: 'animeon-status', text: 'Выбираем плеер AnimeOn 2.0…' });
         aoBtn.click();
         return;
       }
@@ -226,28 +262,34 @@ function buildSnifferDriverJs(episode: number): string {
         var epBtn = findEpisodeButton();
         if (epBtn) {
           clickedEp = true;
+          post({ type: 'animeon-status', text: 'Выбираем серию ' + targetEp + '…' });
+          try { epBtn.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
           epBtn.click();
           return;
         }
       }
 
-      if (!clickedPlay && Date.now() - startedAt > 3000) {
+      if (playClicks < 3 && elapsed > 2200 && Date.now() - lastPlayClickAt > 2500) {
         var playBtn = findPlayButton();
         if (playBtn) {
-          clickedPlay = true;
+          playClicks += 1;
+          lastPlayClickAt = Date.now();
+          post({ type: 'animeon-status', text: 'Запускаем плеер AnimeOn 2.0…' });
+          try { playBtn.scrollIntoView({ block: 'center' }); } catch (e) {}
           playBtn.click();
-        } else {
-          var v = document.querySelector('video');
-          if (v && typeof v.play === 'function') {
-            clickedPlay = true;
-            v.muted = true;
-            var pr = v.play();
-            if (pr && pr.catch) pr.catch(function() {});
-          }
+          return;
+        }
+        var v = document.querySelector('video');
+        if (v && typeof v.play === 'function') {
+          playClicks += 1;
+          lastPlayClickAt = Date.now();
+          v.muted = true;
+          var pr = v.play();
+          if (pr && pr.catch) pr.catch(function() {});
         }
       }
     } catch (e) {}
-  }, 700);
+  }, 800);
 })();
 true;
 `;
@@ -316,28 +358,36 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
   pageUrl,
   episode,
   requestKey,
+  expanded = false,
+  onCloseExpanded,
+  onStatus,
   onResolved,
   onError,
 }) => {
+  const webViewRef = useRef<any>(null);
   const doneRef = useRef<boolean>(false);
-  const driverJs = useMemo(() => buildSnifferDriverJs(episode), [episode]);
+  const driverJs = useMemo(() => buildSnifferDriverJs(episode, expanded), [episode, expanded]);
 
   useEffect(() => {
     doneRef.current = false;
+    // Give generous timeout when user expanded the window manually
+    const timeoutMs = expanded ? 120000 : 28000;
     const timer = setTimeout(() => {
       if (!doneRef.current) {
         doneRef.current = true;
         onError('timeout');
       }
-    }, 25000);
+    }, timeoutMs);
     return () => clearTimeout(timer);
-  }, [pageUrl, episode, requestKey, onError]);
+  }, [pageUrl, episode, requestKey, expanded, onError]);
 
   const handleMessage = (event: WebViewMessageEvent) => {
     if (doneRef.current) return;
     try {
       const msg = JSON.parse(event.nativeEvent.data || '{}');
-      if (msg?.type === 'animeon-resolve' && msg.data?.hls_url) {
+      if (msg?.type === 'animeon-status' && msg.text) {
+        onStatus?.(String(msg.text));
+      } else if (msg?.type === 'animeon-resolve' && msg.data?.hls_url) {
         doneRef.current = true;
         const rawTracks: any[] = Array.isArray(msg.data.audio_tracks)
           ? msg.data.audio_tracks
@@ -382,21 +432,56 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
 
   if (!pageUrl) return null;
 
+  const webViewEl = (
+    <WebView
+      ref={webViewRef}
+      key={`ao-sniff-${requestKey}`}
+      source={{ uri: pageUrl }}
+      style={expanded ? styles.webview : styles.hiddenWebView}
+      javaScriptEnabled
+      domStorageEnabled
+      sharedCookiesEnabled
+      thirdPartyCookiesEnabled
+      mediaPlaybackRequiresUserAction={false}
+      allowsInlineMediaPlayback
+      injectedJavaScriptBeforeContentLoaded={SNIFFER_BEFORE_LOAD_JS}
+      injectedJavaScriptBeforeContentLoadedForMainFrameOnly
+      injectedJavaScript={driverJs}
+      onLoadEnd={() => {
+        try {
+          webViewRef.current?.injectJavaScript(SNIFFER_BEFORE_LOAD_JS);
+          webViewRef.current?.injectJavaScript(driverJs);
+        } catch {}
+      }}
+      onMessage={handleMessage}
+    />
+  );
+
+  if (expanded) {
+    return (
+      <Modal visible animationType="slide" onRequestClose={onCloseExpanded}>
+        <View style={styles.modalRoot}>
+          <View style={styles.header}>
+            <TouchableOpacity style={styles.headerBtn} onPress={onCloseExpanded}>
+              <Text style={styles.headerBtnText}>← Назад в плеер</Text>
+            </TouchableOpacity>
+            <Text style={styles.headerTitle}>AnimeOn 2.0 • Серия {episode}</Text>
+            <View style={{ width: 60 }} />
+          </View>
+          <View style={styles.hintBar}>
+            <Text style={styles.hintText}>
+              Выбери «AnimeOn 2.0» и нажми Play на нужной серии — AniFlow сам перехватит 1080p поток и вернёт тебя в плеер.
+            </Text>
+          </View>
+          {webViewEl}
+        </View>
+      </Modal>
+    );
+  }
+
   return (
     <View pointerEvents="none" style={styles.hiddenSniffer}>
-      <WebView
-        key={`ao-sniff-${requestKey}`}
-        source={{ uri: pageUrl }}
-        style={styles.hiddenWebView}
-        javaScriptEnabled
-        domStorageEnabled
-        sharedCookiesEnabled
-        thirdPartyCookiesEnabled
-        mediaPlaybackRequiresUserAction={false}
-        injectedJavaScriptBeforeContentLoaded={SNIFFER_BEFORE_LOAD_JS}
-        injectedJavaScript={driverJs}
-        onMessage={handleMessage}
-      />
+      {webViewEl}
     </View>
   );
 };
@@ -460,17 +545,18 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: COLORS.bg,
   },
+  // Real mobile viewport behind video layer so animeon.cc renders properly & buttons are clickable
   hiddenSniffer: {
     position: 'absolute',
-    width: 2,
-    height: 2,
+    width: 390,
+    height: 760,
     opacity: 0.01,
-    overflow: 'hidden',
-    left: 0,
+    left: -9999,
     top: 0,
+    zIndex: -1,
   },
   hiddenWebView: {
-    width: 2,
-    height: 2,
+    width: 390,
+    height: 760,
   },
 });

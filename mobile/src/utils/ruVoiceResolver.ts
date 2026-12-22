@@ -129,11 +129,77 @@ function getApiBase(serverUrl?: string): string {
   return Platform.OS === 'web' ? raw || 'http://localhost:4000' : raw;
 }
 
+function normalizeMatchTitle(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[^a-zа-я0-9\s]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function scoreAnilibriaCandidate(
+  item: any,
+  queries: string[],
+  targetYear?: number | null
+): number {
+  const candidates = [
+    item?.name?.main,
+    item?.name?.english,
+    item?.alias,
+  ]
+    .filter(Boolean)
+    .map((s: string) => normalizeMatchTitle(String(s)));
+
+  if (!candidates.length) return -1;
+
+  let bestTextScore = 0;
+  for (const qRaw of queries) {
+    const q = normalizeMatchTitle(qRaw);
+    if (!q) continue;
+    const qWords = q.split(' ').filter((w) => w.length >= 2);
+    for (const c of candidates) {
+      if (c === q) {
+        bestTextScore = Math.max(bestTextScore, 100);
+        continue;
+      }
+      if (c.startsWith(q + ' ') || q.startsWith(c + ' ')) {
+        bestTextScore = Math.max(bestTextScore, 65);
+        continue;
+      }
+      if (qWords.length > 0) {
+        const cWords = new Set(c.split(' ').filter((w) => w.length >= 2));
+        let hits = 0;
+        for (const w of qWords) {
+          if (cWords.has(w)) hits += 1;
+        }
+        const ratio = hits / qWords.length;
+        if (hits === qWords.length) {
+          bestTextScore = Math.max(bestTextScore, 75);
+        } else if (ratio >= 0.75 && qWords.length >= 2) {
+          bestTextScore = Math.max(bestTextScore, 50);
+        }
+      }
+    }
+  }
+
+  if (bestTextScore < 50) return -1;
+
+  let score = bestTextScore;
+  if (targetYear && Number(item?.year) === Number(targetYear)) {
+    score += 40;
+  } else if (targetYear && Number(item?.year) > 0 && Math.abs(Number(item.year) - Number(targetYear)) <= 1) {
+    score += 10;
+  }
+  return score;
+}
+
 async function fetchAnilibriaEpisodeOption(params: {
   episode: number;
   titleRu?: string;
   titleEn?: string;
   titleRomaji?: string;
+  year?: number | null;
 }): Promise<RuVoiceOption[]> {
   const queries = [params.titleRu, params.titleEn, params.titleRomaji]
     .map((q) => (q || '').trim())
@@ -148,7 +214,17 @@ async function fetchAnilibriaEpisodeOption(params: {
       if (!sRes.ok) continue;
       const list = await sRes.json();
       if (!Array.isArray(list) || list.length === 0) continue;
-      const relId = list[0]?.id;
+
+      let bestItem: any = null;
+      let bestScore = -1;
+      for (const item of list) {
+        const sc = scoreAnilibriaCandidate(item, queries, params.year);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestItem = item;
+        }
+      }
+      const relId = bestItem?.id;
       if (!relId) continue;
       const dRes = await fetch(
         `https://api.anilibria.app/api/v1/anime/releases/${encodeURIComponent(String(relId))}`,
@@ -203,6 +279,7 @@ export async function fetchRuVoiceOptions(params: {
   titleRu?: string;
   titleEn?: string;
   titleRomaji?: string;
+  year?: number | null;
   serverUrl?: string;
 }): Promise<RuVoiceOption[]> {
   const apiBase = getApiBase(params.serverUrl);
@@ -214,6 +291,7 @@ export async function fetchRuVoiceOptions(params: {
         titleRu: params.titleRu || '',
         titleEn: params.titleEn || '',
         titleRomaji: params.titleRomaji || '',
+        year: params.year ? String(params.year) : '',
       });
       const res = await fetch(`${apiBase}/api/ru-voice/list?${qs.toString()}`);
       if (res.ok) {
@@ -330,6 +408,7 @@ export async function fetchRuVoiceOptions(params: {
       titleRu: params.titleRu,
       titleEn: params.titleEn,
       titleRomaji: params.titleRomaji,
+      year: params.year,
     }),
     fetchAnimeOnNative(),
     fetchYaniNative(),

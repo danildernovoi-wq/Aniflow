@@ -189,12 +189,42 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const [aoTrackName, setAoTrackName] = useState<string | null>(null);
   const [aoFailed, setAoFailed] = useState<boolean>(false);
   const [aoToast, setAoToast] = useState<string | null>(null);
+  const [aoSnifferExpanded, setAoSnifferExpanded] = useState<boolean>(false);
+  const [aoStatusText, setAoStatusText] = useState<string>('');
+  const [aoErrorReason, setAoErrorReason] = useState<string>('');
   const [aoMasterParsed, setAoMasterParsed] = useState<ParsedHlsMaster | null>(null);
   const [aoFilteredUri, setAoFilteredUri] = useState<string | null>(null);
   const aoFilteredKeyRef = useRef<string>('');
   const qualityTargetRef = useRef<'auto' | number>(qualityTarget);
   qualityTargetRef.current = qualityTarget;
   const aoRetryCountRef = useRef<number>(0);
+  const playerErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearPlayerErrorNow = useCallback(() => {
+    if (playerErrorTimerRef.current) {
+      clearTimeout(playerErrorTimerRef.current);
+      playerErrorTimerRef.current = null;
+    }
+    setPlayerError((prev) => (prev ? null : prev));
+  }, []);
+
+  const showPlayerErrorDeferred = useCallback((msg: string, delayMs = 1100) => {
+    if (playerErrorTimerRef.current) {
+      clearTimeout(playerErrorTimerRef.current);
+    }
+    playerErrorTimerRef.current = setTimeout(() => {
+      playerErrorTimerRef.current = null;
+      setPlayerError(msg);
+    }, delayMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (playerErrorTimerRef.current) {
+        clearTimeout(playerErrorTimerRef.current);
+      }
+    };
+  }, []);
   const aoAutoAppliedEpRef = useRef<string>('');
   const aoToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -585,6 +615,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setAoSnifferActive(false);
     setAoTrackName(null);
     setAoFailed(false);
+    setAoSnifferExpanded(false);
+    setAoStatusText('');
+    setAoErrorReason('');
     setAoMasterParsed(null);
     setAoFilteredUri(null);
     aoFilteredKeyRef.current = '';
@@ -1096,6 +1129,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       titleRu: anime.titleRu,
       titleEn: anime.titleEn,
       titleRomaji: anime.titleRomaji,
+      year: anime.year,
       serverUrl,
     })
       .then(async (opts) => {
@@ -1267,8 +1301,12 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     async (resolved: AnimeOnResolved) => {
       if (!anime) return;
       setAoSnifferActive(false);
+      setAoSnifferExpanded(false);
       setAoFailed(false);
+      setAoErrorReason('');
+      setAoStatusText('1080p поток готов');
       setAoResolved(resolved);
+      clearPlayerErrorNow();
 
       // Native Option 1: fetch & parse AnimeOn 2.0 master-*.m3u8 and build a hard-locked
       // local playlist (e.g. ONLY 1080p video + ALL audio tracks) BEFORE starting ExoPlayer!
@@ -1398,10 +1436,12 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const handleAoError = useCallback(
     (reason: string) => {
       setAoSnifferActive(false);
+      setAoSnifferExpanded(false);
+      setAoErrorReason(reason);
       if (reason === 'login_required') {
         setAoFailed(true);
-        setAoPageUrl(null);
-        showAoToast('Войди в AnimeOn в Источниках');
+        setAoStatusText('Требуется вход в AnimeOn');
+        showAoToast('Войди в AnimeOn в Источниках (или нажми «Открыть окно»)');
         if (selectedAudio === 'AO') {
           fallbackFromAnimeOn();
         }
@@ -1409,17 +1449,72 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       }
       if (selectedAudio === 'AO' && aoRetryCountRef.current < 1 && aoPageUrl) {
         aoRetryCountRef.current += 1;
+        setAoStatusText('Повторный запрос 1080p…');
         setAoRequestKey((k) => k + 1);
         setAoSnifferActive(true);
         return;
       }
       setAoFailed(true);
+      setAoStatusText(
+        reason === 'timeout'
+          ? 'AnimeOn 2.0 не ответил (таймаут)'
+          : `Ошибка AnimeOn 2.0 (${reason})`
+      );
       if (selectedAudio === 'AO') {
         fallbackFromAnimeOn();
       }
     },
     [selectedAudio, aoPageUrl, showAoToast, fallbackFromAnimeOn]
   );
+
+  const handleAoRetry = useCallback(() => {
+    if (!anime) return;
+    aoRetryCountRef.current = 0;
+    setAoFailed(false);
+    setAoErrorReason('');
+    setAoStatusText('Загружаем AnimeOn 2.0…');
+    if (aoPageUrl) {
+      setAoRequestKey((k) => k + 1);
+      setAoSnifferActive(true);
+    } else {
+      fetchAnimeOnPageUrl(anime.malId)
+        .then((url) => {
+          if (url) {
+            setAoPageUrl(url);
+            setAoRequestKey((k) => k + 1);
+            setAoSnifferActive(true);
+          } else {
+            setAoFailed(true);
+            setAoStatusText('Тайтл не найден на AnimeOn');
+          }
+        })
+        .catch(() => {
+          setAoFailed(true);
+          setAoStatusText('Ошибка загрузки страницы AnimeOn');
+        });
+    }
+  }, [anime, aoPageUrl]);
+
+  const handleAoOpenExpanded = useCallback(() => {
+    if (!anime) return;
+    setActiveDrawer('none');
+    const startExpanded = (url: string) => {
+      setAoPageUrl(url);
+      setAoFailed(false);
+      setAoErrorReason('');
+      setAoSnifferExpanded(true);
+      setAoRequestKey((k) => k + 1);
+      setAoSnifferActive(true);
+    };
+    if (aoPageUrl) {
+      startExpanded(aoPageUrl);
+    } else {
+      fetchAnimeOnPageUrl(anime.malId).then((url) => {
+        if (url) startExpanded(url);
+        else showAoToast('Тайтл не найден на AnimeOn');
+      });
+    }
+  }, [anime, aoPageUrl, showAoToast]);
 
   const handleSelectAoTrack = useCallback(
     (trackName: string) => {
@@ -1939,12 +2034,33 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   };
 
   const renderActionPills = () => {
-    const ruDubOptions = ruVoiceOptions.filter((o) => o.isDub);
     const activeRuOpt = ruVoiceOptions.find((o) => o.id === selectedRuVoiceId);
-    const isRuDubActive = selectedAudio === 'RU' && Boolean(activeRuOpt?.isDub);
-    const isRuOtherActive = selectedAudio === 'RU' && !activeRuOpt?.isDub;
     const hasEn = availableAudioKeys.includes('EN');
     const hasJp = availableAudioKeys.includes('JP');
+    const totalVoicesCount =
+      ruVoiceOptions.length +
+      sortedAoTracks.length +
+      (hasEn ? 1 : 0) +
+      (hasJp ? 1 : 0);
+
+    let activeVoiceLabel = '🎙 Озвучка';
+    if (selectedAudio === 'AO' && aoTrackName) {
+      activeVoiceLabel = `🎙 ${aoTrackName} • 1080p`;
+    } else if (selectedAudio === 'RU' && activeRuOpt) {
+      activeVoiceLabel = activeRuOpt.isDub
+        ? `🎙 ${activeRuOpt.studio} (Дубляж)`
+        : `🎙 ${activeRuOpt.studio}`;
+    } else if (selectedAudio === 'EN') {
+      activeVoiceLabel = '🇬🇧 EN Дубляж';
+    } else if (selectedAudio === 'JP') {
+      activeVoiceLabel = '🇯🇵 JP Оригинал';
+    } else if (ruVoiceLoading || aoSnifferActive) {
+      activeVoiceLabel = '🎙 Озвучки…';
+    } else if (totalVoicesCount > 0) {
+      activeVoiceLabel = `🎙 Озвучка (${totalVoicesCount})`;
+    }
+
+    const isVoiceDrawerOpen = activeDrawer === 'ru_voice';
 
     return (
       <ScrollView
@@ -1952,94 +2068,24 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.pillsRow}
       >
-        {/* 1. РУ Дубляж (highest priority) */}
-        {(ruDubOptions.length > 0 || isRuDubActive) && (
-          <TouchableOpacity
-            style={[styles.pill, isRuDubActive && styles.pillActive]}
-            onPress={() => {
-              setQualityMenuOpen(false);
-              if (!isRuDubActive && ruDubOptions[0]) {
-                handleSelectRuVoice(ruDubOptions[0], true, true);
-              } else {
-                setActiveDrawer((d) => (d === 'ru_voice' ? 'none' : 'ru_voice'));
-              }
-            }}
+        {/* Single unified voice selector button */}
+        <TouchableOpacity
+          style={[styles.pill, (isVoiceDrawerOpen || selectedAudio === 'AO' || selectedAudio === 'RU') && styles.pillActive]}
+          onPress={() => {
+            setQualityMenuOpen(false);
+            setActiveDrawer((d) => (d === 'ru_voice' ? 'none' : 'ru_voice'));
+          }}
+        >
+          <Text
+            style={[
+              styles.pillText,
+              (isVoiceDrawerOpen || selectedAudio === 'AO' || selectedAudio === 'RU') &&
+                styles.pillTextActive,
+            ]}
           >
-            <Text style={[styles.pillText, isRuDubActive && styles.pillTextActive]}>
-              {isRuDubActive && activeRuOpt
-                ? `🇷🇺 Дубляж: ${activeRuOpt.studio} ▾`
-                : `🇷🇺 РУ Дубляж (${ruDubOptions.length})`}
-            </Text>
-          </TouchableOpacity>
-        )}
-
-        {/* 1b. AnimeOn 2.0 (native-only 1080p master with multi-studio audio) */}
-        {Platform.OS !== 'web' &&
-          animeonLoggedIn &&
-          (Boolean(aoResolved) || (Boolean(aoPageUrl) && !aoFailed)) && (
-            <TouchableOpacity
-              style={[styles.pill, selectedAudio === 'AO' && styles.pillActive]}
-              onPress={() => {
-                setQualityMenuOpen(false);
-                if (aoResolved) {
-                  setActiveDrawer((d) => (d === 'animeon' ? 'none' : 'animeon'));
-                } else {
-                  showAoToast('Загружаем поток AnimeOn 2.0…');
-                }
-              }}
-            >
-              <Text style={[styles.pillText, selectedAudio === 'AO' && styles.pillTextActive]}>
-                {selectedAudio === 'AO' && aoTrackName
-                  ? `⚡ AnimeOn: ${aoTrackName} ▾`
-                  : aoResolved
-                  ? `⚡ AnimeOn 1080p (${sortedAoTracks.length})`
-                  : '⚡ AnimeOn 1080p…'}
-              </Text>
-            </TouchableOpacity>
-          )}
-
-        {/* 2. EN Дубляж */}
-        {hasEn && (
-          <TouchableOpacity
-            style={[styles.pill, selectedAudio === 'EN' && styles.pillActive]}
-            onPress={() => handleSwitchAudio('EN')}
-          >
-            <Text style={[styles.pillText, selectedAudio === 'EN' && styles.pillTextActive]}>
-              🇬🇧 EN Дубляж
-            </Text>
-          </TouchableOpacity>
-        )}
-
-        {/* 3. JP Оригинал */}
-        {hasJp && (
-          <TouchableOpacity
-            style={[styles.pill, selectedAudio === 'JP' && styles.pillActive]}
-            onPress={() => handleSwitchAudio('JP')}
-          >
-            <Text style={[styles.pillText, selectedAudio === 'JP' && styles.pillTextActive]}>
-              🇯🇵 JP Оригинал
-            </Text>
-          </TouchableOpacity>
-        )}
-
-        {/* 4. Другие RU озвучки (opens studio picker drawer) */}
-        {(ruVoiceOptions.length > 0 || ruVoiceLoading || isRuOtherActive) && (
-          <TouchableOpacity
-            style={[styles.pill, isRuOtherActive && styles.pillActive]}
-            onPress={() => {
-              setQualityMenuOpen(false);
-              setActiveDrawer((d) => (d === 'ru_voice' ? 'none' : 'ru_voice'));
-            }}
-          >
-            <Text style={[styles.pillText, isRuOtherActive && styles.pillTextActive]}>
-              {isRuOtherActive && activeRuOpt
-                ? `🇷🇺 ${activeRuOpt.studio} ▾`
-                : ruVoiceLoading && ruVoiceOptions.length === 0
-                ? '🇷🇺 Озвучки…'
-                : `🇷🇺 Озвучки (${ruVoiceOptions.length}) ▾`}
-            </Text>
-          </TouchableOpacity>
-        )}
+            {activeVoiceLabel} ▾
+          </Text>
+        </TouchableOpacity>
 
         <TouchableOpacity
           style={[
@@ -2328,7 +2374,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 onReady={(dur, embedded) => {
                   if (dur > 0) setDurationSec(dur);
                   setEmbeddedAudioTracks(embedded);
-                  setPlayerError((prev) => (prev ? null : prev));
+                  clearPlayerErrorNow();
                 }}
                 onBufferingChange={setBuffering}
                 onPlaybackStuck={() => setIsSpeed2x(false)}
@@ -2345,7 +2391,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                     fallbackFromAnimeOn();
                     return;
                   }
-                  setPlayerError(msg);
+                  showPlayerErrorDeferred(msg, 1100);
                 }}
               />
             ) : (
@@ -3139,71 +3185,234 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           </View>
         )}
 
-        {/* Russian Voiceover & Dubbing Drawer */}
-        {activeDrawer === 'ru_voice' && (
-          <View style={styles.drawer}>
-            <View style={styles.drawerHeader}>
-              <Text style={styles.drawerTitle}>
-                Русская озвучка и дубляж • Серия {episode}
-              </Text>
-              <TouchableOpacity onPress={() => setActiveDrawer('none')}>
-                <Text style={styles.drawerClose}>Закрыть ✕</Text>
-              </TouchableOpacity>
-            </View>
-            <ScrollView style={styles.drawerScroll}>
-              <Text style={styles.ruVoiceHint}>
-                Дубляж и профильные студии стоят выше в списке. Субтитры AniFlow остаются независимыми (управляются в «CC Сабы»).
-              </Text>
+        {/* Unified Voiceover & Audio Drawer: RU Dub -> EN Dub -> JP Orig -> Other RU Voices */}
+        {activeDrawer === 'ru_voice' && (() => {
+          const aoDubTracks = sortedAoTracks.filter((t) => t.isDub);
+          const aoOtherTracks = sortedAoTracks.filter((t) => !t.isDub);
+          const ruDubOptions = ruVoiceOptions.filter((o) => o.isDub);
+          const ruOtherOptions = ruVoiceOptions.filter((o) => !o.isDub);
+          const hasEn = availableAudioKeys.includes('EN');
+          const hasJp = availableAudioKeys.includes('JP');
 
-              {ruVoiceLoading && ruVoiceOptions.length === 0 ? (
-                <View style={styles.ruVoiceLoadingBox}>
-                  <ActivityIndicator size="small" color={COLORS.accent} />
-                  <Text style={styles.ruVoiceHint}>Ищем русские озвучки и дубляж...</Text>
-                </View>
-              ) : ruVoiceOptions.length === 0 ? (
-                <Text style={styles.ruVoiceHint}>
-                  Русские озвучки для этой серии пока не найдены.
+          return (
+            <View style={styles.drawer}>
+              <View style={styles.drawerHeader}>
+                <Text style={styles.drawerTitle}>
+                  🎙 Озвучка • Серия {episode}
                 </Text>
-              ) : (
-                <View style={styles.ruVoiceList}>
-                  {ruVoiceOptions.map((opt) => {
-                    const active = selectedAudio === 'RU' && selectedRuVoiceId === opt.id;
-                    const busy = resolvingRuStreamId === opt.id;
-                    return (
-                      <TouchableOpacity
-                        key={opt.id}
-                        style={[
-                          styles.ruVoiceRow,
-                          opt.isDub && styles.ruVoiceRowDub,
-                          active && styles.ruVoiceRowActive,
-                        ]}
-                        disabled={Boolean(resolvingRuStreamId)}
-                        onPress={() => handleSelectRuVoice(opt, true)}
-                      >
-                        <View style={styles.ruVoiceRowMeta}>
-                          <Text style={styles.ruVoiceStudioText}>{opt.studio}</Text>
-                          <Text style={styles.ruVoicePlayerText}>{opt.player}</Text>
-                        </View>
-                        <View style={styles.ruVoiceBadges}>
-                          {opt.isDub && (
-                            <View style={styles.dubBadge}>
-                              <Text style={styles.dubBadgeText}>ДУБЛЯЖ</Text>
+                <TouchableOpacity onPress={() => setActiveDrawer('none')}>
+                  <Text style={styles.drawerClose}>Закрыть ✕</Text>
+                </TouchableOpacity>
+              </View>
+              <ScrollView style={styles.drawerScroll}>
+                {/* Native AnimeOn 2.0 status & quick actions */}
+                {Platform.OS !== 'web' && animeonLoggedIn && (
+                  <View style={styles.aoStatusBar}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.aoStatusBarTitle}>
+                        ⚡ AnimeOn 2.0 (1080p)
+                      </Text>
+                      <Text style={styles.aoStatusBarSub}>
+                        {aoResolved
+                          ? `Готово • ${sortedAoTracks.length} дорожек${aoMasterParsed?.heights?.length ? ` (${aoMasterParsed.heights[0]}p)` : ''}`
+                          : aoSnifferActive
+                          ? aoStatusText || 'Загружаем 1080p поток…'
+                          : aoFailed
+                          ? aoStatusText || `Ошибка (${aoErrorReason || 'не найдено'})`
+                          : 'Ожидание…'}
+                      </Text>
+                    </View>
+                    <TouchableOpacity
+                      style={styles.aoStatusBtn}
+                      onPress={handleAoRetry}
+                    >
+                      <Text style={styles.aoStatusBtnText}>↻</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.aoStatusBtn, styles.aoStatusBtnAccent]}
+                      onPress={handleAoOpenExpanded}
+                    >
+                      <Text style={styles.aoStatusBtnText}>Окно</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
+
+                {/* 1. РУССКИЙ ДУБЛЯЖ */}
+                {(aoDubTracks.length > 0 || ruDubOptions.length > 0) && (
+                  <View style={styles.voiceSection}>
+                    <Text style={styles.voiceSectionTitle}>★ РУССКИЙ ДУБЛЯЖ</Text>
+                    <View style={styles.ruVoiceList}>
+                      {aoDubTracks.map((t) => {
+                        const active = selectedAudio === 'AO' && aoTrackName === t.displayName;
+                        return (
+                          <TouchableOpacity
+                            key={`ao-dub-${t.index}-${t.displayName}`}
+                            style={[styles.ruVoiceRow, styles.ruVoiceRowDub, active && styles.ruVoiceRowActive]}
+                            onPress={() => handleSelectAoTrack(t.displayName)}
+                          >
+                            <View style={styles.ruVoiceRowMeta}>
+                              <Text style={styles.ruVoiceStudioText}>{t.displayName}</Text>
+                              <Text style={styles.ruVoicePlayerText}>AnimeOn 2.0 • Мгновенное переключение</Text>
                             </View>
-                          )}
-                          {busy ? (
-                            <ActivityIndicator size="small" color="#FFFFFF" />
-                          ) : active ? (
-                            <Text style={styles.ruVoiceActiveMark}>✓</Text>
-                          ) : null}
-                        </View>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </View>
-              )}
-            </ScrollView>
-          </View>
-        )}
+                            <View style={styles.ruVoiceBadges}>
+                              <View style={styles.hdBadge}>
+                                <Text style={styles.hdBadgeText}>1080p</Text>
+                              </View>
+                              <View style={styles.dubBadge}>
+                                <Text style={styles.dubBadgeText}>ДУБЛЯЖ</Text>
+                              </View>
+                              {active && <Text style={styles.ruVoiceActiveMark}>✓</Text>}
+                            </View>
+                          </TouchableOpacity>
+                        );
+                      })}
+                      {ruDubOptions.map((opt) => {
+                        const active = selectedAudio === 'RU' && selectedRuVoiceId === opt.id;
+                        const busy = resolvingRuStreamId === opt.id;
+                        return (
+                          <TouchableOpacity
+                            key={opt.id}
+                            style={[styles.ruVoiceRow, styles.ruVoiceRowDub, active && styles.ruVoiceRowActive]}
+                            disabled={Boolean(resolvingRuStreamId)}
+                            onPress={() => handleSelectRuVoice(opt, true)}
+                          >
+                            <View style={styles.ruVoiceRowMeta}>
+                              <Text style={styles.ruVoiceStudioText}>{opt.studio}</Text>
+                              <Text style={styles.ruVoicePlayerText}>{opt.player}</Text>
+                            </View>
+                            <View style={styles.ruVoiceBadges}>
+                              <View style={styles.dubBadge}>
+                                <Text style={styles.dubBadgeText}>ДУБЛЯЖ</Text>
+                              </View>
+                              {busy ? (
+                                <ActivityIndicator size="small" color="#FFFFFF" />
+                              ) : active ? (
+                                <Text style={styles.ruVoiceActiveMark}>✓</Text>
+                              ) : null}
+                            </View>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                  </View>
+                )}
+
+                {/* 2. АНГЛИЙСКИЙ ДУБЛЯЖ */}
+                {hasEn && (
+                  <View style={styles.voiceSection}>
+                    <Text style={styles.voiceSectionTitle}>🇬🇧 АНГЛИЙСКИЙ ДУБЛЯЖ</Text>
+                    <TouchableOpacity
+                      style={[styles.ruVoiceRow, selectedAudio === 'EN' && styles.ruVoiceRowActive]}
+                      onPress={() => {
+                        handleSwitchAudio('EN');
+                        setActiveDrawer('none');
+                      }}
+                    >
+                      <View style={styles.ruVoiceRowMeta}>
+                        <Text style={styles.ruVoiceStudioText}>English Dub</Text>
+                        <Text style={styles.ruVoicePlayerText}>Anikoto Direct</Text>
+                      </View>
+                      {selectedAudio === 'EN' && <Text style={styles.ruVoiceActiveMark}>✓</Text>}
+                    </TouchableOpacity>
+                  </View>
+                )}
+
+                {/* 3. ЯПОНСКИЙ ОРИГИНАЛ */}
+                {hasJp && (
+                  <View style={styles.voiceSection}>
+                    <Text style={styles.voiceSectionTitle}>🇯🇵 ОРИГИНАЛ</Text>
+                    <TouchableOpacity
+                      style={[styles.ruVoiceRow, selectedAudio === 'JP' && styles.ruVoiceRowActive]}
+                      onPress={() => {
+                        handleSwitchAudio('JP');
+                        setActiveDrawer('none');
+                      }}
+                    >
+                      <View style={styles.ruVoiceRowMeta}>
+                        <Text style={styles.ruVoiceStudioText}>Японский оригинал</Text>
+                        <Text style={styles.ruVoicePlayerText}>Anikoto Direct</Text>
+                      </View>
+                      {selectedAudio === 'JP' && <Text style={styles.ruVoiceActiveMark}>✓</Text>}
+                    </TouchableOpacity>
+                  </View>
+                )}
+
+                {/* 4. ДРУГИЕ РУССКИЕ ОЗВУЧКИ */}
+                {(aoOtherTracks.length > 0 || ruOtherOptions.length > 0 || ruVoiceLoading) && (
+                  <View style={styles.voiceSection}>
+                    <Text style={styles.voiceSectionTitle}>🇷🇺 ДРУГИЕ РУССКИЕ ОЗВУЧКИ</Text>
+                    {ruVoiceLoading && ruOtherOptions.length === 0 && aoOtherTracks.length === 0 ? (
+                      <View style={styles.ruVoiceLoadingBox}>
+                        <ActivityIndicator size="small" color={COLORS.accent} />
+                        <Text style={styles.ruVoiceHint}>Ищем русские озвучки…</Text>
+                      </View>
+                    ) : (
+                      <View style={styles.ruVoiceList}>
+                        {aoOtherTracks.map((t) => {
+                          const active = selectedAudio === 'AO' && aoTrackName === t.displayName;
+                          return (
+                            <TouchableOpacity
+                              key={`ao-oth-${t.index}-${t.displayName}`}
+                              style={[styles.ruVoiceRow, active && styles.ruVoiceRowActive]}
+                              onPress={() => handleSelectAoTrack(t.displayName)}
+                            >
+                              <View style={styles.ruVoiceRowMeta}>
+                                <Text style={styles.ruVoiceStudioText}>{t.displayName}</Text>
+                                <Text style={styles.ruVoicePlayerText}>AnimeOn 2.0 • Мгновенное переключение</Text>
+                              </View>
+                              <View style={styles.ruVoiceBadges}>
+                                <View style={styles.hdBadge}>
+                                  <Text style={styles.hdBadgeText}>1080p</Text>
+                                </View>
+                                {active && <Text style={styles.ruVoiceActiveMark}>✓</Text>}
+                              </View>
+                            </TouchableOpacity>
+                          );
+                        })}
+                        {ruOtherOptions.map((opt) => {
+                          const active = selectedAudio === 'RU' && selectedRuVoiceId === opt.id;
+                          const busy = resolvingRuStreamId === opt.id;
+                          const has1080 = Boolean(
+                            opt.directVariants?.some((v) => (v.height || 0) >= 1080)
+                          );
+                          return (
+                            <TouchableOpacity
+                              key={opt.id}
+                              style={[styles.ruVoiceRow, active && styles.ruVoiceRowActive]}
+                              disabled={Boolean(resolvingRuStreamId)}
+                              onPress={() => handleSelectRuVoice(opt, true)}
+                            >
+                              <View style={styles.ruVoiceRowMeta}>
+                                <Text style={styles.ruVoiceStudioText}>{opt.studio}</Text>
+                                <Text style={styles.ruVoicePlayerText}>{opt.player}</Text>
+                              </View>
+                              <View style={styles.ruVoiceBadges}>
+                                {has1080 && (
+                                  <View style={styles.hdBadge}>
+                                    <Text style={styles.hdBadgeText}>1080p</Text>
+                                  </View>
+                                )}
+                                {busy ? (
+                                  <ActivityIndicator size="small" color="#FFFFFF" />
+                                ) : active ? (
+                                  <Text style={styles.ruVoiceActiveMark}>✓</Text>
+                                ) : null}
+                              </View>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </View>
+                    )}
+                  </View>
+                )}
+
+                <Text style={[styles.ruVoiceHint, { marginTop: 10 }]}>
+                  Субтитры AniFlow работают независимо — настраиваются в «CC Сабы».
+                </Text>
+              </ScrollView>
+            </View>
+          );
+        })()}
 
         {/* Source / YouTube / Direct Stream Setup Drawer */}
         {activeDrawer === 'source' && (
@@ -3377,6 +3586,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             pageUrl={aoPageUrl}
             episode={episode}
             requestKey={aoRequestKey}
+            expanded={aoSnifferExpanded}
+            onCloseExpanded={() => setAoSnifferExpanded(false)}
+            onStatus={(txt) => setAoStatusText(txt)}
             onResolved={handleAoResolved}
             onError={handleAoError}
           />
@@ -3617,6 +3829,68 @@ const styles = StyleSheet.create({
     color: '#EDE9FE',
     fontSize: 12.5,
     fontWeight: '700',
+  },
+  aoStatusBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: 'rgba(139, 92, 246, 0.14)',
+    borderWidth: 1,
+    borderColor: COLORS.accent,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 12,
+  },
+  aoStatusBarTitle: {
+    color: '#EDE9FE',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  aoStatusBarSub: {
+    color: COLORS.textSecondary,
+    fontSize: 11.5,
+    marginTop: 2,
+  },
+  aoStatusBtn: {
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+  },
+  aoStatusBtnAccent: {
+    backgroundColor: COLORS.accent,
+    borderColor: COLORS.accent,
+  },
+  aoStatusBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  voiceSection: {
+    marginBottom: 12,
+  },
+  voiceSectionTitle: {
+    color: '#C4B5FD',
+    fontSize: 11.5,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+    marginBottom: 6,
+  },
+  hdBadge: {
+    backgroundColor: 'rgba(34, 197, 94, 0.2)',
+    borderWidth: 1,
+    borderColor: COLORS.success,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 5,
+  },
+  hdBadgeText: {
+    color: '#86EFAC',
+    fontSize: 10,
+    fontWeight: '900',
   },
   epDrawerItemText: {
     color: COLORS.textPrimary,
