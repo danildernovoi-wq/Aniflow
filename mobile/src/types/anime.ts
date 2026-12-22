@@ -34,6 +34,7 @@ export type StreamKind = 'mp4' | 'hls' | 'youtube' | 'embed';
 
 export interface VideoStreamVariant {
   quality: string;
+  height?: number;
   url: string;
   type?: StreamKind;
   headers?: Record<string, string>;
@@ -99,6 +100,49 @@ export interface ServerConfig {
   serverUrl: string;
   apiToken: string;
   openSubtitlesApiKey?: string;
+  aiTranslateApiKey?: string;
+  animeonAccessToken?: string;
+  animeonLoggedIn?: boolean;
+  animeonUserLabel?: string;
+}
+
+export interface AnimeOnAudioTrack {
+  index: number;
+  name: string;
+  lang?: string;
+  translation?: string;
+  isDefault?: boolean;
+}
+
+export interface AnimeOnResolved {
+  hlsUrl: string;
+  audioTracks: AnimeOnAudioTrack[];
+  defaultAudioIndex: number;
+  exp: number;
+  durationSec: number;
+}
+
+export interface RuVoiceOption {
+  id: string;
+  studio: string;
+  rawDubbing: string;
+  player: string;
+  embedUrl: string;
+  isDub: boolean;
+  priorityScore: number;
+  directVariants?: VideoStreamVariant[];
+}
+
+export interface FranchiseNode {
+  malId: string;
+  titleRu: string;
+  posterUrl: string;
+  year: number | null;
+  kind: string;
+  score: number;
+  episodesTotal: number;
+  status: string;
+  dateTs: number;
 }
 
 export interface ExternalSourceMapping {

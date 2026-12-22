@@ -28,6 +28,7 @@ import {
   loadCustomEpisodeLinks,
   loadFavorites,
   loadServerConfig,
+  loadUserRatings,
   loadWatchedIds,
   loadWatchHistory,
   removeWatchHistoryEntry,
@@ -37,6 +38,7 @@ import {
   saveCustomEpisodeLinksBatch,
   saveFavorites,
   saveServerConfig,
+  saveUserRating,
   saveWatchedIds,
   saveWatchProgressEntry,
 } from './src/storage/appStorage';
@@ -112,6 +114,7 @@ export default function App() {
 
   const [favorites, setFavorites] = useState<AnimeItem[]>([]);
   const [watchedIds, setWatchedIds] = useState<string[]>([]);
+  const [userRatings, setUserRatings] = useState<Record<string, number>>({});
   const [watchHistory, setWatchHistory] = useState<Record<string, WatchProgress>>({});
   const [customLinks, setCustomLinks] = useState<Record<string, EpisodeSource>>({});
 
@@ -163,15 +166,17 @@ export default function App() {
 
   useEffect(() => {
     async function bootstrap() {
-      const [cfg, favs, hist, links, coverMode, savedCovers, watched] = await Promise.all([
-        loadServerConfig(),
-        loadFavorites(),
-        loadWatchHistory(),
-        loadCustomEpisodeLinks(),
-        loadCoverQualityMode(),
-        loadCustomCovers(),
-        loadWatchedIds(),
-      ]);
+      const [cfg, favs, hist, links, coverMode, savedCovers, watched, ratings] =
+        await Promise.all([
+          loadServerConfig(),
+          loadFavorites(),
+          loadWatchHistory(),
+          loadCustomEpisodeLinks(),
+          loadCoverQualityMode(),
+          loadCustomCovers(),
+          loadWatchedIds(),
+          loadUserRatings(),
+        ]);
       setServerConfig(cfg);
       setFavorites(favs);
       setWatchHistory(hist);
@@ -179,6 +184,7 @@ export default function App() {
       setCoverQualityMode(coverMode);
       setCustomCovers(savedCovers);
       setWatchedIds(watched);
+      setUserRatings(ratings);
       if (cfg.serverUrl) {
         refreshServerHealth(cfg);
       }
@@ -336,6 +342,44 @@ export default function App() {
     setCustomLinks(updated);
   }, []);
 
+  const handleRateAnime = useCallback(
+    async (
+      malId: string,
+      rating: number | null,
+      _meta?: Partial<WatchProgress> | AnimeItem
+    ) => {
+      const updated = await saveUserRating(malId, rating);
+      setUserRatings(updated);
+    },
+    []
+  );
+
+  const handleSelectRelatedAnime = useCallback(
+    async (malId: string, fallback?: Partial<AnimeItem>) => {
+      const full = await fetchAnimeByMalId(malId);
+      const nextAnime: AnimeItem = full || {
+        id: malId,
+        malId,
+        titleRu: fallback?.titleRu || `Anime #${malId}`,
+        titleEn: fallback?.titleEn || '',
+        titleJp: fallback?.titleJp || '',
+        titleRomaji: fallback?.titleRomaji || '',
+        posterUrl: fallback?.posterUrl || '',
+        score: fallback?.score || 0,
+        year: fallback?.year ?? null,
+        kind: fallback?.kind || 'tv',
+        status: fallback?.status || 'released',
+        episodesTotal: fallback?.episodesTotal || 12,
+        episodesAired: fallback?.episodesAired || fallback?.episodesTotal || 12,
+        descriptionRu: fallback?.descriptionRu || '',
+        genres: fallback?.genres || [],
+      };
+      setSelectedAnime(nextAnime);
+      setDetailVisible(true);
+    },
+    []
+  );
+
   const handleSaveAndTestServer = useCallback(
     async (nextConfig: ServerConfig) => {
       const clean: ServerConfig = {
@@ -343,6 +387,10 @@ export default function App() {
         serverUrl: nextConfig.serverUrl.trim().replace(/\/+$/, ''),
         apiToken: nextConfig.apiToken.trim(),
         openSubtitlesApiKey: (nextConfig.openSubtitlesApiKey || '').trim(),
+        aiTranslateApiKey: (nextConfig.aiTranslateApiKey || '').trim(),
+        animeonAccessToken: (nextConfig.animeonAccessToken || '').trim(),
+        animeonLoggedIn: Boolean(nextConfig.animeonLoggedIn),
+        animeonUserLabel: String(nextConfig.animeonUserLabel || ''),
       };
       setServerConfig(clean);
       await saveServerConfig(clean);
@@ -458,6 +506,7 @@ export default function App() {
             favorites={favorites}
             watchedIds={watchedIdSet}
             watchHistory={watchHistory}
+            userRatings={userRatings}
             coverQualityMode={coverQualityMode}
             customCovers={customCovers}
             onSelectAnime={(anime) => {
@@ -469,6 +518,7 @@ export default function App() {
             onRemoveHistoryEntry={handleRemoveHistoryEntry}
             onRemoveFavorite={handleToggleFavorite}
             onToggleWatched={(malId) => handleToggleWatchedByMalId(malId)}
+            onRateAnime={handleRateAnime}
           />
         )}
 
@@ -527,6 +577,7 @@ export default function App() {
         anime={selectedAnime}
         isFavorite={selectedAnime ? favoriteIds.has(selectedAnime.malId) : false}
         isWatched={selectedAnime ? watchedIdSet.has(selectedAnime.malId) : false}
+        userRating={selectedAnime ? userRatings[selectedAnime.malId] : undefined}
         serverConfig={serverConfig}
         savedProgress={selectedAnime ? watchHistory[selectedAnime.malId] : undefined}
         customLinks={customLinks}
@@ -535,6 +586,8 @@ export default function App() {
         onClose={() => setDetailVisible(false)}
         onToggleFavorite={handleToggleFavorite}
         onToggleWatched={(anime) => handleToggleWatchedByMalId(anime.malId, anime)}
+        onRateAnime={(anime, rating) => handleRateAnime(anime.malId, rating, anime)}
+        onSelectRelatedAnime={handleSelectRelatedAnime}
         onPlayEpisode={handleOpenEpisode}
         onSelectCustomCover={handleSelectCustomCover}
         onBatchImportSeason={handleBatchImportSeason}
@@ -551,6 +604,9 @@ export default function App() {
         savedProgress={playingAnime ? watchHistory[playingAnime.malId] : undefined}
         streamHeaders={memoizedStreamHeaders}
         openSubtitlesApiKey={serverConfig.openSubtitlesApiKey || ''}
+        aiTranslateApiKey={serverConfig.aiTranslateApiKey || ''}
+        animeonAccessToken={serverConfig.animeonAccessToken || ''}
+        animeonLoggedIn={Boolean(serverConfig.animeonLoggedIn)}
         serverUrl={serverConfig.serverUrl || ''}
         onClose={() => setPlayerVisible(false)}
         onChangeEpisode={handleChangeEpisodeInsidePlayer}

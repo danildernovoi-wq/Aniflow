@@ -516,7 +516,8 @@ async function handleProxyRequest(req, res, parsedUrl, serverBaseUrl) {
     res.off('close', onClientClose);
     let sourceLines = text.split(/\r?\n/);
 
-    if (qualityParam === '1080p' && /#EXT-X-STREAM-INF/i.test(text)) {
+    const qualityNum = parseInt(qualityParam.replace(/[^0-9]/g, ''), 10) || 0;
+    if (qualityNum > 0 && /#EXT-X-STREAM-INF/i.test(text)) {
       const headerLines = [];
       const variants = [];
       for (let i = 0; i < sourceLines.length; i++) {
@@ -550,14 +551,17 @@ async function handleProxyRequest(req, res, parsedUrl, serverBaseUrl) {
         }
       }
       if (variants.length > 1) {
-        variants.sort((a, b) => {
-          const aIs1080 = a.height >= 1000 ? 1 : 0;
-          const bIs1080 = b.height >= 1000 ? 1 : 0;
-          if (aIs1080 !== bIs1080) return bIs1080 - aIs1080;
-          if (b.height !== a.height) return b.height - a.height;
-          return b.bandwidth - a.bandwidth;
-        });
-        sourceLines = [...headerLines, variants[0].infLine, variants[0].uriLine];
+        const exact = variants.filter((v) => v.height === qualityNum);
+        const leq = variants
+          .filter((v) => v.height > 0 && v.height <= qualityNum)
+          .sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth);
+        const chosen =
+          exact[0] ||
+          leq[0] ||
+          [...variants].sort((a, b) => a.height - b.height || b.bandwidth - a.bandwidth)[0];
+        if (chosen) {
+          sourceLines = [...headerLines, chosen.infLine, chosen.uriLine];
+        }
       }
     }
 
@@ -1235,6 +1239,81 @@ async function translateLinesNode(lines) {
   return [...left, ...right];
 }
 
+async function translateLinesWithLlmNode(lines, context, aiApiKey) {
+  const key = String(aiApiKey || process.env.GEMINI_API_KEY || process.env.GROQ_API_KEY || '').trim();
+  if (!key) return null;
+
+  const systemPrompt =
+    'Ты литературный переводчик аниме-субтитров на живой русский язык. Учитывай пол персонажей по контексту (правильные окончания глаголов и прилагательных: -л/-ла, рад/рада), естественные местоимения (ты/вы) и разговорную речь без кальки с английского. Верни СТРОГО JSON массив строк точно такой же длины, без markdown-блоков и без лишнего текста.';
+  const ctxParts = [];
+  if (context && context.animeTitle) ctxParts.push(`Аниме: ${context.animeTitle}`);
+  if (context && context.descriptionRu) ctxParts.push(`Описание (для пола героев): ${String(context.descriptionRu).slice(0, 350)}`);
+  const userPrompt = `${ctxParts.length ? ctxParts.join('\n') + '\n' : ''}Переведи JSON массив из ${lines.length} реплик:\n${JSON.stringify(lines)}`;
+
+  const parseJsonArray = (rawText) => {
+    const cleaned = String(rawText || '')
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    const start = cleaned.indexOf('[');
+    const end = cleaned.lastIndexOf(']');
+    if (start === -1 || end === -1) return null;
+    const arr = JSON.parse(cleaned.slice(start, end + 1));
+    if (Array.isArray(arr) && arr.length === lines.length) {
+      return arr.map((s) => String(s || '').trim());
+    }
+    return null;
+  };
+
+  try {
+    if (key.startsWith('AIza')) {
+      const gRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+            generationConfig: { temperature: 0.25, responseMimeType: 'application/json' },
+          }),
+          signal: AbortSignal.timeout(15000),
+        }
+      );
+      if (!gRes.ok) return null;
+      const gJson = await gRes.json();
+      const text = gJson?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      return parseJsonArray(text);
+    }
+
+    if (key.startsWith('gsk_')) {
+      const grRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+        },
+        body: JSON.stringify({
+          model: 'llama-3.3-70b-versatile',
+          temperature: 0.25,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!grRes.ok) return null;
+      const grJson = await grRes.json();
+      const text = grJson?.choices?.[0]?.message?.content || '';
+      return parseJsonArray(text);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 async function handleSubtitleTranslate(req, res) {
   const chunks = [];
   for await (const chunk of req) {
@@ -1253,8 +1332,563 @@ async function handleSubtitleTranslate(req, res) {
     sendJson(res, 200, { translated: [] });
     return;
   }
+  const context = payload.context && typeof payload.context === 'object' ? payload.context : null;
+  const aiApiKey = payload.aiApiKey || (context && context.aiApiKey) || '';
+  const llmOut = await translateLinesWithLlmNode(lines, context, aiApiKey);
+  if (llmOut) {
+    sendJson(res, 200, { translated: llmOut, engine: 'llm' });
+    return;
+  }
   const translated = await translateLinesNode(lines);
-  sendJson(res, 200, { translated });
+  sendJson(res, 200, { translated, engine: 'nmt' });
+}
+
+const yaniIdCacheNode = new Map();
+
+function classifyAndScoreRuStudioNode(rawDubbing) {
+  const raw = String(rawDubbing || '').trim();
+  const studio = raw.replace(/^(?:Озвучка|Дубляж)\s+/i, '').trim() || raw || 'RU Озвучка';
+  const isExplicitDub = /дубляж|dubbing/i.test(raw);
+  const isKnownDubStudio =
+    /studioband|студийная\s*банда|flarrow|crunchyroll|реанимедиа|reanimedia|мосфильм|невафильм|пифагор|red\s*head\s*sound|\brhs\b|force\s*media|дубляжная|\bdeep\b|рудуб|rudub|кириллица|искусство\s*дубляжа|св-дубль|арк-тв|hdrezka/i.test(
+      raw
+    );
+  const isDub = isExplicitDub || isKnownDubStudio;
+
+  let score = 100;
+  if (isDub) {
+    if (/дубляж/i.test(raw)) score = 1200;
+    else if (/studioband|студийная\s*банда/i.test(raw)) score = 1180;
+    else if (/flarrow|реанимедиа|reanimedia/i.test(raw)) score = 1150;
+    else if (/crunchyroll/i.test(raw)) score = 1130;
+    else if (/red\s*head\s*sound|\brhs\b|мосфильм|невафильм|пифагор/i.test(raw)) score = 1110;
+    else if (/дубляжная|force\s*media|\bdeep\b|hdrezka/i.test(raw)) score = 1080;
+    else score = 1020;
+  } else {
+    const multiVoiceRanking = [
+      [/anilibria|анилибрия/i, 850],
+      [/dream\s*cast/i, 820],
+      [/\bjam\b/i, 790],
+      [/tvshows/i, 760],
+      [/amber/i, 730],
+      [/anidub/i, 700],
+      [/shiza/i, 670],
+      [/onwave/i, 640],
+      [/animedia/i, 610],
+      [/anibaza/i, 580],
+      [/animevost/i, 550],
+      [/anistar/i, 520],
+      [/youkai/i, 500],
+      [/amazing\s*dubbing/i, 490],
+      [/dubclub/i, 480],
+    ];
+    for (const [re, s] of multiVoiceRanking) {
+      if (re.test(raw)) {
+        score = s;
+        break;
+      }
+    }
+  }
+  return { studio, isDub, priorityScore: score };
+}
+
+function decodeKodikSrcNode(enc) {
+  const raw = String(enc || '').trim();
+  if (!raw) return '';
+  if (/^(https?:)?\/\//i.test(raw) && raw.includes('.m3u8')) {
+    return raw.startsWith('//') ? `https:${raw}` : raw;
+  }
+  const tryShift = (shift) => {
+    const rot = raw.replace(/[a-zA-Z]/g, (c) => {
+      const base = c <= 'Z' ? 65 : 97;
+      return String.fromCharCode(((c.charCodeAt(0) - base + shift) % 26) + base);
+    });
+    const pad = rot + '='.repeat((4 - (rot.length % 4)) % 4);
+    return Buffer.from(pad, 'base64').toString('utf8');
+  };
+  const first = tryShift(18);
+  if (first.includes('//') && (first.includes('.m3u8') || first.includes('kodik') || first.includes('cdn'))) {
+    return first.startsWith('//') ? `https:${first}` : first;
+  }
+  for (let shift = 1; shift < 26; shift++) {
+    if (shift === 18) continue;
+    const dec = tryShift(shift);
+    if (dec.includes('//') && (dec.includes('.m3u8') || dec.includes('kodik') || dec.includes('cdn'))) {
+      return dec.startsWith('//') ? `https:${dec}` : dec;
+    }
+  }
+  return '';
+}
+
+const animeOnCacheNode = new Map();
+const ANIMEON_CACHE_TTL_MS = 10 * 60 * 1000;
+
+async function fetchAnimeOnInfoNode(malId) {
+  const key = String(malId || '').trim();
+  if (!key) return null;
+  const cached = animeOnCacheNode.get(key);
+  if (cached && Date.now() - cached.ts < ANIMEON_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  try {
+    const res = await fetch(`https://animeon.cc/api/anime/${encodeURIComponent(key)}`, {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    animeOnCacheNode.set(key, { ts: Date.now(), data });
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeFranchiseNodesNode(rawNodes) {
+  if (!Array.isArray(rawNodes)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const n of rawNodes) {
+    if (!n || n.id === undefined || n.id === null) continue;
+    const id = String(n.id);
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    let posterUrl = '';
+    if (typeof n.poster_url === 'string' && n.poster_url) {
+      posterUrl = n.poster_url.startsWith('/') ? `https://animeon.cc${n.poster_url}` : n.poster_url;
+    } else if (typeof n.image_url === 'string' && n.image_url) {
+      posterUrl = n.image_url.startsWith('//') ? `https:${n.image_url}` : n.image_url;
+    }
+    out.push({
+      malId: id,
+      titleRu: String(n.name || n.title || `Anime #${id}`).trim(),
+      posterUrl,
+      year: n.year ? Number(n.year) : null,
+      kind: String(n.kind || 'TV Сериал'),
+      score: Number(n.score || 0),
+      episodesTotal: Number(n.episodes_total || n.episodes_aired || 0),
+      status: String(n.status || 'released'),
+      dateTs: Number(n.date || 0),
+    });
+  }
+  return out.sort((a, b) => {
+    const ya = a.year || 9999;
+    const yb = b.year || 9999;
+    if (ya !== yb) return ya - yb;
+    return (a.dateTs || 0) - (b.dateTs || 0);
+  });
+}
+
+async function handleAnimeOnInfo(res, parsedUrl) {
+  const malId = (parsedUrl.searchParams.get('malId') || '').trim();
+  const episode = Math.max(1, Number(parsedUrl.searchParams.get('episode') || 1));
+  if (!malId) {
+    sendJson(res, 200, { franchiseNodes: [], hasSelfHosted: false, animeUrl: '', subEmbeds: [] });
+    return;
+  }
+
+  const info = await fetchAnimeOnInfoNode(malId);
+  let franchiseNodes = normalizeFranchiseNodesNode(info?.franchise?.nodes || []);
+
+  if (franchiseNodes.length === 0) {
+    try {
+      const shRes = await fetch(
+        `https://shikimori.one/api/animes/${encodeURIComponent(malId)}/franchise`,
+        {
+          headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' },
+          signal: AbortSignal.timeout(7000),
+        }
+      );
+      if (shRes.ok) {
+        const sh = await shRes.json();
+        franchiseNodes = normalizeFranchiseNodesNode(sh?.nodes || []);
+      }
+    } catch {
+      // Ignore Shikimori fallback error
+    }
+  }
+
+  const subEmbeds = [];
+  if (info?.translations && typeof info.translations === 'object') {
+    for (const [trName, trData] of Object.entries(info.translations)) {
+      if (!/subtitle|субтитр|\bsub\b/i.test(trName)) continue;
+      const epLink = trData?.episodes?.[String(episode)]?.link;
+      if (typeof epLink === 'string' && epLink) {
+        subEmbeds.push({
+          id: `animeon-sub-${trName.replace(/\s+/g, '-')}-${episode}`,
+          player: 'AnimeOn / Kodik',
+          dubbing: trName.replace(/_Subtitles$/i, ' (Sub)'),
+          embedUrl: epLink.startsWith('//') ? `https:${epLink}` : epLink,
+        });
+      }
+    }
+  }
+  if (
+    info?.alloha_iframe &&
+    Array.isArray(info?.alloha_translations) &&
+    info.alloha_translations.some((t) => /субтитр/i.test(String(t)))
+  ) {
+    subEmbeds.push({
+      id: `animeon-alloha-sub-${malId}`,
+      player: 'AnimeOn / Alloha',
+      dubbing: 'Субтитры (Alloha)',
+      embedUrl: info.alloha_iframe,
+    });
+  }
+
+  sendJson(res, 200, {
+    franchiseNodes,
+    hasSelfHosted: Boolean(info?.has_self_hosted),
+    animeUrl: info?.anime_url || '',
+    subEmbeds,
+  });
+}
+
+async function fetchAnilibriaEpisodeOptionNode({ episode, titleRu, titleEn, titleRomaji }) {
+  const queries = [titleRu, titleEn, titleRomaji].filter((q, i, a) => q && a.indexOf(q) === i);
+  for (const q of queries) {
+    try {
+      const sRes = await fetch(
+        `https://api.anilibria.app/api/v1/app/search/releases?query=${encodeURIComponent(q)}`,
+        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(6000) }
+      );
+      if (!sRes.ok) continue;
+      const list = await sRes.json();
+      if (!Array.isArray(list) || !list.length || !list[0]?.id) continue;
+      const relId = list[0].id;
+      const dRes = await fetch(
+        `https://api.anilibria.app/api/v1/anime/releases/${encodeURIComponent(String(relId))}`,
+        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(6000) }
+      );
+      if (!dRes.ok) continue;
+      const detail = await dRes.json();
+      const ep = (Array.isArray(detail?.episodes) ? detail.episodes : []).find(
+        (e) => Number(e?.ordinal) === episode
+      );
+      if (!ep) continue;
+      const directVariants = [];
+      if (ep.hls_1080) {
+        directVariants.push({ quality: '1080p', height: 1080, url: ep.hls_1080, type: 'hls' });
+      }
+      if (ep.hls_720) {
+        directVariants.push({ quality: '720p', height: 720, url: ep.hls_720, type: 'hls' });
+      }
+      if (ep.hls_480) {
+        directVariants.push({ quality: '480p', height: 480, url: ep.hls_480, type: 'hls' });
+      }
+      if (directVariants.length > 0) {
+        const cls = classifyAndScoreRuStudioNode('Озвучка AniLibria');
+        return [
+          {
+            id: `anilibria-${relId}-${episode}`,
+            studio: cls.studio,
+            rawDubbing: 'Озвучка AniLibria',
+            player: directVariants.some((v) => v.height === 1080)
+              ? 'AniLibria 1080p HLS'
+              : 'AniLibria HLS',
+            embedUrl: `direct:${directVariants[0].url}`,
+            directVariants,
+            isDub: false,
+            priorityScore: cls.priorityScore,
+          },
+        ];
+      }
+    } catch {
+      // Ignore fallback error
+    }
+  }
+  return [];
+}
+
+async function handleRuVoiceList(res, parsedUrl) {
+  const malId = (parsedUrl.searchParams.get('malId') || '').trim();
+  const episode = Math.max(1, Number(parsedUrl.searchParams.get('episode') || 1));
+  const titleRu = (parsedUrl.searchParams.get('titleRu') || '').trim();
+  const titleEn = (parsedUrl.searchParams.get('titleEn') || '').trim();
+  const titleRomaji = (parsedUrl.searchParams.get('titleRomaji') || '').trim();
+
+  const fetchYaniKodik = async () => {
+    let yaniId = malId && yaniIdCacheNode.has(malId) ? yaniIdCacheNode.get(malId) : '';
+    if (!yaniId) {
+      const queries = [titleRu, titleEn, titleRomaji].filter((q, i, a) => q && a.indexOf(q) === i);
+      for (const q of queries) {
+        try {
+          const sRes = await fetch(`https://api.yani.tv/search?q=${encodeURIComponent(q)}`, {
+            headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' },
+            signal: AbortSignal.timeout(6000),
+          });
+          if (!sRes.ok) continue;
+          const sJson = await sRes.json();
+          const list = Array.isArray(sJson?.response) ? sJson.response : [];
+          if (!list.length) continue;
+          const matched =
+            (malId && list.find((it) => String(it?.remote_ids?.myanimelist_id || '') === malId)) ||
+            list[0];
+          if (matched?.anime_id) {
+            yaniId = String(matched.anime_id);
+            if (malId) yaniIdCacheNode.set(malId, yaniId);
+            break;
+          }
+        } catch {}
+      }
+    }
+    if (!yaniId) return [];
+    try {
+      const vRes = await fetch(
+        `https://api.yani.tv/anime/${encodeURIComponent(yaniId)}/videos`,
+        {
+          headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' },
+          signal: AbortSignal.timeout(7000),
+        }
+      );
+      if (!vRes.ok) return [];
+      const vJson = await vRes.json();
+      const videos = Array.isArray(vJson?.response) ? vJson.response : [];
+      const out = [];
+      for (const v of videos) {
+        if (!v || String(v.number) !== String(episode)) continue;
+        const playerName = String(v.data?.player || '');
+        const rawDub = String(v.data?.dubbing || '').trim();
+        if (!/kodik/i.test(playerName)) continue;
+        if (!rawDub || /субтитр|\bsub\b|\bsubs\b/i.test(rawDub)) continue;
+        if (typeof v.iframe_url !== 'string' || !v.iframe_url) continue;
+        const cls = classifyAndScoreRuStudioNode(rawDub);
+        out.push({
+          id: `kodik-${v.video_id || cls.studio.toLowerCase()}`,
+          studio: cls.studio,
+          rawDubbing: rawDub,
+          player: playerName,
+          embedUrl: v.iframe_url.startsWith('//') ? `https:${v.iframe_url}` : v.iframe_url,
+          isDub: cls.isDub,
+          priorityScore: cls.priorityScore,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  };
+
+  // Run AniLibria (1080p!), AnimeOn (exact malId), and YummyAnime in parallel!
+  const [alOpts, aoInfo, yaniOpts] = await Promise.all([
+    fetchAnilibriaEpisodeOptionNode({ episode, titleRu, titleEn, titleRomaji }),
+    fetchAnimeOnInfoNode(malId),
+    fetchYaniKodik(),
+  ]);
+
+  const byStudio = new Map();
+  const upsert = (opt) => {
+    const k = opt.studio.toLowerCase().replace(/\s+/g, '');
+    const existing = byStudio.get(k);
+    if (!existing) {
+      byStudio.set(k, opt);
+      return;
+    }
+    // Prefer entry with direct 1080p variants (AniLibria) over 720p Kodik!
+    if (
+      Array.isArray(opt.directVariants) &&
+      opt.directVariants.length > 0 &&
+      !(Array.isArray(existing.directVariants) && existing.directVariants.length > 0)
+    ) {
+      byStudio.set(k, opt);
+    }
+  };
+
+  for (const opt of alOpts) upsert(opt);
+
+  if (aoInfo?.translations && typeof aoInfo.translations === 'object') {
+    for (const [trName, trData] of Object.entries(aoInfo.translations)) {
+      if (/subtitle|субтитр|\bsub\b|\bsubs\b/i.test(trName)) continue;
+      const epLink = trData?.episodes?.[String(episode)]?.link;
+      if (typeof epLink !== 'string' || !epLink) continue;
+      const cleanName = trName.replace(/_TV$/i, '').trim();
+      const cls = classifyAndScoreRuStudioNode(cleanName);
+      upsert({
+        id: `ao-${malId}-${cleanName.toLowerCase().replace(/\s+/g, '-')}-${episode}`,
+        studio: cls.studio,
+        rawDubbing: cleanName,
+        player: aoInfo.has_self_hosted ? 'AnimeOn / Kodik' : 'Kodik',
+        embedUrl: epLink.startsWith('//') ? `https:${epLink}` : epLink,
+        isDub: cls.isDub,
+        priorityScore: cls.priorityScore,
+      });
+    }
+  }
+
+  for (const opt of yaniOpts) upsert(opt);
+
+  const options = Array.from(byStudio.values()).sort((a, b) => {
+    if (a.isDub !== b.isDub) return a.isDub ? -1 : 1;
+    if (b.priorityScore !== a.priorityScore) return b.priorityScore - a.priorityScore;
+    return a.studio.localeCompare(b.studio, 'ru');
+  });
+
+  sendJson(res, 200, { options });
+}
+
+async function handleRuVoiceStream(res, parsedUrl) {
+  let embedUrl = (parsedUrl.searchParams.get('embedUrl') || '').trim();
+  const malId = (parsedUrl.searchParams.get('malId') || '').trim();
+  const episode = Number(parsedUrl.searchParams.get('episode') || 0);
+  const translation = (parsedUrl.searchParams.get('translation') || '').trim();
+  const animeonToken = (parsedUrl.searchParams.get('animeonToken') || '').trim();
+
+  if (!embedUrl) {
+    sendJson(res, 400, { error: 'Missing embedUrl' });
+    return;
+  }
+  if (embedUrl.startsWith('direct:')) {
+    const directUrl = embedUrl.slice('direct:'.length);
+    const height = /1080/i.test(directUrl) ? 1080 : /480/i.test(directUrl) ? 480 : 720;
+    const quality = `${height}p`;
+    sendJson(res, 200, {
+      url: directUrl,
+      quality,
+      variants: [{ quality, height, url: directUrl, type: 'hls' }],
+    });
+    return;
+  }
+  if (embedUrl.startsWith('//')) embedUrl = `https:${embedUrl}`;
+  if (!/^https?:\/\//i.test(embedUrl)) {
+    sendJson(res, 400, { error: 'Invalid embedUrl' });
+    return;
+  }
+
+  const ua =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36';
+
+  // Optional authorized AnimeOn 2.0 1080p resolver (only if user provided their own account token)
+  if (animeonToken && malId && episode > 0 && translation) {
+    try {
+      const aoRes = await fetch('https://animeon.cc/api/stream/resolve', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${animeonToken}`,
+          Origin: 'https://animeon.cc',
+          Referer: `https://animeon.cc/anime/${encodeURIComponent(malId)}`,
+          'User-Agent': ua,
+        },
+        body: JSON.stringify({
+          link: embedUrl,
+          fresh: false,
+          anime_id: malId,
+          episode,
+          translation,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (aoRes.ok) {
+        const aoJson = await aoRes.json();
+        const rawUrl = aoJson?.hls_url || aoJson?.file_url || '';
+        if (rawUrl && typeof rawUrl === 'string') {
+          const qNum = parseInt(String(aoJson?.quality || '1080'), 10) || 1080;
+          const variants = [];
+          if (Array.isArray(aoJson?.available_qualities) && aoJson.available_qualities.length > 0 && aoJson?.hls_url) {
+            variants.push({ quality: `${qNum}p`, height: qNum, url: aoJson.hls_url, type: 'hls' });
+          } else {
+            variants.push({ quality: `${qNum}p`, height: qNum, url: rawUrl, type: 'hls' });
+          }
+          sendJson(res, 200, {
+            url: variants[0].url,
+            quality: variants[0].quality,
+            variants,
+          });
+          return;
+        }
+      }
+    } catch {
+      // Fall back cleanly to Kodik /ftor
+    }
+  }
+
+  const htmlRes = await fetch(embedUrl, {
+    headers: { Referer: 'https://old.yummyani.me/', 'User-Agent': ua },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!htmlRes.ok) {
+    sendJson(res, 502, { error: `Kodik embed HTTP ${htmlRes.status}` });
+    return;
+  }
+  const html = await htmlRes.text();
+  const upMatch = html.match(/urlParams\s*=\s*'([^']+)'/);
+  const typeMatch = html.match(/vInfo\.type\s*=\s*'([^']+)'/);
+  const hashMatch = html.match(/vInfo\.hash\s*=\s*'([^']+)'/);
+  const idMatch = html.match(/vInfo\.id\s*=\s*'([^']+)'/);
+  if (!upMatch || !typeMatch || !hashMatch || !idMatch) {
+    sendJson(res, 404, { error: 'Kodik player metadata not found' });
+    return;
+  }
+
+  const up = JSON.parse(upMatch[1]);
+  const embedOrigin = new URL(embedUrl).origin;
+  let refVal = String(up.ref || '');
+  try {
+    refVal = decodeURIComponent(refVal);
+  } catch {}
+
+  const body = new URLSearchParams({
+    d: String(up.d || ''),
+    d_sign: String(up.d_sign || ''),
+    pd: String(up.pd || ''),
+    pd_sign: String(up.pd_sign || ''),
+    ref: refVal,
+    ref_sign: String(up.ref_sign || ''),
+    bad_user: 'false',
+    cdn_is_working: 'true',
+    type: typeMatch[1],
+    hash: hashMatch[1],
+    id: idMatch[1],
+    info: '{}',
+  });
+
+  const ftorRes = await fetch(`${embedOrigin}/ftor`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      Referer: embedUrl,
+      Origin: embedOrigin,
+      'User-Agent': ua,
+      'X-Requested-With': 'XMLHttpRequest',
+    },
+    body: body.toString(),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!ftorRes.ok) {
+    sendJson(res, 502, { error: `Kodik /ftor HTTP ${ftorRes.status}` });
+    return;
+  }
+  const ftor = await ftorRes.json();
+  const links = ftor?.links || {};
+  const variants = [];
+  for (const qKey of ['1080', '720', '480', '360', '240', '144']) {
+    const enc = links?.[qKey]?.[0]?.src;
+    if (typeof enc === 'string' && enc.trim()) {
+      const decoded = decodeKodikSrcNode(enc.trim());
+      if (decoded) {
+        variants.push({
+          quality: `${qKey}p`,
+          height: Number(qKey),
+          url: decoded,
+          type: 'hls',
+        });
+      }
+    }
+  }
+  if (variants.length > 0) {
+    sendJson(res, 200, {
+      url: variants[0].url,
+      quality: variants[0].quality,
+      variants,
+    });
+    return;
+  }
+  sendJson(res, 404, { error: 'No playable HLS stream found in Kodik response' });
 }
 
 async function handleYummyAnimeResolve(res, parsedUrl) {
@@ -1413,6 +2047,35 @@ const server = http.createServer(async (req, res) => {
       await handleYummyAnimeResolve(res, parsedUrl);
     } catch {
       if (!res.headersSent) sendJson(res, 200, { players: [] });
+    }
+    return;
+  }
+
+  if (pathname === '/api/animeon/info') {
+    try {
+      await handleAnimeOnInfo(res, parsedUrl);
+    } catch {
+      if (!res.headersSent) {
+        sendJson(res, 200, { franchiseNodes: [], hasSelfHosted: false, animeUrl: '', subEmbeds: [] });
+      }
+    }
+    return;
+  }
+
+  if (pathname === '/api/ru-voice/list') {
+    try {
+      await handleRuVoiceList(res, parsedUrl);
+    } catch {
+      if (!res.headersSent) sendJson(res, 200, { options: [] });
+    }
+    return;
+  }
+
+  if (pathname === '/api/ru-voice/stream') {
+    try {
+      await handleRuVoiceStream(res, parsedUrl);
+    } catch (err) {
+      if (!res.headersSent) sendJson(res, 502, { error: err.message || 'RU voice resolve error' });
     }
     return;
   }

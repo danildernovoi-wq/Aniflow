@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -9,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import { ServerHealthResult } from '../api/sourceClient';
+import { AnimeOnLoginModal } from '../components/AnimeOnSession';
 import { COLORS } from '../theme/colors';
 import { ServerConfig } from '../types/anime';
 
@@ -31,6 +33,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [openSubtitlesApiKey, setOpenSubtitlesApiKey] = useState<string>(
     config.openSubtitlesApiKey || ''
   );
+  const [aiTranslateApiKey, setAiTranslateApiKey] = useState<string>(
+    config.aiTranslateApiKey || ''
+  );
+  const [animeonAccessToken, setAnimeonAccessToken] = useState<string>(
+    config.animeonAccessToken || ''
+  );
+  const [aoLoginOpen, setAoLoginOpen] = useState<boolean>(false);
   const [showGuide, setShowGuide] = useState<boolean>(false);
   const [savedNotice, setSavedNotice] = useState<string>('');
 
@@ -39,6 +48,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setServerUrl(config.serverUrl);
     setApiToken(config.apiToken);
     setOpenSubtitlesApiKey(config.openSubtitlesApiKey || '');
+    setAiTranslateApiKey(config.aiTranslateApiKey || '');
+    setAnimeonAccessToken(config.animeonAccessToken || '');
   }, [config]);
 
   const handleSaveAll = (overrideUrl?: string, overrideMode?: 'server' | 'manifest') => {
@@ -51,18 +62,100 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       serverUrl: nextUrl,
       apiToken,
       openSubtitlesApiKey,
+      aiTranslateApiKey,
+      animeonAccessToken,
+      animeonLoggedIn: Boolean(config.animeonLoggedIn),
+      animeonUserLabel: config.animeonUserLabel || '',
     });
     setSavedNotice('Настройки сохранены на устройстве.');
     setTimeout(() => setSavedNotice(''), 3000);
   };
 
+  const handleAoLoggedIn = (label: string) => {
+    setAoLoginOpen(false);
+    onSaveAndTest({
+      mode,
+      serverUrl,
+      apiToken,
+      openSubtitlesApiKey,
+      aiTranslateApiKey,
+      animeonAccessToken,
+      animeonLoggedIn: true,
+      animeonUserLabel: label,
+    });
+    setSavedNotice('Вход в AnimeOn 2.0 сохранён на телефоне.');
+    setTimeout(() => setSavedNotice(''), 3500);
+  };
+
+  const handleAoLogout = () => {
+    onSaveAndTest({
+      mode,
+      serverUrl,
+      apiToken,
+      openSubtitlesApiKey,
+      aiTranslateApiKey,
+      animeonAccessToken,
+      animeonLoggedIn: false,
+      animeonUserLabel: '',
+    });
+    setSavedNotice('Сессия AnimeOn отключена.');
+    setTimeout(() => setSavedNotice(''), 3000);
+  };
+
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+      {/* AnimeOn 2.0 In-App Session Card */}
+      <View style={styles.card}>
+        <Text style={styles.cardTitle}>AnimeOn 2.0 (1080p, наш плеер)</Text>
+        {Platform.OS === 'web' ? (
+          <Text style={styles.cardSubtitle}>
+            Вход в AnimeOn 2.0 работает только в APK на телефоне (сайт запрещает встраивание в браузере ПК).
+          </Text>
+        ) : (
+          <>
+            <Text style={styles.cardSubtitle}>
+              Войди один раз в свой аккаунт AnimeOn прямо в приложении — сессия останется только на телефоне. Плеер сам подтянет 1080p мастер-поток со всеми студиями озвучки и дубляжа.
+            </Text>
+
+            {config.animeonLoggedIn ? (
+              <View style={styles.aoStatusWrap}>
+                <View style={[styles.statusBox, styles.statusBoxOk, { marginTop: 0, flex: 1 }]}>
+                  <Text style={[styles.statusText, styles.statusTextOk]}>
+                    ✓ Вход выполнен: {config.animeonUserLabel || 'Аккаунт AnimeOn'}
+                  </Text>
+                </View>
+                <View style={styles.aoActionsRow}>
+                  <TouchableOpacity
+                    style={[styles.presetBtn, { flex: 1, alignItems: 'center' }]}
+                    onPress={() => setAoLoginOpen(true)}
+                  >
+                    <Text style={styles.presetBtnText}>Перевойти</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.presetClearBtn, { paddingHorizontal: 18 }]}
+                    onPress={handleAoLogout}
+                  >
+                    <Text style={styles.presetClearText}>Выйти</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ) : (
+              <TouchableOpacity
+                style={styles.saveBtn}
+                onPress={() => setAoLoginOpen(true)}
+              >
+                <Text style={styles.saveBtnText}>Войти в AnimeOn</Text>
+              </TouchableOpacity>
+            )}
+          </>
+        )}
+      </View>
+
       {/* OpenSubtitles Official REST API Card */}
       <View style={styles.card}>
-        <Text style={styles.cardTitle}>Автопоиск русских субтитров (OpenSubtitles API)</Text>
+        <Text style={styles.cardTitle}>Субтитры: OpenSubtitles и живой AI-перевод EN→RU</Text>
         <Text style={styles.cardSubtitle}>
-          Впишите свой бесплатный API-ключ с официального портала opensubtitles.com/consumers — тогда прямо в плеере можно будет одной кнопкой искать и скачивать в кэш русские .SRT субтитры по названию аниме и номеру серии.
+          Без ключей уже работает встроенный контекстный перевод EN→RU с поправкой на местоимения («ты/вы») и живую речь. По желанию можно указать бесплатный ключ Gemini (AI Studio, начинается с AIza...) или Groq (gsk_...) для литературного нейросетевого перевода с учётом пола персонажей.
         </Text>
 
         <Text style={styles.inputLabel}>OpenSubtitles API-ключ (Api-Key)</Text>
@@ -76,8 +169,38 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           autoCorrect={false}
         />
 
+        <Text style={styles.inputLabel}>
+          AI-ключ для живого перевода сабов (Gemini AI Studio / Groq — необязательно)
+        </Text>
+        <TextInput
+          value={aiTranslateApiKey}
+          onChangeText={setAiTranslateApiKey}
+          placeholder="AIza... (Gemini) или gsk_... (Groq)"
+          placeholderTextColor={COLORS.textMuted}
+          style={styles.input}
+          autoCapitalize="none"
+          autoCorrect={false}
+        />
+
+        <Text style={styles.inputLabel}>
+          AnimeOn 2.0 Bearer-токен (необязательно — для 1080p с серверов animeon.cc)
+        </Text>
+        <TextInput
+          value={animeonAccessToken}
+          onChangeText={setAnimeonAccessToken}
+          placeholder="Токен аккаунта animeon.cc (без него работают AniLibria 1080p, Anikoto 1080p и Kodik)"
+          placeholderTextColor={COLORS.textMuted}
+          style={styles.input}
+          autoCapitalize="none"
+          autoCorrect={false}
+          secureTextEntry
+        />
+        <Text style={styles.cardSubtitle}>
+          Плеер AnimeOn 2.0 закрыт авторизацией (401 auth_required), но хронология франшизы, AniLibria 1080p, Anikoto 1080p и Kodik работают сразу без токена.
+        </Text>
+
         <TouchableOpacity style={styles.saveBtn} onPress={() => handleSaveAll()}>
-          <Text style={styles.saveBtnText}>Сохранить ключ OpenSubtitles</Text>
+          <Text style={styles.saveBtnText}>Сохранить ключи субтитров</Text>
         </TouchableOpacity>
 
         {savedNotice ? <Text style={styles.savedText}>✓ {savedNotice}</Text> : null}
@@ -211,6 +334,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           </View>
         )}
       </View>
+
+      <AnimeOnLoginModal
+        visible={aoLoginOpen}
+        onClose={() => setAoLoginOpen(false)}
+        onLoggedIn={handleAoLoggedIn}
+      />
     </ScrollView>
   );
 };
@@ -386,5 +515,13 @@ const styles = StyleSheet.create({
   code: {
     color: '#E2E8F0',
     fontWeight: '700',
+  },
+  aoStatusWrap: {
+    gap: 10,
+  },
+  aoActionsRow: {
+    flexDirection: 'row',
+    gap: 8,
+    alignItems: 'center',
   },
 });

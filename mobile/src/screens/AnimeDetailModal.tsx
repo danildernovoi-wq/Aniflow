@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
@@ -18,6 +18,7 @@ import {
   resolveAnimePoster,
 } from '../api/catalog';
 import { fetchServerEpisodes } from '../api/sourceClient';
+import { fetchAnimeFranchise } from '../api/franchiseClient';
 import { makeEpisodeKey } from '../storage/appStorage';
 import { COLORS, formatTime } from '../theme/colors';
 import {
@@ -25,6 +26,7 @@ import {
   CoverOption,
   CoverQualityMode,
   EpisodeSource,
+  FranchiseNode,
   ServerConfig,
   ServerEpisodeSummary,
   WatchProgress,
@@ -40,6 +42,7 @@ interface AnimeDetailModalProps {
   anime: AnimeItem | null;
   isFavorite: boolean;
   isWatched?: boolean;
+  userRating?: number;
   serverConfig: ServerConfig;
   savedProgress?: WatchProgress;
   customLinks: Record<string, EpisodeSource>;
@@ -48,6 +51,8 @@ interface AnimeDetailModalProps {
   onClose: () => void;
   onToggleFavorite: (anime: AnimeItem) => void;
   onToggleWatched?: (anime: AnimeItem) => void;
+  onRateAnime?: (anime: AnimeItem, rating: number | null) => void;
+  onSelectRelatedAnime?: (malId: string, fallback?: Partial<AnimeItem>) => void;
   onPlayEpisode: (anime: AnimeItem, episode: number, totalEpisodes: number) => void;
   onSelectCustomCover: (malId: string, coverUrl: string | null) => void;
   onBatchImportSeason: (params: {
@@ -64,6 +69,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
   anime,
   isFavorite,
   isWatched = false,
+  userRating,
   serverConfig,
   savedProgress,
   customLinks,
@@ -72,12 +78,25 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
   onClose,
   onToggleFavorite,
   onToggleWatched,
+  onRateAnime,
+  onSelectRelatedAnime,
   onPlayEpisode,
   onSelectCustomCover,
   onBatchImportSeason,
   onClearSeasonLinks,
 }) => {
   const [serverEpisodes, setServerEpisodes] = useState<Record<number, ServerEpisodeSummary>>({});
+  const [franchiseNodes, setFranchiseNodes] = useState<FranchiseNode[]>([]);
+  const [loadingFranchise, setLoadingFranchise] = useState<boolean>(false);
+  const [showAllFranchise, setShowAllFranchise] = useState<boolean>(false);
+  const timelineScrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
+  const timelineScrollXRef = useRef<number>(0);
+
+  const scrollTimelineBy = (delta: number) => {
+    const nextX = Math.max(0, timelineScrollXRef.current + delta);
+    timelineScrollXRef.current = nextX;
+    timelineScrollRef.current?.scrollTo({ x: nextX, animated: true });
+  };
 
   // Cover picker state
   const [showCoverPicker, setShowCoverPicker] = useState<boolean>(false);
@@ -142,6 +161,37 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     };
   }, [showCoverPicker, anime]);
 
+  useEffect(() => {
+    let cancelled = false;
+    async function loadFranchise() {
+      if (!visible || !anime?.malId) {
+        setFranchiseNodes([]);
+        setShowAllFranchise(false);
+        return;
+      }
+      setLoadingFranchise(true);
+      setShowAllFranchise(false);
+      try {
+        const nodes = await fetchAnimeFranchise(anime.malId, serverConfig.serverUrl);
+        if (!cancelled) {
+          setFranchiseNodes(nodes);
+        }
+      } catch {
+        if (!cancelled) {
+          setFranchiseNodes([]);
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingFranchise(false);
+        }
+      }
+    }
+    loadFranchise();
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, anime?.malId, serverConfig.serverUrl]);
+
   const customEpisodeCountForAnime = useMemo(() => {
     if (!anime) return 0;
     const prefix = `${anime.malId}:`;
@@ -202,7 +252,50 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     templateToEp,
   ]);
 
+  const currentFranchiseIdx = useMemo(() => {
+    if (!anime) return -1;
+    return franchiseNodes.findIndex((n) => n.malId === anime.malId);
+  }, [franchiseNodes, anime]);
+
+  const reversedFranchiseNodes = useMemo(() => {
+    return [...franchiseNodes].reverse();
+  }, [franchiseNodes]);
+
   if (!visible || !anime) return null;
+
+  const isSpecialKind = (kind: string) => {
+    const k = (kind || '').toLowerCase();
+    return (
+      k.includes('фильм') ||
+      k.includes('movie') ||
+      k.includes('спец') ||
+      k.includes('special') ||
+      k.includes('ova') ||
+      k.includes('ona')
+    );
+  };
+
+  const handleOpenFranchiseNode = (node: FranchiseNode) => {
+    if (node.malId === anime.malId || !onSelectRelatedAnime) return;
+    onSelectRelatedAnime(node.malId, {
+      id: node.malId,
+      malId: node.malId,
+      titleRu: node.titleRu,
+      posterUrl: node.posterUrl,
+      year: node.year,
+      score: node.score,
+      kind: node.kind,
+      status: node.status,
+      episodesTotal: node.episodesTotal,
+      episodesAired: node.episodesTotal,
+    });
+  };
+
+  const franchiseBaseTitle =
+    anime.titleRu.split(':')[0].split('/')[0].trim() || anime.titleRu;
+  const visibleFranchiseList = showAllFranchise
+    ? reversedFranchiseNodes
+    : reversedFranchiseNodes.slice(0, 6);
 
   const activePosterUrl = resolveAnimePoster(anime, coverQualityMode, customCovers);
   const hasCustomCover = Boolean(customCovers[anime.malId]);
@@ -466,11 +559,288 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
             </Text>
           </TouchableOpacity>
 
+          {/* Personal 10/10 Rating Card */}
+          {onRateAnime && (
+            <View style={styles.sectionCard}>
+              <View style={styles.ratingHeader}>
+                <Text style={styles.sectionTitle}>★ Моя оценка</Text>
+                {userRating ? (
+                  <TouchableOpacity onPress={() => onRateAnime(anime, null)}>
+                    <Text style={styles.ratingCurrentText}>
+                      {userRating} / 10 •{' '}
+                      <Text style={styles.resetLink}>Сбросить</Text>
+                    </Text>
+                  </TouchableOpacity>
+                ) : (
+                  <Text style={styles.episodesHint}>Нажмите от 1 до 10</Text>
+                )}
+              </View>
+              <View style={styles.ratingButtonsRow}>
+                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((val) => {
+                  const active = userRating === val;
+                  return (
+                    <TouchableOpacity
+                      key={val}
+                      style={[
+                        styles.ratingNumBtn,
+                        active && styles.ratingNumBtnActive,
+                      ]}
+                      onPress={() => onRateAnime(anime, active ? null : val)}
+                    >
+                      <Text
+                        style={[
+                          styles.ratingNumText,
+                          active && styles.ratingNumTextActive,
+                        ]}
+                      >
+                        {val}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </View>
+          )}
+
           {/* Description */}
           <View style={styles.sectionCard}>
             <Text style={styles.sectionTitle}>Описание</Text>
             <Text style={styles.descriptionText}>{anime.descriptionRu}</Text>
           </View>
+
+          {/* Franchise Chronology: AnimeOn Timeline + HDRezka Numbered List */}
+          {(loadingFranchise || franchiseNodes.length > 1) && (
+            <View style={styles.sectionCard}>
+              <View style={styles.franchiseHeader}>
+                <Text style={styles.franchiseTitle}>⑂ Хронология франшизы</Text>
+                {franchiseNodes.length > 1 && (
+                  <Text style={styles.franchiseCount}>
+                    {franchiseNodes.length} тайтлов
+                  </Text>
+                )}
+              </View>
+
+              {loadingFranchise && franchiseNodes.length === 0 ? (
+                <View style={styles.coverLoadingBox}>
+                  <ActivityIndicator size="small" color={COLORS.accent} />
+                  <Text style={styles.episodesHint}>
+                    Загружаем хронологию сезонов и фильмов...
+                  </Text>
+                </View>
+              ) : (
+                <>
+                  {/* Part A: Horizontal Visual Timeline (AnimeOn style) */}
+                  <View style={styles.timelineOuterWrap}>
+                    <TouchableOpacity
+                      style={[styles.timelineArrowBtn, styles.timelineArrowLeft]}
+                      onPress={() => scrollTimelineBy(-496)}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={styles.timelineArrowText}>‹</Text>
+                    </TouchableOpacity>
+                    <ScrollView
+                      ref={timelineScrollRef}
+                      horizontal
+                      showsHorizontalScrollIndicator={Platform.OS === 'web'}
+                      scrollEventThrottle={16}
+                      onScroll={(e) => {
+                        timelineScrollXRef.current = e.nativeEvent.contentOffset.x || 0;
+                      }}
+                      contentContainerStyle={styles.timelineScroll}
+                    >
+                    {franchiseNodes.map((node, idx) => {
+                      const isCurrent = node.malId === anime.malId;
+                      const isBeforeOrCurrent =
+                        currentFranchiseIdx >= 0 && idx <= currentFranchiseIdx;
+                      const isLineRightActive =
+                        currentFranchiseIdx >= 0 && idx < currentFranchiseIdx;
+                      const diamond = isSpecialKind(node.kind);
+
+                      return (
+                        <TouchableOpacity
+                          key={node.malId}
+                          activeOpacity={isCurrent ? 1 : 0.8}
+                          style={styles.timelineCol}
+                          onPress={() => handleOpenFranchiseNode(node)}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.timelineTopLabel,
+                              isCurrent && styles.timelineTopLabelCurrent,
+                            ]}
+                          >
+                            {isCurrent ? 'ВЫ ЗДЕСЬ' : node.year || '—'}
+                          </Text>
+
+                          <View style={styles.timelineTrackRow}>
+                            <View
+                              style={[
+                                styles.timelineLine,
+                                idx === 0 && styles.timelineLineHidden,
+                                isBeforeOrCurrent && styles.timelineLineActive,
+                              ]}
+                            />
+                            <View
+                              style={[
+                                styles.timelineNode,
+                                diamond && styles.timelineNodeDiamond,
+                                isCurrent && styles.timelineNodeCurrent,
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.timelineNodeText,
+                                  diamond && styles.timelineNodeTextDiamond,
+                                  isCurrent && styles.timelineNodeTextCurrent,
+                                ]}
+                              >
+                                {idx + 1}
+                              </Text>
+                            </View>
+                            <View
+                              style={[
+                                styles.timelineLine,
+                                idx === franchiseNodes.length - 1 &&
+                                  styles.timelineLineHidden,
+                                isLineRightActive && styles.timelineLineActive,
+                              ]}
+                            />
+                          </View>
+
+                          <View
+                            style={[
+                              styles.timelinePosterWrap,
+                              isCurrent && styles.timelinePosterWrapCurrent,
+                            ]}
+                          >
+                            {node.posterUrl ? (
+                              <Image
+                                source={{ uri: node.posterUrl }}
+                                style={styles.timelinePoster}
+                                resizeMode="cover"
+                              />
+                            ) : (
+                              <View
+                                style={[
+                                  styles.timelinePoster,
+                                  styles.timelinePosterPlaceholder,
+                                ]}
+                              >
+                                <Text style={styles.episodesHint}>Нет фото</Text>
+                              </View>
+                            )}
+                          </View>
+
+                          <Text
+                            numberOfLines={2}
+                            style={[
+                              styles.timelineCardTitle,
+                              isCurrent && styles.timelineCardTitleCurrent,
+                            ]}
+                          >
+                            {node.titleRu}
+                          </Text>
+                          <Text numberOfLines={1} style={styles.timelineCardMeta}>
+                            {node.year || '—'} • {node.kind}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                    </ScrollView>
+                    <TouchableOpacity
+                      style={[styles.timelineArrowBtn, styles.timelineArrowRight]}
+                      onPress={() => scrollTimelineBy(496)}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={styles.timelineArrowText}>›</Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  {/* Part B: Reverse-Chronological Numbered List (HDRezka style) */}
+                  <View style={styles.rezkaListWrap}>
+                    <Text style={styles.rezkaListHeading}>
+                      Все аниме «{franchiseBaseTitle}»
+                    </Text>
+
+                    {visibleFranchiseList.map((node, listIdx) => {
+                      const num = franchiseNodes.length - listIdx;
+                      const isCurrent = node.malId === anime.malId;
+                      const showKindTag =
+                        Boolean(node.kind) &&
+                        !node.kind.toLowerCase().includes('тв') &&
+                        !node.kind.toLowerCase().includes('tv');
+
+                      return (
+                        <TouchableOpacity
+                          key={`list-${node.malId}`}
+                          activeOpacity={isCurrent ? 1 : 0.75}
+                          style={[
+                            styles.rezkaRow,
+                            isCurrent && styles.rezkaRowCurrent,
+                          ]}
+                          onPress={() => handleOpenFranchiseNode(node)}
+                        >
+                          <Text
+                            style={[
+                              styles.rezkaRowNum,
+                              isCurrent && styles.rezkaRowNumCurrent,
+                            ]}
+                          >
+                            {num}
+                          </Text>
+
+                          <View style={styles.rezkaRowMid}>
+                            <Text
+                              numberOfLines={2}
+                              style={[
+                                styles.rezkaRowTitle,
+                                isCurrent && styles.rezkaRowTitleCurrent,
+                              ]}
+                            >
+                              {node.titleRu}
+                              {showKindTag ? ` [${node.kind}]` : ''}
+                            </Text>
+                            {isCurrent && (
+                              <View style={styles.rezkaHerePill}>
+                                <Text style={styles.rezkaHerePillText}>
+                                  ВЫ ЗДЕСЬ
+                                </Text>
+                              </View>
+                            )}
+                          </View>
+
+                          <View style={styles.rezkaRowRight}>
+                            <Text style={styles.rezkaRowYear}>
+                              {node.year ? `${node.year} год` : '—'}
+                            </Text>
+                            {node.score > 0 && (
+                              <Text style={styles.rezkaRowScore}>
+                                {node.score.toFixed(2)} ★
+                              </Text>
+                            )}
+                          </View>
+                        </TouchableOpacity>
+                      );
+                    })}
+
+                    {franchiseNodes.length > 6 && (
+                      <TouchableOpacity
+                        style={styles.rezkaToggleBtn}
+                        onPress={() => setShowAllFranchise((v) => !v)}
+                      >
+                        <Text style={styles.rezkaToggleBtnText}>
+                          {showAllFranchise
+                            ? 'Свернуть ▴'
+                            : `Показать все ${franchiseNodes.length} частей ▾`}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                </>
+              )}
+            </View>
+          )}
 
           {/* Episodes */}
           <View style={styles.sectionCard}>
@@ -1032,5 +1402,288 @@ const styles = StyleSheet.create({
     fontSize: 9,
     fontWeight: '700',
     marginTop: 2,
+  },
+  ratingHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  ratingCurrentText: {
+    color: '#FBBF24',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  ratingButtonsRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 5,
+  },
+  ratingNumBtn: {
+    flex: 1,
+    paddingVertical: 9,
+    borderRadius: 9,
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ratingNumBtnActive: {
+    backgroundColor: COLORS.accent,
+    borderColor: '#A78BFA',
+  },
+  ratingNumText: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  ratingNumTextActive: {
+    color: '#FFFFFF',
+    fontWeight: '900',
+  },
+  franchiseHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  franchiseTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  franchiseCount: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  timelineOuterWrap: {
+    position: 'relative',
+    justifyContent: 'center',
+  },
+  timelineArrowBtn: {
+    position: 'absolute',
+    top: 86,
+    zIndex: 10,
+    width: 34,
+    height: 48,
+    borderRadius: 10,
+    backgroundColor: 'rgba(17, 17, 26, 0.92)',
+    borderWidth: 1,
+    borderColor: COLORS.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  timelineArrowLeft: {
+    left: 2,
+  },
+  timelineArrowRight: {
+    right: 2,
+  },
+  timelineArrowText: {
+    color: '#EDE9FE',
+    fontSize: 24,
+    fontWeight: '800',
+    lineHeight: 26,
+  },
+  timelineScroll: {
+    paddingVertical: 4,
+    paddingHorizontal: 38,
+    paddingBottom: 14,
+  },
+  timelineCol: {
+    width: 124,
+    alignItems: 'center',
+  },
+  timelineTopLabel: {
+    color: COLORS.textMuted,
+    fontSize: 10.5,
+    fontWeight: '700',
+    marginBottom: 6,
+  },
+  timelineTopLabelCurrent: {
+    color: '#A78BFA',
+    fontWeight: '900',
+    letterSpacing: 0.4,
+  },
+  timelineTrackRow: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  timelineLine: {
+    flex: 1,
+    height: 2,
+    backgroundColor: COLORS.border,
+  },
+  timelineLineActive: {
+    backgroundColor: COLORS.accent,
+  },
+  timelineLineHidden: {
+    backgroundColor: 'transparent',
+  },
+  timelineNode: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1.5,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 2,
+  },
+  timelineNodeDiamond: {
+    borderRadius: 4,
+    transform: [{ rotate: '45deg' }],
+  },
+  timelineNodeCurrent: {
+    backgroundColor: COLORS.accent,
+    borderColor: '#C4B5FD',
+  },
+  timelineNodeText: {
+    color: COLORS.textSecondary,
+    fontSize: 10.5,
+    fontWeight: '800',
+  },
+  timelineNodeTextDiamond: {
+    transform: [{ rotate: '-45deg' }],
+  },
+  timelineNodeTextCurrent: {
+    color: '#FFFFFF',
+  },
+  timelinePosterWrap: {
+    width: 114,
+    height: 162,
+    borderRadius: 10,
+    padding: 2,
+    borderWidth: 1.5,
+    borderColor: 'transparent',
+    overflow: 'hidden',
+  },
+  timelinePosterWrapCurrent: {
+    borderColor: COLORS.accent,
+    backgroundColor: 'rgba(139, 92, 246, 0.2)',
+  },
+  timelinePoster: {
+    width: '100%',
+    height: '100%',
+    borderRadius: 8,
+    backgroundColor: COLORS.bg,
+  },
+  timelinePosterPlaceholder: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  timelineCardTitle: {
+    width: 114,
+    color: COLORS.textPrimary,
+    fontSize: 11.5,
+    fontWeight: '700',
+    marginTop: 7,
+    lineHeight: 15,
+  },
+  timelineCardTitleCurrent: {
+    color: '#DDD6FE',
+  },
+  timelineCardMeta: {
+    width: 114,
+    color: COLORS.textMuted,
+    fontSize: 10,
+    marginTop: 2,
+  },
+  rezkaListWrap: {
+    marginTop: 12,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.border,
+  },
+  rezkaListHeading: {
+    color: COLORS.textPrimary,
+    fontSize: 14,
+    fontWeight: '800',
+    marginBottom: 8,
+  },
+  rezkaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 10,
+    paddingHorizontal: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(255, 255, 255, 0.05)',
+    borderRadius: 8,
+    gap: 10,
+  },
+  rezkaRowCurrent: {
+    backgroundColor: 'rgba(139, 92, 246, 0.14)',
+    borderColor: 'rgba(139, 92, 246, 0.35)',
+    borderWidth: 1,
+  },
+  rezkaRowNum: {
+    width: 30,
+    color: COLORS.textSecondary,
+    fontSize: 14,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  rezkaRowNumCurrent: {
+    color: '#C4B5FD',
+  },
+  rezkaRowMid: {
+    flex: 1,
+    gap: 4,
+  },
+  rezkaRowTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 13,
+    fontWeight: '600',
+    lineHeight: 17,
+  },
+  rezkaRowTitleCurrent: {
+    color: '#EDE9FE',
+    fontWeight: '800',
+  },
+  rezkaHerePill: {
+    alignSelf: 'flex-start',
+    backgroundColor: COLORS.accent,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 5,
+  },
+  rezkaHerePillText: {
+    color: '#FFFFFF',
+    fontSize: 9,
+    fontWeight: '900',
+  },
+  rezkaRowRight: {
+    alignItems: 'flex-end',
+    minWidth: 64,
+  },
+  rezkaRowYear: {
+    color: COLORS.textMuted,
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  rezkaRowScore: {
+    color: '#A3E635',
+    fontSize: 11.5,
+    fontWeight: '700',
+    marginTop: 2,
+  },
+  rezkaToggleBtn: {
+    marginTop: 10,
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingVertical: 10,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  rezkaToggleBtnText: {
+    color: '#C4B5FD',
+    fontSize: 12.5,
+    fontWeight: '700',
   },
 });

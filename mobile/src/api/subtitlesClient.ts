@@ -436,27 +436,71 @@ export async function resolveYummyAnimeSubPlayers(params: {
 }): Promise<YummySubPlayerOption[]> {
   const rawServer = (params.serverUrl || '').trim().replace(/\/+$/, '');
   const apiBase = Platform.OS === 'web' ? rawServer || 'http://localhost:4000' : rawServer;
+  const collected: YummySubPlayerOption[] = [];
+  const seenUrls = new Set<string>();
+
+  const pushUnique = (opt: YummySubPlayerOption) => {
+    if (!opt?.embedUrl || seenUrls.has(opt.embedUrl)) return;
+    seenUrls.add(opt.embedUrl);
+    collected.push(opt);
+  };
 
   if (apiBase) {
-    try {
-      const qs = new URLSearchParams({
-        malId: params.malId || '',
-        episode: String(params.episode),
-        titleRu: params.titleRu || '',
-        titleEn: params.titleEn || '',
-        titleRomaji: params.titleRomaji || '',
-      });
-      const res = await fetch(`${apiBase}/api/yummyanime/resolve?${qs.toString()}`);
-      if (res.ok) {
-        const json = await res.json();
-        if (Array.isArray(json?.players)) return json.players;
-      }
-    } catch {
-      // Fallback to direct api.yani.tv on native
+    const [aoRes, ymRes] = await Promise.allSettled([
+      params.malId
+        ? fetch(
+            `${apiBase}/api/animeon/info?malId=${encodeURIComponent(params.malId)}&episode=${encodeURIComponent(String(params.episode))}`
+          ).then((r) => (r.ok ? r.json() : null))
+        : Promise.resolve(null),
+      fetch(
+        `${apiBase}/api/yummyanime/resolve?${new URLSearchParams({
+          malId: params.malId || '',
+          episode: String(params.episode),
+          titleRu: params.titleRu || '',
+          titleEn: params.titleEn || '',
+          titleRomaji: params.titleRomaji || '',
+        }).toString()}`
+      ).then((r) => (r.ok ? r.json() : null)),
+    ]);
+    if (aoRes.status === 'fulfilled' && Array.isArray(aoRes.value?.subEmbeds)) {
+      aoRes.value.subEmbeds.forEach(pushUnique);
     }
+    if (ymRes.status === 'fulfilled' && Array.isArray(ymRes.value?.players)) {
+      ymRes.value.players.forEach(pushUnique);
+    }
+    if (collected.length > 0) return collected;
   }
 
-  if (Platform.OS === 'web') return [];
+  if (Platform.OS === 'web') return collected;
+
+  // Native direct AnimeOn backup subtitle embeds
+  if (params.malId) {
+    try {
+      const aoRes = await fetch(
+        `https://animeon.cc/api/anime/${encodeURIComponent(params.malId)}`,
+        { headers: { Accept: 'application/json' } }
+      );
+      if (aoRes.ok) {
+        const info = await aoRes.json();
+        if (info?.translations && typeof info.translations === 'object') {
+          for (const [trName, trData] of Object.entries<any>(info.translations)) {
+            if (!/subtitle|субтитр|\bsub\b/i.test(trName)) continue;
+            const epLink = trData?.episodes?.[String(params.episode)]?.link;
+            if (typeof epLink === 'string' && epLink) {
+              pushUnique({
+                id: `animeon-sub-${trName.replace(/\s+/g, '-')}-${params.episode}`,
+                player: 'AnimeOn / Kodik',
+                dubbing: trName.replace(/_Subtitles$/i, ' (Sub)'),
+                embedUrl: epLink.startsWith('//') ? `https:${epLink}` : epLink,
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall through to YummyAnime
+    }
+  }
 
   const queries = [params.titleRu, params.titleEn, params.titleRomaji]
     .map((q) => (q || '').trim())

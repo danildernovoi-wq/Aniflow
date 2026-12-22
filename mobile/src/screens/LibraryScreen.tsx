@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   FlatList,
   Image,
+  ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -15,6 +16,7 @@ interface LibraryScreenProps {
   favorites: AnimeItem[];
   watchedIds: Set<string>;
   watchHistory: Record<string, WatchProgress>;
+  userRatings: Record<string, number>;
   coverQualityMode: CoverQualityMode;
   customCovers: Record<string, string>;
   onSelectAnime: (anime: AnimeItem) => void;
@@ -23,6 +25,7 @@ interface LibraryScreenProps {
   onRemoveHistoryEntry: (malId: string) => void;
   onRemoveFavorite: (anime: AnimeItem) => void;
   onToggleWatched: (malId: string) => void;
+  onRateAnime: (malId: string, rating: number | null, itemMeta?: WatchProgress) => void;
 }
 
 const MONTHS_RU = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
@@ -48,6 +51,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   favorites,
   watchedIds,
   watchHistory,
+  userRatings,
   coverQualityMode,
   customCovers,
   onSelectAnime,
@@ -56,8 +60,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   onRemoveHistoryEntry,
   onRemoveFavorite,
   onToggleWatched,
+  onRateAnime,
 }) => {
   const [tab, setTab] = useState<'history' | 'favorites' | 'watched'>('history');
+  const [ratingFilter, setRatingFilter] = useState<'all' | 'unrated' | number>('all');
+  const [editingRatingMalId, setEditingRatingMalId] = useState<string | null>(null);
 
   const activeHistory = useMemo(() => {
     return Object.values(watchHistory)
@@ -71,67 +78,178 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       .sort((a, b) => b.updatedAt - a.updatedAt);
   }, [watchHistory, watchedIds]);
 
+  const ratingTabs = useMemo(() => {
+    const counts = new Map<number, number>();
+    let unratedCount = 0;
+    for (const item of watchedHistory) {
+      const r = userRatings[item.malId];
+      if (r && r >= 1 && r <= 10) {
+        counts.set(r, (counts.get(r) || 0) + 1);
+      } else {
+        unratedCount += 1;
+      }
+    }
+    const tabs: Array<{ key: 'all' | 'unrated' | number; label: string }> = [
+      { key: 'all', label: `Все (${watchedHistory.length})` },
+    ];
+    for (let score = 10; score >= 1; score -= 1) {
+      const cnt = counts.get(score) || 0;
+      if (cnt > 0) {
+        tabs.push({ key: score, label: `★ ${score} (${cnt})` });
+      }
+    }
+    if (unratedCount > 0) {
+      tabs.push({ key: 'unrated', label: `Без оценки (${unratedCount})` });
+    }
+    return tabs;
+  }, [watchedHistory, userRatings]);
+
+  useEffect(() => {
+    if (ratingFilter === 'all') return;
+    const stillExists = ratingTabs.some((t) => t.key === ratingFilter);
+    if (!stillExists) {
+      setRatingFilter('all');
+    }
+  }, [ratingTabs, ratingFilter]);
+
+  const filteredWatchedHistory = useMemo(() => {
+    if (ratingFilter === 'all') return watchedHistory;
+    if (ratingFilter === 'unrated') {
+      return watchedHistory.filter((item) => !userRatings[item.malId]);
+    }
+    return watchedHistory.filter((item) => userRatings[item.malId] === ratingFilter);
+  }, [watchedHistory, ratingFilter, userRatings]);
+
   const renderProgressRow = (item: WatchProgress, isWatchedTab: boolean) => {
     const pct =
       item.durationSec > 0
         ? Math.min(100, Math.round((item.positionSec / item.durationSec) * 100))
         : 0;
     const thumbUri = customCovers[item.malId] || item.posterUrl;
+    const myRating = userRatings[item.malId];
+    const isEditingRating = isWatchedTab && editingRatingMalId === item.malId;
+
     return (
-      <TouchableOpacity style={styles.rowCard} onPress={() => onOpenHistoryDetail(item)}>
-        <Image source={{ uri: thumbUri }} style={styles.thumb} />
-        <View style={styles.rowBody}>
-          <Text style={styles.historyDateText}>🕒 {formatHistoryDate(item.updatedAt)}</Text>
-          <Text numberOfLines={2} style={styles.rowTitle}>
-            {item.animeTitle}
-          </Text>
-          <Text style={styles.rowSub}>
-            Последняя: Серия {item.episode} • {formatTime(item.positionSec)}
-            {item.durationSec > 0 ? ` / ${formatTime(item.durationSec)}` : ''} •{' '}
-            {item.preferredAudio}
-          </Text>
-          {item.subtitleOffsetSec !== 0 && (
-            <Text style={styles.offsetTag}>
-              Сдвиг RU сабов: {item.subtitleOffsetSec > 0 ? '+' : ''}
-              {item.subtitleOffsetSec}с
+      <View style={styles.rowCardWrap}>
+        <TouchableOpacity style={styles.rowCard} onPress={() => onOpenHistoryDetail(item)}>
+          <Image source={{ uri: thumbUri }} style={styles.thumb} />
+          <View style={styles.rowBody}>
+            <Text style={styles.historyDateText}>🕒 {formatHistoryDate(item.updatedAt)}</Text>
+            <Text numberOfLines={2} style={styles.rowTitle}>
+              {item.animeTitle}
             </Text>
-          )}
-          <View style={styles.progressTrack}>
-            <View style={[styles.progressFill, { width: `${pct}%` }]} />
+            <Text style={styles.rowSub}>
+              Последняя: Серия {item.episode} • {formatTime(item.positionSec)}
+              {item.durationSec > 0 ? ` / ${formatTime(item.durationSec)}` : ''} •{' '}
+              {item.preferredAudio}
+            </Text>
+            {item.subtitleOffsetSec !== 0 && (
+              <Text style={styles.offsetTag}>
+                Сдвиг RU сабов: {item.subtitleOffsetSec > 0 ? '+' : ''}
+                {item.subtitleOffsetSec}с
+              </Text>
+            )}
+            {isWatchedTab && (
+              <View style={styles.watchedRatingRow}>
+                <TouchableOpacity
+                  style={[
+                    styles.ratingBadgeBtn,
+                    myRating ? styles.ratingBadgeBtnRated : styles.ratingBadgeBtnEmpty,
+                  ]}
+                  onPress={(e) => {
+                    e.stopPropagation?.();
+                    setEditingRatingMalId((prev) =>
+                      prev === item.malId ? null : item.malId
+                    );
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.ratingBadgeText,
+                      Boolean(myRating) && styles.ratingBadgeTextRated,
+                    ]}
+                  >
+                    {myRating ? `★ ${myRating}/10` : '☆ Оценить'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
+            <View style={styles.progressTrack}>
+              <View style={[styles.progressFill, { width: `${pct}%` }]} />
+            </View>
           </View>
-        </View>
-        <View style={styles.cardActions}>
-          <TouchableOpacity
-            style={styles.playPill}
-            onPress={(e) => {
-              e.stopPropagation?.();
-              onResumeHistory(item);
-            }}
-          >
-            <Text style={styles.playPillText}>▶</Text>
-          </TouchableOpacity>
-          <View style={styles.cardSubActions}>
+          <View style={styles.cardActions}>
             <TouchableOpacity
-              style={[styles.watchedToggleBtn, isWatchedTab && styles.watchedToggleBtnActive]}
+              style={styles.playPill}
               onPress={(e) => {
                 e.stopPropagation?.();
-                onToggleWatched(item.malId);
+                onResumeHistory(item);
               }}
             >
-              <Text style={styles.watchedToggleText}>{isWatchedTab ? '✓' : '○'}</Text>
+              <Text style={styles.playPillText}>▶</Text>
             </TouchableOpacity>
+            <View style={styles.cardSubActions}>
+              <TouchableOpacity
+                style={[styles.watchedToggleBtn, isWatchedTab && styles.watchedToggleBtnActive]}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  onToggleWatched(item.malId);
+                }}
+              >
+                <Text style={styles.watchedToggleText}>{isWatchedTab ? '✓' : '○'}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.deleteBtn}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  onRemoveHistoryEntry(item.malId);
+                }}
+              >
+                <Text style={styles.deleteBtnText}>✕</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </TouchableOpacity>
+
+        {isEditingRating && (
+          <View style={styles.inlineRatingBar}>
+            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((val) => {
+              const active = myRating === val;
+              return (
+                <TouchableOpacity
+                  key={val}
+                  style={[
+                    styles.inlineRatingNumBtn,
+                    active && styles.inlineRatingNumBtnActive,
+                  ]}
+                  onPress={() => {
+                    onRateAnime(item.malId, active ? null : val, item);
+                    setEditingRatingMalId(null);
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.inlineRatingNumText,
+                      active && styles.inlineRatingNumTextActive,
+                    ]}
+                  >
+                    {val}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
             <TouchableOpacity
-              style={styles.deleteBtn}
-              onPress={(e) => {
-                e.stopPropagation?.();
-                onRemoveHistoryEntry(item.malId);
+              style={styles.inlineRatingClearBtn}
+              onPress={() => {
+                onRateAnime(item.malId, null, item);
+                setEditingRatingMalId(null);
               }}
             >
-              <Text style={styles.deleteBtnText}>✕</Text>
+              <Text style={styles.inlineRatingClearText}>✕</Text>
             </TouchableOpacity>
           </View>
-        </View>
-      </TouchableOpacity>
+        )}
+      </View>
     );
   };
 
@@ -180,20 +298,59 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           }
         />
       ) : tab === 'watched' ? (
-        <FlatList
-          data={watchedHistory}
-          keyExtractor={(item) => item.malId}
-          contentContainerStyle={styles.listContent}
-          renderItem={({ item }) => renderProgressRow(item, true)}
-          ListEmptyComponent={
-            <View style={styles.emptyBox}>
-              <Text style={styles.emptyTitle}>Список «Просмотрено» пуст</Text>
-              <Text style={styles.emptySub}>
-                Нажмите «✓ Просмотрено» на карточке аниме или в истории — тайтл перенесётся сюда с сохранением серии, даты и времени.
-              </Text>
-            </View>
-          }
-        />
+        <View style={styles.watchedWrap}>
+          {watchedHistory.length > 0 && (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={styles.ratingTabsScroll}
+              contentContainerStyle={styles.ratingTabsContent}
+            >
+              {ratingTabs.map((rt) => {
+                const active = ratingFilter === rt.key;
+                return (
+                  <TouchableOpacity
+                    key={String(rt.key)}
+                    style={[
+                      styles.ratingFilterChip,
+                      active && styles.ratingFilterChipActive,
+                    ]}
+                    onPress={() => setRatingFilter(rt.key)}
+                  >
+                    <Text
+                      style={[
+                        styles.ratingFilterText,
+                        active && styles.ratingFilterTextActive,
+                      ]}
+                    >
+                      {rt.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          )}
+          <FlatList
+            data={filteredWatchedHistory}
+            keyExtractor={(item) => item.malId}
+            contentContainerStyle={styles.listContent}
+            renderItem={({ item }) => renderProgressRow(item, true)}
+            ListEmptyComponent={
+              <View style={styles.emptyBox}>
+                <Text style={styles.emptyTitle}>
+                  {watchedHistory.length === 0
+                    ? 'Список «Просмотрено» пуст'
+                    : 'Нет аниме с выбранной оценкой'}
+                </Text>
+                <Text style={styles.emptySub}>
+                  {watchedHistory.length === 0
+                    ? 'Нажмите «✓ Просмотрено» на карточке аниме или в истории — тайтл перенесётся сюда с сохранением серии, даты и времени.'
+                    : 'Выберите другую вкладку оценки выше или оцените любой тайтл кнопкой «☆ Оценить».'}
+                </Text>
+              </View>
+            }
+          />
+        </View>
       ) : (
         <FlatList
           data={favorites}
@@ -280,15 +437,127 @@ const styles = StyleSheet.create({
     paddingBottom: 28,
     gap: 10,
   },
-  rowCard: {
-    flexDirection: 'row',
+  rowCardWrap: {
     backgroundColor: COLORS.surface,
     borderRadius: 14,
     borderWidth: 1,
     borderColor: COLORS.border,
+    overflow: 'hidden',
+  },
+  rowCard: {
+    flexDirection: 'row',
+    backgroundColor: COLORS.surface,
     padding: 10,
     alignItems: 'center',
     gap: 12,
+  },
+  watchedWrap: {
+    flex: 1,
+  },
+  ratingTabsScroll: {
+    flexGrow: 0,
+    marginBottom: 8,
+  },
+  ratingTabsContent: {
+    paddingHorizontal: 14,
+    gap: 8,
+    paddingBottom: 2,
+  },
+  ratingFilterChip: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+  },
+  ratingFilterChipActive: {
+    backgroundColor: COLORS.accent,
+    borderColor: '#A78BFA',
+  },
+  ratingFilterText: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  ratingFilterTextActive: {
+    color: '#FFFFFF',
+  },
+  watchedRatingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 6,
+  },
+  ratingBadgeBtn: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  ratingBadgeBtnEmpty: {
+    backgroundColor: COLORS.surfaceElevated,
+    borderColor: COLORS.border,
+  },
+  ratingBadgeBtnRated: {
+    backgroundColor: 'rgba(139, 92, 246, 0.2)',
+    borderColor: COLORS.accent,
+  },
+  ratingBadgeText: {
+    color: COLORS.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  ratingBadgeTextRated: {
+    color: '#FBBF24',
+    fontWeight: '800',
+  },
+  inlineRatingBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    backgroundColor: COLORS.bg,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.border,
+  },
+  inlineRatingNumBtn: {
+    flex: 1,
+    paddingVertical: 7,
+    borderRadius: 7,
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inlineRatingNumBtnActive: {
+    backgroundColor: COLORS.accent,
+    borderColor: '#C4B5FD',
+  },
+  inlineRatingNumText: {
+    color: COLORS.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  inlineRatingNumTextActive: {
+    color: '#FFFFFF',
+    fontWeight: '900',
+  },
+  inlineRatingClearBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 7,
+    borderRadius: 7,
+    backgroundColor: 'rgba(239, 68, 68, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inlineRatingClearText: {
+    color: '#FCA5A5',
+    fontSize: 11,
+    fontWeight: '800',
   },
   thumb: {
     width: 62,

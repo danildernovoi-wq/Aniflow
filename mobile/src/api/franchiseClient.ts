@@ -1,0 +1,162 @@
+import { Platform } from 'react-native';
+import type { FranchiseNode } from '../types/anime';
+
+const franchiseCache = new Map<string, { ts: number; nodes: FranchiseNode[] }>();
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const pageUrlCache = new Map<string, { ts: number; url: string | null }>();
+const PAGE_URL_CACHE_TTL_MS = 30 * 60 * 1000;
+
+export async function fetchAnimeOnPageUrl(malId: string): Promise<string | null> {
+  const cleanId = String(malId || '').trim();
+  if (!cleanId) return null;
+
+  const cached = pageUrlCache.get(cleanId);
+  if (cached && Date.now() - cached.ts < PAGE_URL_CACHE_TTL_MS) {
+    return cached.url;
+  }
+
+  try {
+    const res = await fetch(
+      `https://animeon.cc/api/anime/${encodeURIComponent(cleanId)}`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (!res.ok) {
+      pageUrlCache.set(cleanId, { ts: Date.now(), url: null });
+      return null;
+    }
+    const data = await res.json();
+    const raw = typeof data?.anime_url === 'string' ? data.anime_url.trim() : '';
+    let fullUrl: string | null = null;
+    if (raw) {
+      if (/^https?:\/\//i.test(raw)) {
+        fullUrl = raw;
+      } else if (raw.startsWith('/anime/')) {
+        fullUrl = `https://animeon.cc${raw}`;
+      } else if (raw.startsWith('/')) {
+        fullUrl = `https://animeon.cc${raw}`;
+      } else {
+        fullUrl = `https://animeon.cc/anime/${raw}`;
+      }
+    }
+    pageUrlCache.set(cleanId, { ts: Date.now(), url: fullUrl });
+    return fullUrl;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeFranchiseNodes(rawNodes: any[]): FranchiseNode[] {
+  if (!Array.isArray(rawNodes)) return [];
+  const seen = new Set<string>();
+  const out: FranchiseNode[] = [];
+
+  for (const n of rawNodes) {
+    if (!n || n.id === undefined || n.id === null) continue;
+    const malId = String(n.id);
+    if (seen.has(malId)) continue;
+    seen.add(malId);
+
+    let posterUrl = '';
+    if (typeof n.poster_url === 'string' && n.poster_url) {
+      posterUrl = n.poster_url.startsWith('/')
+        ? `https://animeon.cc${n.poster_url}`
+        : n.poster_url;
+    } else if (typeof n.image_url === 'string' && n.image_url) {
+      posterUrl = n.image_url.startsWith('//') ? `https:${n.image_url}` : n.image_url;
+    }
+
+    out.push({
+      malId,
+      titleRu: String(n.name || n.title || `Anime #${malId}`).trim(),
+      posterUrl,
+      year: n.year ? Number(n.year) : null,
+      kind: String(n.kind || 'TV Сериал'),
+      score: Number(n.score || 0),
+      episodesTotal: Number(n.episodes_total || n.episodes_aired || 0),
+      status: String(n.status || 'released'),
+      dateTs: Number(n.date || 0),
+    });
+  }
+
+  return out.sort((a, b) => {
+    const ya = a.year || 9999;
+    const yb = b.year || 9999;
+    if (ya !== yb) return ya - yb;
+    return (a.dateTs || 0) - (b.dateTs || 0);
+  });
+}
+
+export async function fetchAnimeFranchise(
+  malId: string,
+  serverUrl?: string
+): Promise<FranchiseNode[]> {
+  const cleanId = String(malId || '').trim();
+  if (!cleanId) return [];
+
+  const cached = franchiseCache.get(cleanId);
+  if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
+    return cached.nodes;
+  }
+
+  const rawServer = (serverUrl || '').trim().replace(/\/+$/, '');
+  const apiBase = Platform.OS === 'web' ? rawServer || 'http://localhost:4000' : rawServer;
+
+  if (apiBase) {
+    try {
+      const res = await fetch(
+        `${apiBase}/api/animeon/info?malId=${encodeURIComponent(cleanId)}`
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const nodes = Array.isArray(json?.franchiseNodes) ? json.franchiseNodes : [];
+        if (nodes.length > 0) {
+          franchiseCache.set(cleanId, { ts: Date.now(), nodes });
+          return nodes;
+        }
+      }
+    } catch {
+      // Fall back to direct sources below on native
+    }
+  }
+
+  if (Platform.OS === 'web') {
+    return [];
+  }
+
+  // Native direct: animeon.cc first (has crisp posters & scores), then shikimori.one
+  try {
+    const aoRes = await fetch(
+      `https://animeon.cc/api/anime/${encodeURIComponent(cleanId)}`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (aoRes.ok) {
+      const ao = await aoRes.json();
+      const nodes = normalizeFranchiseNodes(ao?.franchise?.nodes || []);
+      if (nodes.length > 0) {
+        franchiseCache.set(cleanId, { ts: Date.now(), nodes });
+        return nodes;
+      }
+    }
+  } catch {
+    // Fallback to Shikimori
+  }
+
+  try {
+    const shRes = await fetch(
+      `https://shikimori.one/api/animes/${encodeURIComponent(cleanId)}/franchise`,
+      { headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' } }
+    );
+    if (shRes.ok) {
+      const sh = await shRes.json();
+      const nodes = normalizeFranchiseNodes(sh?.nodes || []);
+      if (nodes.length > 0) {
+        franchiseCache.set(cleanId, { ts: Date.now(), nodes });
+        return nodes;
+      }
+    }
+  } catch {
+    // Ignore
+  }
+
+  return [];
+}

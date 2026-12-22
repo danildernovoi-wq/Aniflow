@@ -15,7 +15,9 @@ const KEYS = {
   FAVORITES: '@aniflow/favorites_v1',
   WATCH_HISTORY: '@aniflow/watch_history_v1',
   WATCHED_IDS: '@aniflow/watched_ids_v1',
+  USER_RATINGS: '@aniflow/user_ratings_v1',
   PREFERRED_AUDIO: '@aniflow/preferred_audio_v1',
+  PREFERRED_RU_STUDIO: '@aniflow/preferred_ru_studio_v1',
   CUSTOM_LINKS: '@aniflow/custom_episode_links_v1',
   COVER_QUALITY_MODE: '@aniflow/cover_quality_mode_v1',
   CUSTOM_COVERS: '@aniflow/custom_covers_v1',
@@ -28,6 +30,10 @@ export const DEFAULT_SERVER_CONFIG: ServerConfig = {
   serverUrl: '',
   apiToken: '',
   openSubtitlesApiKey: '',
+  aiTranslateApiKey: '',
+  animeonAccessToken: '',
+  animeonLoggedIn: false,
+  animeonUserLabel: '',
 };
 
 export async function loadServerConfig(): Promise<ServerConfig> {
@@ -46,6 +52,10 @@ export async function saveServerConfig(config: ServerConfig): Promise<void> {
     serverUrl: config.serverUrl.trim().replace(/\/+$/, ''),
     apiToken: config.apiToken.trim(),
     openSubtitlesApiKey: (config.openSubtitlesApiKey || '').trim(),
+    aiTranslateApiKey: (config.aiTranslateApiKey || '').trim(),
+    animeonAccessToken: (config.animeonAccessToken || '').trim(),
+    animeonLoggedIn: Boolean(config.animeonLoggedIn),
+    animeonUserLabel: String(config.animeonUserLabel || ''),
   };
   await AsyncStorage.setItem(KEYS.SERVER_CONFIG, JSON.stringify(cleaned));
 }
@@ -351,4 +361,54 @@ export async function savePreferredAudioForAnime(
   } catch {
     // Ignore storage error
   }
+}
+
+export async function getPreferredRuStudioForAnime(malId: string): Promise<string | null> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.PREFERRED_RU_STUDIO);
+    if (!raw) return null;
+    const map = JSON.parse(raw) || {};
+    return typeof map[malId] === 'string' ? map[malId] : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function savePreferredRuStudioForAnime(
+  malId: string,
+  studio: string
+): Promise<void> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.PREFERRED_RU_STUDIO);
+    const map = raw ? JSON.parse(raw) || {} : {};
+    map[malId] = studio;
+    await AsyncStorage.setItem(KEYS.PREFERRED_RU_STUDIO, JSON.stringify(map));
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export async function loadUserRatings(): Promise<Record<string, number>> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.USER_RATINGS);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveUserRating(
+  malId: string,
+  rating: number | null
+): Promise<Record<string, number>> {
+  const all = await loadUserRatings();
+  if (rating === null || !Number.isFinite(rating)) {
+    delete all[malId];
+  } else {
+    all[malId] = Math.min(10, Math.max(1, Math.round(rating)));
+  }
+  await AsyncStorage.setItem(KEYS.USER_RATINGS, JSON.stringify(all));
+  return all;
 }

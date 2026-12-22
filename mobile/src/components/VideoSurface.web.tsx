@@ -6,31 +6,63 @@ import {
   VideoSurfaceProps,
 } from './VideoSurface.types';
 
+const HLS_CDN_URLS = [
+  'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js',
+  'https://unpkg.com/hls.js@1/dist/hls.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.17/hls.min.js',
+];
+
 let hlsLoaderPromise: Promise<any> | null = null;
+
+function loadScriptOnce(src: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const script = document.createElement('script');
+    script.src = src;
+    script.async = true;
+    const timer = setTimeout(() => {
+      script.remove();
+      resolve(false);
+    }, 8000);
+    script.onload = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    script.onerror = () => {
+      clearTimeout(timer);
+      script.remove();
+      resolve(false);
+    };
+    document.head.appendChild(script);
+  });
+}
 
 function loadHlsJs(): Promise<any> {
   if (typeof window === 'undefined') return Promise.resolve(null);
   const w = window as any;
   if (w.Hls) return Promise.resolve(w.Hls);
   if (!hlsLoaderPromise) {
-    hlsLoaderPromise = new Promise((resolve) => {
-      const script = document.createElement('script');
-      script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js';
-      script.async = true;
-      script.onload = () => resolve((window as any).Hls || null);
-      script.onerror = () => resolve(null);
-      document.head.appendChild(script);
-    });
+    hlsLoaderPromise = (async () => {
+      for (const cdnUrl of HLS_CDN_URLS) {
+        const ok = await loadScriptOnce(cdnUrl);
+        if (ok && (window as any).Hls) {
+          return (window as any).Hls;
+        }
+      }
+      // Reset so next playback attempt can retry loading hls.js
+      hlsLoaderPromise = null;
+      return null;
+    })();
   }
   return hlsLoaderPromise;
 }
 
 function isHlsStreamUri(url: string): boolean {
-  if (/\.m3u8(\?|$)/i.test(url)) return true;
+  if (/\.m3u8(\?|#|$)/i.test(url)) return true;
+  if (/\/hls\//i.test(url) || /libria\.fun/i.test(url)) return true;
   if (url.includes('/api/proxy?')) {
     try {
       const decoded = decodeURIComponent(url);
-      return /\.m3u8(\?|$)/i.test(decoded);
+      return /\.m3u8(\?|#|$)/i.test(decoded);
     } catch {
       return /m3u8/i.test(url);
     }
@@ -38,31 +70,74 @@ function isHlsStreamUri(url: string): boolean {
   return false;
 }
 
-function applyHlsQuality(hls: any, mode: 'auto' | '1080p') {
-  if (!hls || !Array.isArray(hls.levels) || hls.levels.length === 0) return;
-  if (mode === 'auto') {
-    hls.autoLevelCapping = -1;
-    hls.nextLevel = -1;
-    hls.currentLevel = -1;
-    hls.loadLevel = -1;
-    return;
+function getSortedUniqueHeights(hls: any): number[] {
+  if (!hls || !Array.isArray(hls.levels)) return [];
+  const set = new Set<number>();
+  for (const lvl of hls.levels) {
+    const h = Number(lvl?.height || 0);
+    if (h > 0) set.add(h);
   }
+  return Array.from(set).sort((a, b) => b - a);
+}
+
+function findBestLevelIndex(hls: any, targetHeight: number): number {
+  const levels = Array.isArray(hls?.levels) ? hls.levels : [];
+  if (levels.length === 0) return -1;
+  let exactIdx = -1;
+  let exactBw = -1;
+  let leqIdx = -1;
+  let leqH = -1;
+  let leqBw = -1;
   let bestIdx = 0;
-  let bestScore = -1;
-  hls.levels.forEach((lvl: any, idx: number) => {
+  let bestH = -1;
+  let bestBw = -1;
+
+  levels.forEach((lvl: any, idx: number) => {
     const h = Number(lvl?.height || 0);
     const bw = Number(lvl?.bitrate || 0);
-    const score = (h >= 1000 ? 1_000_000_000 : 0) + h * 100_000 + bw;
-    if (score > bestScore) {
-      bestScore = score;
+    if (h === targetHeight && bw > exactBw) {
+      exactIdx = idx;
+      exactBw = bw;
+    }
+    if (h > 0 && h <= targetHeight && (h > leqH || (h === leqH && bw > leqBw))) {
+      leqIdx = idx;
+      leqH = h;
+      leqBw = bw;
+    }
+    if (h > bestH || (h === bestH && bw > bestBw)) {
       bestIdx = idx;
+      bestH = h;
+      bestBw = bw;
     }
   });
-  hls.autoLevelCapping = -1;
-  hls.startLevel = bestIdx;
-  hls.nextLevel = bestIdx;
-  hls.currentLevel = bestIdx;
-  hls.loadLevel = bestIdx;
+
+  if (exactIdx !== -1) return exactIdx;
+  if (leqIdx !== -1) return leqIdx;
+  return bestIdx;
+}
+
+function applyHlsQuality(hls: any, mode: 'auto' | number): number | null {
+  if (!hls || !Array.isArray(hls.levels) || hls.levels.length === 0) return null;
+  if (mode === 'auto') {
+    hls.autoLevelCapping = -1;
+    hls.loadLevel = -1;
+    hls.nextLevel = -1;
+    hls.currentLevel = -1;
+    const cur = hls.levels[hls.currentLevel];
+    return cur?.height ? Number(cur.height) : null;
+  }
+  const bestIdx = findBestLevelIndex(hls, mode);
+  if (bestIdx >= 0) {
+    // Hard-lock ABR off so poor Wi-Fi never silently drops resolution
+    hls.autoLevelCapping = bestIdx;
+    hls.startLevel = bestIdx;
+    hls.loadLevel = bestIdx;
+    hls.nextLevel = bestIdx;
+    hls.currentLevel = bestIdx;
+    const chosen = hls.levels[bestIdx];
+    return chosen?.height ? Number(chosen.height) : null;
+  }
+  return null;
 }
 
 export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
@@ -71,23 +146,28 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
       uri,
       playing,
       playbackRate,
-      preferredQuality = '1080p',
+      preferredQuality = 1080,
       initialPositionSec = 0,
       onProgress,
       onReady,
       onBufferingChange,
       onEnded,
       onError,
+      onQualitiesChanged,
     },
     ref
   ) => {
     const videoRef = useRef<any>(null);
     const hlsInstanceRef = useRef<any>(null);
-    const preferredQualityRef = useRef<'auto' | '1080p'>(preferredQuality);
+    const preferredQualityRef = useRef<'auto' | number>(preferredQuality);
     preferredQualityRef.current = preferredQuality;
+    const onQualitiesChangedRef = useRef(onQualitiesChanged);
+    onQualitiesChangedRef.current = onQualitiesChanged;
+    const knownHeightsRef = useRef<number[]>([]);
     const pendingInitialSeekRef = useRef<number>(initialPositionSec);
     const usingHlsJsRef = useRef<boolean>(false);
     const mediaRecoveredRef = useRef<boolean>(false);
+    const networkRetryRef = useRef<number>(0);
 
     useEffect(() => {
       pendingInitialSeekRef.current = initialPositionSec;
@@ -116,7 +196,11 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
 
     useEffect(() => {
       if (hlsInstanceRef.current) {
-        applyHlsQuality(hlsInstanceRef.current, preferredQuality);
+        const activeH = applyHlsQuality(hlsInstanceRef.current, preferredQuality);
+        const heights = knownHeightsRef.current;
+        if (heights.length > 0) {
+          onQualitiesChangedRef.current?.({ heights, activeHeight: activeH });
+        }
       }
     }, [preferredQuality]);
 
@@ -126,21 +210,58 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
       let hlsInstance: any = null;
       let cancelled = false;
       mediaRecoveredRef.current = false;
+      networkRetryRef.current = 0;
+      knownHeightsRef.current = [];
 
-      if (isHlsStreamUri(uri) && !el.canPlayType('application/vnd.apple.mpegurl')) {
+      if (isHlsStreamUri(uri)) {
         usingHlsJsRef.current = true;
         loadHlsJs().then((Hls) => {
           if (cancelled || !videoRef.current) return;
           if (Hls && Hls.isSupported()) {
-            hlsInstance = new Hls({ enableWorker: true, capLevelToPlayerSize: false });
+            hlsInstance = new Hls({
+              enableWorker: true,
+              capLevelToPlayerSize: false,
+              manifestLoadingMaxRetry: 3,
+              levelLoadingMaxRetry: 3,
+              fragLoadingMaxRetry: 4,
+            });
             hlsInstanceRef.current = hlsInstance;
             hlsInstance.loadSource(uri);
             hlsInstance.attachMedia(el);
             hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
-              applyHlsQuality(hlsInstance, preferredQualityRef.current);
+              networkRetryRef.current = 0;
+              const heights = getSortedUniqueHeights(hlsInstance);
+              knownHeightsRef.current = heights;
+              const activeH = applyHlsQuality(hlsInstance, preferredQualityRef.current);
+              if (heights.length > 0) {
+                onQualitiesChangedRef.current?.({
+                  heights,
+                  activeHeight: activeH ?? heights[0] ?? null,
+                });
+              }
+            });
+            hlsInstance.on(Hls.Events.LEVEL_SWITCHED, (_ev: any, data: any) => {
+              const lvl = hlsInstance.levels?.[data?.level];
+              const h = Number(lvl?.height || 0) || null;
+              const heights =
+                knownHeightsRef.current.length > 0
+                  ? knownHeightsRef.current
+                  : getSortedUniqueHeights(hlsInstance);
+              knownHeightsRef.current = heights;
+              onQualitiesChangedRef.current?.({ heights, activeHeight: h });
             });
             hlsInstance.on(Hls.Events.ERROR, (_ev: any, data: any) => {
               if (data?.fatal) {
+                if (
+                  data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+                  networkRetryRef.current < 2
+                ) {
+                  networkRetryRef.current += 1;
+                  try {
+                    hlsInstance.startLoad();
+                    return;
+                  } catch {}
+                }
                 if (
                   data.type === Hls.ErrorTypes.MEDIA_ERROR &&
                   !mediaRecoveredRef.current
@@ -153,9 +274,13 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
                 onError('Ошибка загрузки HLS-потока (.m3u8).');
               }
             });
-          } else {
+          } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
+            // Native HLS (Safari / iOS)
             usingHlsJsRef.current = false;
             el.src = uri;
+          } else {
+            onBufferingChange?.(false);
+            onError('Не удалось загрузить HLS-плеер (hls.js). Проверьте подключение к интернету.');
           }
         });
       } else {
@@ -209,6 +334,11 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
             el.mozPreservesPitch = true;
             el.webkitPreservesPitch = true;
             el.playbackRate = playbackRate || 1;
+            const vh = Number(el.videoHeight || 0);
+            if (vh > 0 && knownHeightsRef.current.length === 0) {
+              knownHeightsRef.current = [vh];
+              onQualitiesChangedRef.current?.({ heights: [vh], activeHeight: vh });
+            }
             if (pendingInitialSeekRef.current > 0.5) {
               el.currentTime = pendingInitialSeekRef.current;
               pendingInitialSeekRef.current = 0;
@@ -219,6 +349,13 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
             if (playing) {
               const p = el.play?.();
               if (p && typeof p.catch === 'function') p.catch(() => {});
+            }
+          },
+          onResize: (e: any) => {
+            const vh = Number(e?.currentTarget?.videoHeight || 0);
+            if (vh > 0 && knownHeightsRef.current.length === 0) {
+              knownHeightsRef.current = [vh];
+              onQualitiesChangedRef.current?.({ heights: [vh], activeHeight: vh });
             }
           },
           onTimeUpdate: (e: any) => {
