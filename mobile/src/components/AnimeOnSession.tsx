@@ -62,18 +62,46 @@ const SNIFFER_BEFORE_LOAD_JS = `
     return 0;
   }
 
+  function isBlockedMediaUrl(url) {
+    if (window.__aniflowExpanded) return false;
+    if (!url || typeof url !== 'string') return false;
+    if (url.indexOf('/api/playback/resolve') !== -1 || url.indexOf('animeon.cc/api/') !== -1) {
+      return false;
+    }
+    return /\\.animeon\\.cloud\\//i.test(url) || /\\.(m3u8|ts|m4s|mp4|aac)(\\?|$)/i.test(url);
+  }
+
+  try {
+    var origMediaPlay = HTMLMediaElement.prototype.play;
+    if (typeof origMediaPlay === 'function') {
+      HTMLMediaElement.prototype.play = function() {
+        if (!window.__aniflowExpanded) {
+          try {
+            this.muted = true;
+            this.volume = 0;
+            this.pause();
+          } catch (e) {}
+          return Promise.resolve();
+        }
+        return origMediaPlay.apply(this, arguments);
+      };
+    }
+  } catch (e) {}
+
   function silenceAndReleaseVideos() {
     try {
-      document.querySelectorAll('video').forEach(function(v) {
+      document.querySelectorAll('video, audio').forEach(function(v) {
         v.muted = true;
+        v.volume = 0;
         v.pause();
       });
     } catch (e) {}
     setTimeout(function() {
       if (window.__aniflowExpanded) return;
       try {
-        document.querySelectorAll('video').forEach(function(v) {
+        document.querySelectorAll('video, audio').forEach(function(v) {
           v.muted = true;
+          v.volume = 0;
           v.pause();
           v.removeAttribute('src');
           if (typeof v.load === 'function') v.load();
@@ -115,6 +143,9 @@ const SNIFFER_BEFORE_LOAD_JS = `
   if (typeof origFetch === 'function') {
     window.fetch = function(input, init) {
       var url = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
+      if (isBlockedMediaUrl(url)) {
+        return Promise.resolve(new Response('', { status: 204 }));
+      }
       var isResolve = url.indexOf('/api/playback/resolve') !== -1;
       var reqEp = isResolve ? extractReqEpisode(init && init.body) : 0;
       if (isResolve) {
@@ -147,6 +178,9 @@ const SNIFFER_BEFORE_LOAD_JS = `
   };
   XMLHttpRequest.prototype.send = function(body) {
     var xhr = this;
+    if (isBlockedMediaUrl(xhr.__aniflowAoUrl)) {
+      return;
+    }
     if (xhr.__aniflowAoUrl && xhr.__aniflowAoUrl.indexOf('/api/playback/resolve') !== -1) {
       var reqEp = extractReqEpisode(body);
       post({ type: 'animeon-status', text: 'Запрос 1080p потока AnimeOn 2.0…' });
@@ -268,6 +302,13 @@ function buildSnifferDriverBootJs(episode: number, isExpanded: boolean): string 
 
   setInterval(function() {
     if (window.__aniflowExpanded) return;
+    try {
+      document.querySelectorAll('video, audio').forEach(function(v) {
+        v.muted = true;
+        v.volume = 0;
+        if (!v.paused) v.pause();
+      });
+    } catch (e) {}
     var targetEp = Number(window.__aniflowTargetEp) || 1;
     if (window.__aniflowAoResolvedEp === targetEp) return;
 
@@ -516,7 +557,7 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
       domStorageEnabled
       sharedCookiesEnabled
       thirdPartyCookiesEnabled
-      mediaPlaybackRequiresUserAction={false}
+      mediaPlaybackRequiresUserAction={!expanded}
       allowsInlineMediaPlayback
       injectedJavaScriptBeforeContentLoaded={SNIFFER_BEFORE_LOAD_JS}
       injectedJavaScriptBeforeContentLoadedForMainFrameOnly

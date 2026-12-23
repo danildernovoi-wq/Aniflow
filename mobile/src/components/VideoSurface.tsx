@@ -37,6 +37,12 @@ function findMatchingAudioTrack(
   return null;
 }
 
+function isSameAudioTrack(a: AudioTrack | null | undefined, b: AudioTrack): boolean {
+  if (!a) return false;
+  if (a.id && b.id) return a.id === b.id;
+  return a.label === b.label && a.language === b.language;
+}
+
 export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
   (
     {
@@ -59,16 +65,40 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
   ) => {
     const pendingInitialSeekRef = useRef<number>(initialPositionSec);
     const lastKnownTimeRef = useRef<number>(initialPositionSec);
+    const initialPosRef = useRef<number>(initialPositionSec);
+    initialPosRef.current = initialPositionSec;
+    const activeSeekRef = useRef<{ target: number; untilTs: number } | null>(null);
     const audioTracksCacheRef = useRef<AudioTrack[]>([]);
     const preferredAudioNameRef = useRef<string | undefined>(preferredAudioTrackName);
     preferredAudioNameRef.current = preferredAudioTrackName;
+    const playingRef = useRef<boolean>(playing);
+    playingRef.current = playing;
+    const callbacksRef = useRef({
+      onProgress,
+      onReady,
+      onBufferingChange,
+      onEnded,
+      onError,
+      onPlaybackStuck,
+      onQualitiesChanged,
+    });
+    callbacksRef.current = {
+      onProgress,
+      onReady,
+      onBufferingChange,
+      onEnded,
+      onError,
+      onPlaybackStuck,
+      onQualitiesChanged,
+    };
     const recoveryRef = useRef<{ count: number; lastTs: number }>({ count: 0, lastTs: 0 });
     const stableResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     useEffect(() => {
-      pendingInitialSeekRef.current = initialPositionSec;
-      lastKnownTimeRef.current = initialPositionSec;
-    }, [uri, initialPositionSec]);
+      pendingInitialSeekRef.current = initialPosRef.current;
+      lastKnownTimeRef.current = initialPosRef.current;
+      activeSeekRef.current = null;
+    }, [uri]);
 
     useEffect(() => {
       return () => {
@@ -101,8 +131,8 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
       instance.preservesPitch = true;
       try {
         instance.bufferOptions = {
-          minBufferForPlayback: 1.5,
-          preferredForwardBufferDuration: 24,
+          minBufferForPlayback: 1.0,
+          preferredForwardBufferDuration: 12,
           maxBufferBytes: 0,
         };
       } catch {
@@ -115,6 +145,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
         if (Number.isFinite(seconds)) {
           const clamped = Math.max(0, seconds);
           lastKnownTimeRef.current = clamped;
+          activeSeekRef.current = { target: clamped, untilTs: Date.now() + 1800 };
           player.currentTime = clamped;
         }
       },
@@ -125,7 +156,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
         const found = audioTracksCacheRef.current.find(
           (t, idx) => (t.id || `${t.language}-${idx}`) === trackId
         );
-        if (found) {
+        if (found && !isSameAudioTrack(player.audioTrack, found)) {
           player.audioTrack = found;
         }
       },
@@ -171,7 +202,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
           ? audioTracksCacheRef.current
           : player.availableAudioTracks || [];
       const match = findMatchingAudioTrack(tracks, preferredAudioTrackName);
-      if (match) {
+      if (match && !isSameAudioTrack(player.audioTrack, match)) {
         try {
           player.audioTrack = match;
         } catch {
@@ -185,7 +216,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
         const pref = preferredAudioNameRef.current;
         if (!pref || tracks.length === 0) return;
         const match = findMatchingAudioTrack(tracks, pref);
-        if (match) {
+        if (match && !isSameAudioTrack(player.audioTrack, match)) {
           try {
             player.audioTrack = match;
           } catch {
@@ -222,21 +253,31 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
           }
           const heights = Array.from(hSet).sort((a, b) => b - a);
           if (heights.length > 0) {
-            onQualitiesChanged?.({ heights, activeHeight: heights[0] });
+            callbacksRef.current.onQualitiesChanged?.({ heights, activeHeight: heights[0] });
           }
         } catch {}
-        onReady(payload.duration || player.duration || 0, embedded);
-        if (playing) {
+        callbacksRef.current.onReady(payload.duration || player.duration || 0, embedded);
+        if (playingRef.current) {
           player.play();
         }
       });
 
       const subTime = player.addListener('timeUpdate', (payload) => {
         const cur = payload.currentTime || 0;
+        const seek = activeSeekRef.current;
+        if (seek) {
+          if (Math.abs(cur - seek.target) <= 2.5) {
+            activeSeekRef.current = null;
+          } else if (Date.now() < seek.untilTs) {
+            return;
+          } else {
+            activeSeekRef.current = null;
+          }
+        }
         if (cur > 0) {
           lastKnownTimeRef.current = cur;
         }
-        onProgress(cur, player.duration || 0);
+        callbacksRef.current.onProgress(cur, player.duration || 0);
       });
 
       const subStatus = player.addListener('statusChange', (payload) => {
@@ -245,9 +286,9 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
             clearTimeout(stableResetTimerRef.current);
             stableResetTimerRef.current = null;
           }
-          onBufferingChange?.(true);
+          callbacksRef.current.onBufferingChange?.(true);
         } else if (payload.status === 'readyToPlay') {
-          onBufferingChange?.(false);
+          callbacksRef.current.onBufferingChange?.(false);
           if (stableResetTimerRef.current) {
             clearTimeout(stableResetTimerRef.current);
           }
@@ -260,7 +301,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
             clearTimeout(stableResetTimerRef.current);
             stableResetTimerRef.current = null;
           }
-          onPlaybackStuck?.();
+          callbacksRef.current.onPlaybackStuck?.();
           const now = Date.now();
           if (now - recoveryRef.current.lastTs > 12000) {
             recoveryRef.current.count = 0;
@@ -268,32 +309,35 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
           if (recoveryRef.current.count < 2 && videoSource) {
             recoveryRef.current.count += 1;
             recoveryRef.current.lastTs = now;
-            onBufferingChange?.(true);
+            callbacksRef.current.onBufferingChange?.(true);
             try {
               player.maxResolution = null;
             } catch {}
             try {
               player.playbackRate = 1;
             } catch {}
-            pendingInitialSeekRef.current = Math.max(0, lastKnownTimeRef.current);
+            const recoverPos = activeSeekRef.current
+              ? activeSeekRef.current.target
+              : lastKnownTimeRef.current;
+            pendingInitialSeekRef.current = Math.max(0, recoverPos);
             player
               .replaceAsync(videoSource)
               .then(() => {
-                if (playing) {
+                if (playingRef.current) {
                   player.play();
                 }
               })
               .catch(() => {
-                onBufferingChange?.(false);
-                onError(
+                callbacksRef.current.onBufferingChange?.(false);
+                callbacksRef.current.onError(
                   payload.error?.message ||
                     'Ошибка воспроизведения потока. Проверьте доступность источника или формат видео.'
                 );
               });
             return;
           }
-          onBufferingChange?.(false);
-          onError(
+          callbacksRef.current.onBufferingChange?.(false);
+          callbacksRef.current.onError(
             payload.error?.message ||
               'Ошибка воспроизведения потока. Проверьте доступность источника или формат видео.'
           );
@@ -301,7 +345,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
       });
 
       const subEnd = player.addListener('playToEnd', () => {
-        onEnded();
+        callbacksRef.current.onEnded();
       });
 
       return () => {
@@ -311,17 +355,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
         subStatus.remove();
         subEnd.remove();
       };
-    }, [
-      player,
-      videoSource,
-      playing,
-      onReady,
-      onProgress,
-      onBufferingChange,
-      onEnded,
-      onError,
-      onPlaybackStuck,
-    ]);
+    }, [player, videoSource]);
 
     return (
       <View pointerEvents="none" style={styles.container}>

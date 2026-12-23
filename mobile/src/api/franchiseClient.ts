@@ -8,13 +8,19 @@ export interface AnimeOnMeta {
   pageUrl: string | null;
   hasSelfHosted: boolean;
   selfHostedEpisodes: string[];
+  selfHostedTranslations: Record<string, string[]>;
 }
 
 const metaCache = new Map<string, { ts: number; meta: AnimeOnMeta }>();
 const META_CACHE_TTL_MS = 30 * 60 * 1000;
 
 export async function fetchAnimeOnMeta(malId: string): Promise<AnimeOnMeta> {
-  const empty: AnimeOnMeta = { pageUrl: null, hasSelfHosted: false, selfHostedEpisodes: [] };
+  const empty: AnimeOnMeta = {
+    pageUrl: null,
+    hasSelfHosted: false,
+    selfHostedEpisodes: [],
+    selfHostedTranslations: {},
+  };
   const cleanId = String(malId || '').trim();
   if (!cleanId) return empty;
 
@@ -49,7 +55,23 @@ export async function fetchAnimeOnMeta(malId: string): Promise<AnimeOnMeta> {
     const selfHostedEpisodes = Array.isArray(data?.self_hosted?.episodes)
       ? data.self_hosted.episodes.map((e: any) => String(e))
       : [];
-    const meta: AnimeOnMeta = { pageUrl, hasSelfHosted, selfHostedEpisodes };
+    const selfHostedTranslations: Record<string, string[]> = {};
+    const rawTrMap = data?.self_hosted?.translations;
+    if (rawTrMap && typeof rawTrMap === 'object' && !Array.isArray(rawTrMap)) {
+      for (const [epKey, list] of Object.entries(rawTrMap)) {
+        if (Array.isArray(list)) {
+          selfHostedTranslations[String(epKey)] = list
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((item) => item.trim());
+        }
+      }
+    }
+    const meta: AnimeOnMeta = {
+      pageUrl,
+      hasSelfHosted,
+      selfHostedEpisodes,
+      selfHostedTranslations,
+    };
     metaCache.set(cleanId, { ts: Date.now(), meta });
     return meta;
   } catch {

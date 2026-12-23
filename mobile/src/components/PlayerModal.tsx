@@ -28,7 +28,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import { File as ExpoFile } from 'expo-file-system';
 import * as ScreenOrientation from 'expo-screen-orientation';
 import { useKeepAwake } from 'expo-keep-awake';
-import { fetchAnimeOnMeta } from '../api/franchiseClient';
+import { AnimeOnMeta, fetchAnimeOnMeta } from '../api/franchiseClient';
 import { getBuiltinDemoSource } from '../api/sourceClient';
 import {
   downloadOpenSubtitleFile,
@@ -59,6 +59,7 @@ import {
 } from '../types/anime';
 import {
   classifyAndScoreRuStudio,
+  fetchIsOfficialRuLicense,
   fetchRuVoiceOptions,
   resolveRuVoiceStreamVariants,
 } from '../utils/ruVoiceResolver';
@@ -181,15 +182,18 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const [resolvingRuStreamId, setResolvingRuStreamId] = useState<string | null>(null);
   const ruAutoAppliedEpRef = useRef<string>('');
 
-  // AnimeOn 2.0 native-only in-app session state
+  // AnimeOn 2.0 native-only in-app session state (on-demand WebView, zero startup hijack)
+  const [aoMeta, setAoMeta] = useState<AnimeOnMeta | null>(null);
   const [aoPageUrl, setAoPageUrl] = useState<string | null>(null);
   const [aoResolved, setAoResolved] = useState<AnimeOnResolved | null>(null);
   const [aoResolving, setAoResolving] = useState<boolean>(false);
-  const [aoHoldFallback, setAoHoldFallback] = useState<boolean>(false);
-  const aoHoldFallbackRef = useRef<boolean>(false);
-  aoHoldFallbackRef.current = aoHoldFallback;
-  const aoHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [aoSnifferActive, setAoSnifferActive] = useState<boolean>(false);
+  const [isOfficialRuLicense, setIsOfficialRuLicense] = useState<boolean>(false);
   const aoAnimeIdRef = useRef<string>('');
+  const selectedAudioRef = useRef<string>(selectedAudio);
+  selectedAudioRef.current = selectedAudio;
+  const pendingAoTrackRef = useRef<string | null>(null);
+  const userExplicitAudioEpRef = useRef<string>('');
   const [aoRequestKey, setAoRequestKey] = useState<number>(0);
   const [aoTrackName, setAoTrackName] = useState<string | null>(null);
   const [aoFailed, setAoFailed] = useState<boolean>(false);
@@ -227,9 +231,6 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     return () => {
       if (playerErrorTimerRef.current) {
         clearTimeout(playerErrorTimerRef.current);
-      }
-      if (aoHoldTimerRef.current) {
-        clearTimeout(aoHoldTimerRef.current);
       }
     };
   }, []);
@@ -533,21 +534,43 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           throw new Error(errJson?.error || `HTTP ${res.status}`);
         }
         const resolved: EpisodeSource = await res.json();
-        currentSourceRef.current = resolved;
-        setActiveSource(resolved);
-        const subs = resolved.subtitles || [];
+        const prevSame =
+          currentSourceRef.current &&
+          currentSourceRef.current.malId === anime.malId &&
+          currentSourceRef.current.episode === episode
+            ? currentSourceRef.current
+            : null;
+        const mergedResolved: EpisodeSource = {
+          ...resolved,
+          tracks: {
+            ...(prevSame?.tracks?.AO ? { AO: prevSame.tracks.AO } : {}),
+            ...(prevSame?.tracks?.RU ? { RU: prevSame.tracks.RU } : {}),
+            ...(resolved.tracks || {}),
+          },
+        };
+        currentSourceRef.current = mergedResolved;
+        setActiveSource(mergedResolved);
+        const subs = mergedResolved.subtitles || [];
         setSubtitleTracks(subs);
         setSelectedSubId(subs[0]?.id || null);
         if (subs.length > 0) setSubtitlesEnabled(true);
 
+        const epTag = `${anime.malId}:${episode}`;
         const sp = savedProgressRef.current;
         const savedAnimeAudio = await getPreferredAudioForAnime(anime.malId);
-        const audioPref = savedAnimeAudio || sp?.preferredAudio || '';
-        const avail = Object.keys(resolved.tracks || {});
-        const defaultPref = avail.includes('EN') ? 'EN' : avail[0] || 'JP';
-        setSelectedAudio(audioPref && avail.includes(audioPref) ? audioPref : defaultPref);
+        const shouldKeepOther =
+          userExplicitAudioEpRef.current === epTag ||
+          selectedAudioRef.current === 'AO' ||
+          selectedAudioRef.current === 'RU' ||
+          savedAnimeAudio === 'RU';
+        if (!shouldKeepOther) {
+          const audioPref = savedAnimeAudio || sp?.preferredAudio || '';
+          const avail = Object.keys(mergedResolved.tracks || {});
+          const defaultPref = avail.includes('EN') ? 'EN' : avail[0] || 'JP';
+          setSelectedAudio(audioPref && avail.includes(audioPref) ? audioPref : defaultPref);
+        }
         setSnifferOpen(false);
-        ensureAutoRussianSubtitles(resolved);
+        ensureAutoRussianSubtitles(mergedResolved);
       } catch (err: any) {
         setSnifferOpen(false);
         setPlayerError(
@@ -564,21 +587,44 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
     const direct = await resolveAnikotoEpisodeDirect(anime, episode, explicitBase);
     if (direct && Object.keys(direct.tracks || {}).length > 0) {
-      currentSourceRef.current = direct;
-      setActiveSource(direct);
-      const subs = direct.subtitles || [];
+      const prevSame =
+        currentSourceRef.current &&
+        currentSourceRef.current.malId === anime.malId &&
+        currentSourceRef.current.episode === episode
+          ? currentSourceRef.current
+          : null;
+      const mergedDirect: EpisodeSource = {
+        ...direct,
+        tracks: {
+          ...(prevSame?.tracks?.AO ? { AO: prevSame.tracks.AO } : {}),
+          ...(prevSame?.tracks?.RU ? { RU: prevSame.tracks.RU } : {}),
+          ...(direct.tracks || {}),
+        },
+      };
+      currentSourceRef.current = mergedDirect;
+      setActiveSource(mergedDirect);
+      const subs = mergedDirect.subtitles || [];
       setSubtitleTracks(subs);
       setSelectedSubId(subs[0]?.id || null);
       if (subs.length > 0) setSubtitlesEnabled(true);
 
+      const epTag = `${anime.malId}:${episode}`;
       const sp = savedProgressRef.current;
       const savedAnimeAudio = await getPreferredAudioForAnime(anime.malId);
-      const audioPref = savedAnimeAudio || sp?.preferredAudio || '';
-      const avail = Object.keys(direct.tracks || {});
-      const defaultPref = avail.includes('EN') ? 'EN' : avail[0] || 'JP';
-      setSelectedAudio(audioPref && avail.includes(audioPref) ? audioPref : defaultPref);
+      const shouldKeepOther =
+        userExplicitAudioEpRef.current === epTag ||
+        selectedAudioRef.current === 'AO' ||
+        selectedAudioRef.current === 'RU' ||
+        (savedAnimeAudio === 'AO' && animeonLoggedIn) ||
+        savedAnimeAudio === 'RU';
+      if (!shouldKeepOther) {
+        const audioPref = savedAnimeAudio || sp?.preferredAudio || '';
+        const avail = Object.keys(mergedDirect.tracks || {});
+        const defaultPref = avail.includes('EN') ? 'EN' : avail[0] || 'JP';
+        setSelectedAudio(audioPref && avail.includes(audioPref) ? audioPref : defaultPref);
+      }
       setSnifferOpen(false);
-      ensureAutoRussianSubtitles(direct);
+      ensureAutoRussianSubtitles(mergedDirect);
       return;
     }
 
@@ -622,14 +668,14 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     if (aoAnimeIdRef.current !== nextMalId) {
       aoAnimeIdRef.current = nextMalId;
       setAoPageUrl(null);
+      setAoMeta(null);
+      setIsOfficialRuLicense(false);
     }
     setAoResolved(null);
     setAoResolving(false);
-    setAoHoldFallback(false);
-    if (aoHoldTimerRef.current) {
-      clearTimeout(aoHoldTimerRef.current);
-      aoHoldTimerRef.current = null;
-    }
+    setAoSnifferActive(false);
+    pendingAoTrackRef.current = null;
+    userExplicitAudioEpRef.current = '';
     setAoTrackName(null);
     setAoFailed(false);
     setAoSnifferExpanded(false);
@@ -723,14 +769,15 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   useEffect(() => {
     if (
       (selectedAudio === 'RU' && (ruVoiceLoading || resolvingRuStreamId !== null)) ||
-      (selectedAudio === 'AO' && aoResolving)
+      (selectedAudio === 'AO' && (aoResolving || aoSnifferActive))
     ) {
       return;
     }
     if (availableAudioKeys.length > 0 && !availableAudioKeys.includes(selectedAudio)) {
-      setSelectedAudio(availableAudioKeys[0]);
+      const next = availableAudioKeys.includes('EN') ? 'EN' : availableAudioKeys[0];
+      setSelectedAudio(next);
     }
-  }, [availableAudioKeys, selectedAudio, ruVoiceLoading, resolvingRuStreamId, aoResolving]);
+  }, [availableAudioKeys, selectedAudio, ruVoiceLoading, resolvingRuStreamId, aoResolving, aoSnifferActive]);
 
   const parseVariantHeight = (v: VideoStreamVariant): number => {
     if (typeof v.height === 'number' && v.height > 0) return v.height;
@@ -804,8 +851,6 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   }, [currentStreamUri, currentTrackVariants.length]);
 
   const effectiveVideoUri = useMemo(() => {
-    // While briefly holding for AnimeOn 2.0 (1080p) at episode start, don't spin up a temporary fallback video
-    if (aoHoldFallback && selectedAudio !== 'AO') return '';
     if (!currentStreamUri) return '';
     // On native Android AnimeOn 2.0: serve filtered local master-*.m3u8 containing ONLY
     // the locked video height (e.g. 1080p) + ALL audio tracks so ExoPlayer can never drop to 720p/480p.
@@ -829,7 +874,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       return `${currentStreamUri}&quality=${qualityTarget}p`;
     }
     return currentStreamUri;
-  }, [aoHoldFallback, selectedAudio, aoFilteredUri, currentStreamUri, currentTrackVariants.length, qualityTarget]);
+  }, [selectedAudio, aoFilteredUri, currentStreamUri, currentTrackVariants.length, qualityTarget]);
 
   // PC keyboard arrow seeking (Left/Right) + Space play/pause
   useEffect(() => {
@@ -1072,6 +1117,12 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const handleSelectRuVoice = useCallback(
     async (option: RuVoiceOption, preservePos = true, persistChoice = true) => {
       if (!anime) return;
+      if (persistChoice) {
+        userExplicitAudioEpRef.current = `${anime.malId}:${episode}`;
+        pendingAoTrackRef.current = null;
+        setAoSnifferActive(false);
+        setAoResolving(false);
+      }
       setResolvingRuStreamId(option.id);
       setPlayerError(null);
       try {
@@ -1136,7 +1187,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     ]
   );
 
-  // Background fetch of Russian voiceover & dubbing options + strict audio priority for new anime
+  // Background fetch of Russian voiceover & dubbing options (EN -> JP stays default for new anime!)
   useEffect(() => {
     if (!visible || !anime) return;
     let cancelled = false;
@@ -1155,18 +1206,14 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         if (cancelled) return;
         setRuVoiceOptions(opts);
         if (opts.length > 0 && ruAutoAppliedEpRef.current !== epTag) {
+          if (userExplicitAudioEpRef.current === epTag) return;
           const [prefAudio, prefStudio] = await Promise.all([
             getPreferredAudioForAnime(anime.malId),
             getPreferredRuStudioForAnime(anime.malId),
           ]);
-          if (cancelled) return;
+          if (cancelled || userExplicitAudioEpRef.current === epTag) return;
 
-          if (prefStudio?.startsWith('AO:') || prefAudio === 'AO') {
-            return;
-          }
-
-          if (aoHoldFallbackRef.current) {
-            // Defer fallback selection until AnimeOn 2.0 resolves or hold expires
+          if (prefAudio === 'AO' || prefAudio === 'EN' || prefAudio === 'JP') {
             return;
           }
 
@@ -1174,6 +1221,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             ruAutoAppliedEpRef.current = epTag;
             const chosen =
               (prefStudio &&
+                !prefStudio.startsWith('AO:') &&
                 opts.find((o) => o.studio.toLowerCase() === prefStudio.toLowerCase())) ||
               opts.find((o) => o.isDub) ||
               opts[0];
@@ -1181,22 +1229,11 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               handleSelectRuVoice(chosen, true, false);
             }
           } else if (!prefAudio) {
-            // New anime strict priority: RU Dub (unless AO dub already active) -> EN Dub -> JP Orig -> Other RU voiceovers
-            if (aoAutoAppliedEpRef.current === epTag) return;
-            const topDub = opts.find((o) => o.isDub);
-            if (topDub) {
+            // New anime default is EN -> JP. Only fall back to RU if neither EN nor JP exists and Anikoto finished.
+            const curTracks = currentSourceRef.current?.tracks || {};
+            if (!snifferOpen && !curTracks.EN?.length && !curTracks.JP?.length && !curTracks.AO?.length) {
               ruAutoAppliedEpRef.current = epTag;
-              handleSelectRuVoice(topDub, true, false);
-            } else {
-              const curTracks = currentSourceRef.current?.tracks || {};
-              if (curTracks.EN?.length) {
-                setSelectedAudio('EN');
-              } else if (curTracks.JP?.length) {
-                setSelectedAudio('JP');
-              } else if (opts[0]) {
-                ruAutoAppliedEpRef.current = epTag;
-                handleSelectRuVoice(opts[0], true, false);
-              }
+              handleSelectRuVoice(opts[0], true, false);
             }
           }
         }
@@ -1210,67 +1247,23 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [visible, anime?.malId, episode, serverUrl]);
+  }, [visible, anime?.malId, episode, serverUrl, snifferOpen]);
 
-  // Apply deferred RU Dub / EN / JP fallback if AnimeOn 2.0 hold ended without resolving
-  useEffect(() => {
-    if (!visible || !anime || aoHoldFallback || aoResolved || selectedAudio === 'AO') return;
-    if (ruVoiceOptions.length === 0) return;
-    const epTag = `${anime.malId}:${episode}`;
-    if (ruAutoAppliedEpRef.current === epTag || aoAutoAppliedEpRef.current === epTag) return;
-    let cancelled = false;
-    Promise.all([
-      getPreferredAudioForAnime(anime.malId),
-      getPreferredRuStudioForAnime(anime.malId),
-    ]).then(([prefAudio, prefStudio]) => {
-      if (cancelled || aoAutoAppliedEpRef.current === epTag || ruAutoAppliedEpRef.current === epTag) {
-        return;
-      }
-      if (prefStudio?.startsWith('AO:') || prefAudio === 'AO') {
-        if (!aoFailed) return;
-      }
-      if (prefAudio === 'RU') {
-        ruAutoAppliedEpRef.current = epTag;
-        const chosen =
-          (prefStudio &&
-            ruVoiceOptions.find((o) => o.studio.toLowerCase() === prefStudio.toLowerCase())) ||
-          ruVoiceOptions.find((o) => o.isDub) ||
-          ruVoiceOptions[0];
-        if (chosen) handleSelectRuVoice(chosen, true, false);
-      } else if (!prefAudio) {
-        const topDub = ruVoiceOptions.find((o) => o.isDub);
-        if (topDub) {
-          ruAutoAppliedEpRef.current = epTag;
-          handleSelectRuVoice(topDub, true, false);
-        } else {
-          const curTracks = currentSourceRef.current?.tracks || {};
-          if (curTracks.EN?.length) {
-            setSelectedAudio('EN');
-          } else if (curTracks.JP?.length) {
-            setSelectedAudio('JP');
-          } else if (ruVoiceOptions[0]) {
-            ruAutoAppliedEpRef.current = epTag;
-            handleSelectRuVoice(ruVoiceOptions[0], true, false);
-          }
-        }
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [visible, anime?.malId, episode, aoHoldFallback, aoResolved, aoFailed, selectedAudio, ruVoiceOptions, handleSelectRuVoice]);
-
-  // Native-only: pre-flight AnimeOn 2.0 availability and keep ONE warm WebView per anime
+  // Native-only: lightweight JSON pre-flight for AnimeOn 2.0 tracks + RU license check.
+  // NEVER mounts the hidden WebView unless the user explicitly chose AnimeOn ('AO') for this anime!
   useEffect(() => {
     if (!visible || Platform.OS === 'web' || !animeonLoggedIn || !anime) return;
     let cancelled = false;
-    if (aoHoldTimerRef.current) {
-      clearTimeout(aoHoldTimerRef.current);
-      aoHoldTimerRef.current = null;
-    }
-    fetchAnimeOnMeta(anime.malId)
-      .then(async (meta) => {
+    Promise.all([
+      fetchAnimeOnMeta(anime.malId),
+      fetchIsOfficialRuLicense(anime.malId),
+      getPreferredAudioForAnime(anime.malId),
+      getPreferredRuStudioForAnime(anime.malId),
+    ])
+      .then(([meta, officialLic, prefAudio, prefStudio]) => {
         if (cancelled) return;
+        setIsOfficialRuLicense(officialLic);
+        setAoMeta(meta);
         const epSupported =
           meta.hasSelfHosted &&
           Boolean(meta.pageUrl) &&
@@ -1279,55 +1272,69 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         if (!epSupported) {
           setAoPageUrl(null);
           setAoResolving(false);
-          setAoHoldFallback(false);
+          setAoSnifferActive(false);
           setAoFailed(true);
           setAoStatusText('Нет в AnimeOn 2.0 для этой серии');
           return;
         }
         setAoPageUrl(meta.pageUrl);
         setAoFailed(false);
-        setAoResolving(true);
-        setAoStatusText('Подключаем AnimeOn 2.0 (1080p)…');
-        const prefAudio = await getPreferredAudioForAnime(anime.malId);
-        if (cancelled) return;
-        if (prefAudio !== 'EN' && prefAudio !== 'JP') {
-          setAoHoldFallback(true);
-          aoHoldTimerRef.current = setTimeout(() => {
-            aoHoldTimerRef.current = null;
-            setAoHoldFallback(false);
-          }, 4200);
+        const epTag = `${anime.malId}:${episode}`;
+        if (prefAudio === 'AO' && userExplicitAudioEpRef.current !== epTag) {
+          pendingAoTrackRef.current = prefStudio?.startsWith('AO:')
+            ? prefStudio.slice(3).trim()
+            : null;
+          setSelectedAudio('AO');
+          setAoResolving(true);
+          setAoSnifferActive(true);
+          setAoStatusText('Подключаем AnimeOn 2.0 (1080p)…');
         } else {
-          setAoHoldFallback(false);
+          setAoResolving(false);
+          setAoSnifferActive(false);
+          setAoStatusText('Доступно (нажмите на озвучку ниже)');
         }
       })
       .catch(() => {
         if (!cancelled) {
           setAoPageUrl(null);
           setAoResolving(false);
-          setAoHoldFallback(false);
+          setAoSnifferActive(false);
           setAoFailed(true);
           setAoStatusText('Ошибка проверки AnimeOn 2.0');
         }
       });
     return () => {
       cancelled = true;
-      if (aoHoldTimerRef.current) {
-        clearTimeout(aoHoldTimerRef.current);
-        aoHoldTimerRef.current = null;
-      }
     };
   }, [visible, animeonLoggedIn, anime?.malId, episode]);
 
   const sortedAoTracks = useMemo(() => {
-    const raw = aoResolved?.audioTracks || [];
-    return raw
+    const rawList =
+      aoResolved?.audioTracks && aoResolved.audioTracks.length > 0
+        ? aoResolved.audioTracks
+        : (aoMeta?.selfHostedTranslations?.[String(episode)] || []).map((name, idx) => ({
+            index: idx,
+            name,
+            lang: undefined as string | undefined,
+            translation: name,
+            isDefault: idx === 0,
+          }));
+
+    const classifyCtx = { isOfficialRuLicense };
+    return rawList
       .map((t) => {
-        const label = t.name || t.translation || `Дорожка ${t.index + 1}`;
-        const cls = classifyAndScoreRuStudio(label);
-        const isDub = cls.isDub || /дубляж/i.test(`${t.name || ''} ${t.translation || ''}`);
+        const label = (t.name || t.translation || `Дорожка ${t.index + 1}`)
+          .replace(/_TV$/i, '')
+          .trim();
+        const isOrigJp = /^(?:jap|jp|jpn|japanese|оригинал|orig)$/i.test(label);
+        const isEng = /^(?:eng|en|english|английский)$/i.test(label);
+        const cls = classifyAndScoreRuStudio(label, classifyCtx);
+        const isDub = !isOrigJp && !isEng && cls.isDub;
         return {
           ...t,
           displayName: label,
+          isOrigJp,
+          isEng,
           isDub,
           priorityScore: isDub ? Math.max(cls.priorityScore, 1020) : cls.priorityScore,
         };
@@ -1337,20 +1344,20 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         if (b.priorityScore !== a.priorityScore) return b.priorityScore - a.priorityScore;
         return a.displayName.localeCompare(b.displayName, 'ru');
       });
-  }, [aoResolved]);
+  }, [aoResolved, aoMeta, episode, isOfficialRuLicense]);
 
   const fallbackFromAnimeOn = useCallback(() => {
-    const ruDub = ruVoiceOptions.find((o) => o.isDub);
     const curTracks = currentSourceRef.current?.tracks || {};
-    if (ruDub) {
-      handleSelectRuVoice(ruDub, true, false);
-      showAoToast(`AnimeOn недоступен — переключено на ${ruDub.studio}`);
-    } else if (curTracks.EN?.length) {
+    const ruDub = ruVoiceOptions.find((o) => o.isDub);
+    if (curTracks.EN?.length) {
       setSelectedAudio('EN');
       showAoToast('AnimeOn недоступен — переключено на EN');
     } else if (curTracks.JP?.length) {
       setSelectedAudio('JP');
       showAoToast('AnimeOn недоступен — переключено на JP');
+    } else if (ruDub) {
+      handleSelectRuVoice(ruDub, true, false);
+      showAoToast(`AnimeOn недоступен — переключено на ${ruDub.studio}`);
     } else if (ruVoiceOptions[0]) {
       handleSelectRuVoice(ruVoiceOptions[0], true, false);
       showAoToast(`AnimeOn недоступен — переключено на ${ruVoiceOptions[0].studio}`);
@@ -1402,13 +1409,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const handleAoResolved = useCallback(
     async (resolved: AnimeOnResolved) => {
       if (!anime) return;
-      setAoResolving(false);
-      setAoHoldFallback(false);
-      if (aoHoldTimerRef.current) {
-        clearTimeout(aoHoldTimerRef.current);
-        aoHoldTimerRef.current = null;
-      }
+      // Immediately unmount the hidden WebView once hls_url is captured!
+      setAoSnifferActive(false);
       setAoSnifferExpanded(false);
+      setAoResolving(false);
       setAoFailed(false);
       setAoErrorReason('');
       setAoStatusText('1080p поток готов');
@@ -1485,8 +1489,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       }
 
       const epTag = `${anime.malId}:${episode}`;
-      if (aoAutoAppliedEpRef.current === epTag) {
-        // Silent refresh (e.g. token expiry) — preserve current selection
+      const shouldApplyNow =
+        selectedAudioRef.current === 'AO' || pendingAoTrackRef.current !== null;
+      if (!shouldApplyNow) {
+        // User already switched away (e.g. to EN/JP/RU) — keep AO cached without hijacking audio
         return;
       }
 
@@ -1495,11 +1501,16 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         getPreferredRuStudioForAnime(anime.malId),
       ]);
 
+      const classifyCtx = { isOfficialRuLicense };
       const ranked = (resolved.audioTracks || [])
         .map((t) => {
-          const label = t.name || t.translation || `Дорожка ${t.index + 1}`;
-          const cls = classifyAndScoreRuStudio(label);
-          const isDub = cls.isDub || /дубляж/i.test(`${t.name || ''} ${t.translation || ''}`);
+          const label = (t.name || t.translation || `Дорожка ${t.index + 1}`)
+            .replace(/_TV$/i, '')
+            .trim();
+          const isOrigJp = /^(?:jap|jp|jpn|japanese|оригинал|orig)$/i.test(label);
+          const isEng = /^(?:eng|en|english|английский)$/i.test(label);
+          const cls = classifyAndScoreRuStudio(label, classifyCtx);
+          const isDub = !isOrigJp && !isEng && cls.isDub;
           return { ...t, displayName: label, isDub, priorityScore: cls.priorityScore };
         })
         .sort((a, b) => {
@@ -1513,70 +1524,64 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         ranked.find((t) => t.isDefault) ||
         ranked[0];
 
-      if (prefStudio && prefStudio.startsWith('AO:')) {
-        const wanted = prefStudio.slice(3).trim().toLowerCase();
-        const found =
-          ranked.find((t) => t.displayName.toLowerCase() === wanted) ||
-          ranked.find((t) => t.isDub) ||
-          defaultTrack;
-        aoAutoAppliedEpRef.current = epTag;
-        if (found) setAoTrackName(found.displayName);
-        setSelectedAudio('AO');
-      } else if (prefAudio === 'AO') {
-        const chosen = ranked.find((t) => t.isDub) || defaultTrack;
-        aoAutoAppliedEpRef.current = epTag;
-        if (chosen) setAoTrackName(chosen.displayName);
-        setSelectedAudio('AO');
-      } else if (!prefAudio) {
-        const topDub = ranked.find((t) => t.isDub);
-        if (topDub) {
-          // 1080p AnimeOn dub beats Kodik 720p dub
-          aoAutoAppliedEpRef.current = epTag;
-          setAoTrackName(topDub.displayName);
-          setSelectedAudio('AO');
-        }
+      const wantedName =
+        pendingAoTrackRef.current ||
+        (prefAudio === 'AO' && prefStudio?.startsWith('AO:') ? prefStudio.slice(3).trim() : null);
+      pendingAoTrackRef.current = null;
+
+      // Re-check in case user switched away while awaiting AsyncStorage
+      if (selectedAudioRef.current !== 'AO' && !wantedName) {
+        return;
       }
+
+      const matched = wantedName
+        ? ranked.find((t) => t.displayName.toLowerCase() === wantedName.toLowerCase())
+        : null;
+      const chosen = matched || ranked.find((t) => t.isDub) || defaultTrack;
+      aoAutoAppliedEpRef.current = epTag;
+      if (chosen) setAoTrackName(chosen.displayName);
+      setSelectedAudio('AO');
     },
-    [anime, episode, durationSec, aoRequestKey]
+    [anime, episode, durationSec, aoRequestKey, isOfficialRuLicense]
   );
 
   const handleAoError = useCallback(
     (reason: string) => {
       setAoResolving(false);
-      setAoHoldFallback(false);
-      if (aoHoldTimerRef.current) {
-        clearTimeout(aoHoldTimerRef.current);
-        aoHoldTimerRef.current = null;
-      }
       setAoSnifferExpanded(false);
       setAoErrorReason(reason);
       if (reason === 'login_required') {
+        setAoSnifferActive(false);
         setAoFailed(true);
         setAoStatusText('Требуется вход в AnimeOn');
         showAoToast('Войди в AnimeOn в Источниках (или нажми «Открыть окно»)');
-        if (selectedAudio === 'AO') {
+        if (selectedAudioRef.current === 'AO') {
+          pendingAoTrackRef.current = null;
           fallbackFromAnimeOn();
         }
         return;
       }
-      if (selectedAudio === 'AO' && aoRetryCountRef.current < 1 && aoPageUrl) {
+      if (selectedAudioRef.current === 'AO' && aoRetryCountRef.current < 1 && aoPageUrl) {
         aoRetryCountRef.current += 1;
         setAoStatusText('Повторный запрос 1080p…');
         setAoRequestKey((k) => k + 1);
         setAoResolving(true);
+        setAoSnifferActive(true);
         return;
       }
+      setAoSnifferActive(false);
       setAoFailed(true);
       setAoStatusText(
         reason === 'timeout'
           ? 'AnimeOn 2.0 не ответил (таймаут)'
           : `Ошибка AnimeOn 2.0 (${reason})`
       );
-      if (selectedAudio === 'AO') {
+      if (selectedAudioRef.current === 'AO') {
+        pendingAoTrackRef.current = null;
         fallbackFromAnimeOn();
       }
     },
-    [selectedAudio, aoPageUrl, showAoToast, fallbackFromAnimeOn]
+    [aoPageUrl, showAoToast, fallbackFromAnimeOn]
   );
 
   const handleAoRetry = useCallback(() => {
@@ -1588,13 +1593,16 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     if (aoPageUrl) {
       setAoRequestKey((k) => k + 1);
       setAoResolving(true);
+      setAoSnifferActive(true);
     } else {
       fetchAnimeOnMeta(anime.malId)
         .then((meta) => {
+          setAoMeta(meta);
           if (meta.pageUrl && meta.hasSelfHosted) {
             setAoPageUrl(meta.pageUrl);
             setAoRequestKey((k) => k + 1);
             setAoResolving(true);
+            setAoSnifferActive(true);
           } else {
             setAoFailed(true);
             setAoStatusText('Тайтл не найден на AnimeOn');
@@ -1615,6 +1623,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       setAoFailed(false);
       setAoErrorReason('');
       setAoSnifferExpanded(true);
+      setAoSnifferActive(true);
       setAoRequestKey((k) => k + 1);
       setAoResolving(true);
     };
@@ -1622,6 +1631,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       startExpanded(aoPageUrl);
     } else {
       fetchAnimeOnMeta(anime.malId).then((meta) => {
+        setAoMeta(meta);
         if (meta.pageUrl) startExpanded(meta.pageUrl);
         else showAoToast('Тайтл не найден на AnimeOn');
       });
@@ -1630,17 +1640,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
   const handleSelectAoTrack = useCallback(
     (trackName: string) => {
-      if (!anime || !aoResolved) return;
-      if (
-        aoResolved.exp > 0 &&
-        aoResolved.exp * 1000 - Date.now() < 60000 &&
-        aoPageUrl &&
-        aoRetryCountRef.current < 1
-      ) {
-        aoRetryCountRef.current += 1;
-        setAoRequestKey((k) => k + 1);
-        setAoResolving(true);
-      }
+      if (!anime) return;
+      userExplicitAudioEpRef.current = `${anime.malId}:${episode}`;
       const nowPos = isEmbedMode
         ? currentTimeSec
         : videoRef.current?.getCurrentTime() ?? currentTimeSec;
@@ -1653,9 +1654,48 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       savePreferredAudioForAnime(anime.malId, 'AO').catch(() => {});
       savePreferredRuStudioForAnime(anime.malId, `AO:${trackName}`).catch(() => {});
       persistCurrentProgress(nowPos, durationSec, 'AO', subtitleOffsetSec);
+
+      const isExpired =
+        Boolean(aoResolved?.exp) && aoResolved!.exp * 1000 - Date.now() < 60000;
+      if (!aoResolved || isExpired) {
+        pendingAoTrackRef.current = trackName;
+        setAoFailed(false);
+        setAoErrorReason('');
+        setAoStatusText('Подключаем AnimeOn 2.0 (1080p)…');
+        if (aoPageUrl) {
+          setAoRequestKey((k) => k + 1);
+          setAoResolving(true);
+          setAoSnifferActive(true);
+        } else {
+          setAoResolving(true);
+          fetchAnimeOnMeta(anime.malId)
+            .then((meta) => {
+              setAoMeta(meta);
+              if (meta.pageUrl && meta.hasSelfHosted) {
+                setAoPageUrl(meta.pageUrl);
+                setAoRequestKey((k) => k + 1);
+                setAoSnifferActive(true);
+              } else {
+                setAoResolving(false);
+                setAoSnifferActive(false);
+                setAoFailed(true);
+                pendingAoTrackRef.current = null;
+                fallbackFromAnimeOn();
+              }
+            })
+            .catch(() => {
+              setAoResolving(false);
+              setAoSnifferActive(false);
+              setAoFailed(true);
+              pendingAoTrackRef.current = null;
+              fallbackFromAnimeOn();
+            });
+        }
+      }
     },
     [
       anime,
+      episode,
       aoResolved,
       aoPageUrl,
       isEmbedMode,
@@ -1663,6 +1703,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       durationSec,
       subtitleOffsetSec,
       persistCurrentProgress,
+      fallbackFromAnimeOn,
     ]
   );
 
@@ -1684,6 +1725,12 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   };
 
   const handleSwitchAudio = async (nextAudio: string) => {
+    if (anime) {
+      userExplicitAudioEpRef.current = `${anime.malId}:${episode}`;
+    }
+    pendingAoTrackRef.current = null;
+    setAoSnifferActive(false);
+    setAoResolving(false);
     if (nextAudio === selectedAudio) return;
     const nowPos = isEmbedMode
       ? currentTimeSec
@@ -2369,14 +2416,21 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       onRequestClose={handleClose}
     >
       <View style={styles.root}>
-        {/* Persistent warm AnimeOn 2.0 WebView mounted FIRST so opaque <VideoSurface> covers it */}
-        {visible && Platform.OS !== 'web' && animeonLoggedIn && aoPageUrl ? (
+        {/* On-demand AnimeOn 2.0 WebView: mounted ONLY while resolving or manually opened */}
+        {visible &&
+        Platform.OS !== 'web' &&
+        animeonLoggedIn &&
+        aoPageUrl &&
+        (aoSnifferActive || aoSnifferExpanded) ? (
           <AnimeOnStreamSniffer
             pageUrl={aoPageUrl}
             episode={episode}
             requestKey={aoRequestKey}
             expanded={aoSnifferExpanded}
-            onCloseExpanded={() => setAoSnifferExpanded(false)}
+            onCloseExpanded={() => {
+              setAoSnifferExpanded(false);
+              if (!aoResolving) setAoSnifferActive(false);
+            }}
             onStatus={(txt) => setAoStatusText(txt)}
             onResolved={handleAoResolved}
             onError={handleAoError}
@@ -2511,6 +2565,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                       aoRetryCountRef.current += 1;
                       setAoRequestKey((k) => k + 1);
                       setAoResolving(true);
+                      setAoSnifferActive(true);
                       return;
                     }
                     setAoFailed(true);
@@ -2522,7 +2577,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               />
             ) : (
               <View style={styles.emptyVideoPlaceholder}>
-                {aoHoldFallback || (aoResolving && selectedAudio === 'AO') ? (
+                {aoResolving && selectedAudio === 'AO' ? (
                   <>
                     <ActivityIndicator size="large" color={COLORS.accent} style={{ marginBottom: 14 }} />
                     <Text style={styles.emptyVideoTitle}>
@@ -3325,11 +3380,15 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         {/* Unified Voiceover & Audio Drawer: RU Dub -> EN Dub -> JP Orig -> Other RU Voices */}
         {activeDrawer === 'ru_voice' && (() => {
           const aoDubTracks = sortedAoTracks.filter((t) => t.isDub);
-          const aoOtherTracks = sortedAoTracks.filter((t) => !t.isDub);
+          const aoEngTracks = sortedAoTracks.filter((t) => t.isEng);
+          const aoJpTracks = sortedAoTracks.filter((t) => t.isOrigJp);
+          const aoOtherTracks = sortedAoTracks.filter(
+            (t) => !t.isDub && !t.isEng && !t.isOrigJp
+          );
           const ruDubOptions = ruVoiceOptions.filter((o) => o.isDub);
           const ruOtherOptions = ruVoiceOptions.filter((o) => !o.isDub);
-          const hasEn = availableAudioKeys.includes('EN');
-          const hasJp = availableAudioKeys.includes('JP');
+          const hasEn = availableAudioKeys.includes('EN') || aoEngTracks.length > 0;
+          const hasJp = availableAudioKeys.includes('JP') || aoJpTracks.length > 0;
 
           return (
             <View style={styles.drawer}>
@@ -3356,7 +3415,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                           ? aoStatusText || 'Загружаем 1080p поток…'
                           : aoFailed
                           ? aoStatusText || `Ошибка (${aoErrorReason || 'не найдено'})`
-                          : 'Ожидание…'}
+                          : sortedAoTracks.length > 0
+                          ? `Доступно • ${sortedAoTracks.length} дорожек (нажми для запуска)`
+                          : aoStatusText || 'Ожидание…'}
                       </Text>
                     </View>
                     <TouchableOpacity
@@ -3389,7 +3450,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                           >
                             <View style={styles.ruVoiceRowMeta}>
                               <Text style={styles.ruVoiceStudioText}>{t.displayName}</Text>
-                              <Text style={styles.ruVoicePlayerText}>AnimeOn 2.0 • Мгновенное переключение</Text>
+                              <Text style={styles.ruVoicePlayerText}>
+                                {aoResolved ? 'AnimeOn 2.0 • Мгновенное переключение' : 'AnimeOn 2.0 • Загрузит 1080p по клику'}
+                              </Text>
                             </View>
                             <View style={styles.ruVoiceBadges}>
                               <View style={styles.hdBadge}>
@@ -3438,19 +3501,44 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 {hasEn && (
                   <View style={styles.voiceSection}>
                     <Text style={styles.voiceSectionTitle}>🇬🇧 АНГЛИЙСКИЙ ДУБЛЯЖ</Text>
-                    <TouchableOpacity
-                      style={[styles.ruVoiceRow, selectedAudio === 'EN' && styles.ruVoiceRowActive]}
-                      onPress={() => {
-                        handleSwitchAudio('EN');
-                        setActiveDrawer('none');
-                      }}
-                    >
-                      <View style={styles.ruVoiceRowMeta}>
-                        <Text style={styles.ruVoiceStudioText}>English Dub</Text>
-                        <Text style={styles.ruVoicePlayerText}>Anikoto Direct</Text>
-                      </View>
-                      {selectedAudio === 'EN' && <Text style={styles.ruVoiceActiveMark}>✓</Text>}
-                    </TouchableOpacity>
+                    <View style={styles.ruVoiceList}>
+                      {availableAudioKeys.includes('EN') && (
+                        <TouchableOpacity
+                          style={[styles.ruVoiceRow, selectedAudio === 'EN' && styles.ruVoiceRowActive]}
+                          onPress={() => {
+                            handleSwitchAudio('EN');
+                            setActiveDrawer('none');
+                          }}
+                        >
+                          <View style={styles.ruVoiceRowMeta}>
+                            <Text style={styles.ruVoiceStudioText}>English Dub</Text>
+                            <Text style={styles.ruVoicePlayerText}>Anikoto Direct</Text>
+                          </View>
+                          {selectedAudio === 'EN' && <Text style={styles.ruVoiceActiveMark}>✓</Text>}
+                        </TouchableOpacity>
+                      )}
+                      {aoEngTracks.map((t) => {
+                        const active = selectedAudio === 'AO' && aoTrackName === t.displayName;
+                        return (
+                          <TouchableOpacity
+                            key={`ao-eng-${t.index}-${t.displayName}`}
+                            style={[styles.ruVoiceRow, active && styles.ruVoiceRowActive]}
+                            onPress={() => handleSelectAoTrack(t.displayName)}
+                          >
+                            <View style={styles.ruVoiceRowMeta}>
+                              <Text style={styles.ruVoiceStudioText}>English Dub</Text>
+                              <Text style={styles.ruVoicePlayerText}>AnimeOn 2.0 • 1080p</Text>
+                            </View>
+                            <View style={styles.ruVoiceBadges}>
+                              <View style={styles.hdBadge}>
+                                <Text style={styles.hdBadgeText}>1080p</Text>
+                              </View>
+                              {active && <Text style={styles.ruVoiceActiveMark}>✓</Text>}
+                            </View>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
                   </View>
                 )}
 
@@ -3458,19 +3546,44 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 {hasJp && (
                   <View style={styles.voiceSection}>
                     <Text style={styles.voiceSectionTitle}>🇯🇵 ОРИГИНАЛ</Text>
-                    <TouchableOpacity
-                      style={[styles.ruVoiceRow, selectedAudio === 'JP' && styles.ruVoiceRowActive]}
-                      onPress={() => {
-                        handleSwitchAudio('JP');
-                        setActiveDrawer('none');
-                      }}
-                    >
-                      <View style={styles.ruVoiceRowMeta}>
-                        <Text style={styles.ruVoiceStudioText}>Японский оригинал</Text>
-                        <Text style={styles.ruVoicePlayerText}>Anikoto Direct</Text>
-                      </View>
-                      {selectedAudio === 'JP' && <Text style={styles.ruVoiceActiveMark}>✓</Text>}
-                    </TouchableOpacity>
+                    <View style={styles.ruVoiceList}>
+                      {availableAudioKeys.includes('JP') && (
+                        <TouchableOpacity
+                          style={[styles.ruVoiceRow, selectedAudio === 'JP' && styles.ruVoiceRowActive]}
+                          onPress={() => {
+                            handleSwitchAudio('JP');
+                            setActiveDrawer('none');
+                          }}
+                        >
+                          <View style={styles.ruVoiceRowMeta}>
+                            <Text style={styles.ruVoiceStudioText}>Японский оригинал</Text>
+                            <Text style={styles.ruVoicePlayerText}>Anikoto Direct</Text>
+                          </View>
+                          {selectedAudio === 'JP' && <Text style={styles.ruVoiceActiveMark}>✓</Text>}
+                        </TouchableOpacity>
+                      )}
+                      {aoJpTracks.map((t) => {
+                        const active = selectedAudio === 'AO' && aoTrackName === t.displayName;
+                        return (
+                          <TouchableOpacity
+                            key={`ao-jp-${t.index}-${t.displayName}`}
+                            style={[styles.ruVoiceRow, active && styles.ruVoiceRowActive]}
+                            onPress={() => handleSelectAoTrack(t.displayName)}
+                          >
+                            <View style={styles.ruVoiceRowMeta}>
+                              <Text style={styles.ruVoiceStudioText}>Японский оригинал</Text>
+                              <Text style={styles.ruVoicePlayerText}>AnimeOn 2.0 • 1080p</Text>
+                            </View>
+                            <View style={styles.ruVoiceBadges}>
+                              <View style={styles.hdBadge}>
+                                <Text style={styles.hdBadgeText}>1080p</Text>
+                              </View>
+                              {active && <Text style={styles.ruVoiceActiveMark}>✓</Text>}
+                            </View>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
                   </View>
                 )}
 
@@ -3495,7 +3608,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                             >
                               <View style={styles.ruVoiceRowMeta}>
                                 <Text style={styles.ruVoiceStudioText}>{t.displayName}</Text>
-                                <Text style={styles.ruVoicePlayerText}>AnimeOn 2.0 • Мгновенное переключение</Text>
+                                <Text style={styles.ruVoicePlayerText}>
+                                  {aoResolved ? 'AnimeOn 2.0 • Мгновенное переключение' : 'AnimeOn 2.0 • Загрузит 1080p по клику'}
+                                </Text>
                               </View>
                               <View style={styles.ruVoiceBadges}>
                                 <View style={styles.hdBadge}>

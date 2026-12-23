@@ -69,7 +69,49 @@ export function decodeKodikSrc(enc: string): string {
   return '';
 }
 
-export function classifyAndScoreRuStudio(rawDubbing: string): {
+export interface RuStudioClassifyContext {
+  isOfficialRuLicense?: boolean;
+}
+
+const officialRuLicenseCache = new Map<string, boolean>();
+const OFFICIAL_RU_LICENSOR_RE =
+  /кинопоиск|kinopoisk|\bdeep\b|вольга|экспонента|пионер|capella|истари|каро|русский\s*репортаж|reanimedia|реанимедиа/i;
+
+export async function fetchIsOfficialRuLicense(malId: string): Promise<boolean> {
+  const key = String(malId || '').trim();
+  if (!key) return false;
+  if (officialRuLicenseCache.has(key)) {
+    return officialRuLicenseCache.get(key) === true;
+  }
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 2500) : null;
+  try {
+    const res = await fetch(`https://shikimori.one/api/animes/${encodeURIComponent(key)}`, {
+      headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' },
+      ...(ctrl ? { signal: ctrl.signal } : {}),
+    });
+    if (!res.ok) {
+      officialRuLicenseCache.set(key, false);
+      return false;
+    }
+    const data = await res.json();
+    const licensors: string[] = Array.isArray(data?.licensors)
+      ? data.licensors.map((x: any) => String(x || ''))
+      : [];
+    const matched = licensors.some((l) => OFFICIAL_RU_LICENSOR_RE.test(l));
+    officialRuLicenseCache.set(key, matched);
+    return matched;
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function classifyAndScoreRuStudio(
+  rawDubbing: string,
+  ctx?: RuStudioClassifyContext
+): {
   studio: string;
   isDub: boolean;
   priorityScore: number;
@@ -79,29 +121,38 @@ export function classifyAndScoreRuStudio(rawDubbing: string): {
     .replace(/^(?:Озвучка|Дубляж)\s+/i, '')
     .trim() || raw || 'RU Озвучка';
 
-  const isExplicitDub = /дубляж|dubbing/i.test(raw);
-  const isKnownDubStudio =
-    /studioband|studio\s*band|студийная\s*банда|flarrow|crunchyroll|реанимедиа|reanimedia|мосфильм|невафильм|пифагор|red\s*head\s*sound|\brhs\b|force\s*media|дубляжная|\bdeep\b|рудуб|rudub|кириллица|искусство\s*дубляжа|св-дубль|арк-тв|hdrezka/i.test(
+  const isExplicitDub =
+    /(?:^|[\s([\-–])(?:полный\s+)?дубляж(?:$|[\s)\]\-–,.])|дублированн|полное\s+дублирование/i.test(
       raw
     );
-  const isDub = isExplicitDub || isKnownDubStudio;
+  const isKnownVoiceover =
+    /amazing\s*dubbing|anilibria|анилибрия|anidub|dream\s*cast|shiza|anistar|animevost|animedia|onwave|anibaza|anifilm|anirise|anilot|anifame|aniplague|kansai|youkai|dubclub|tvshows|\b2x2\b|\bjam\b|winmedia|hdrezka|bebradub|fumodub|freedub|kriodub|2d-dub|nomi\s*dub|бубняж|комната\s*диди|кладбище\s*топовых/i.test(
+      raw
+    );
+  const isAlwaysDubStudio =
+    /flarrow|crunchyroll|реанимедиа|reanimedia|мосфильм|невафильм|пифагор|red\s*head\s*sound|\brhs\b|force\s*media|дубляжная|\bdeep\b|рудуб|rudub|кириллица|искусство\s*дубляжа|св-дубль|арк-тв/i.test(
+      raw
+    );
+  const isAmberDub = /\bamber\b|амбер/i.test(raw) && Boolean(ctx?.isOfficialRuLicense);
+  const isDub = isExplicitDub || (!isKnownVoiceover && (isAlwaysDubStudio || isAmberDub));
 
   let score = 100;
   if (isDub) {
-    if (/дубляж/i.test(raw)) score = 1200;
-    else if (/studioband|studio\s*band|студийная\s*банда/i.test(raw)) score = 1180;
+    if (isExplicitDub) score = 1200;
     else if (/flarrow|реанимедиа|reanimedia/i.test(raw)) score = 1150;
     else if (/crunchyroll/i.test(raw)) score = 1130;
     else if (/red\s*head\s*sound|\brhs\b|мосфильм|невафильм|пифагор/i.test(raw)) score = 1110;
-    else if (/дубляжная|force\s*media|\bdeep\b|hdrezka/i.test(raw)) score = 1080;
+    else if (/\bamber\b|амбер/i.test(raw)) score = 1095;
+    else if (/дубляжная|force\s*media|\bdeep\b/i.test(raw)) score = 1080;
     else score = 1020;
   } else {
     const multiVoiceRanking: [RegExp, number][] = [
+      [/studioband|studio\s*band|студийная\s*банда/i, 880],
+      [/\bamber\b|амбер/i, 860],
       [/anilibria|анилибрия/i, 850],
       [/dream\s*cast/i, 820],
       [/\bjam\b/i, 790],
       [/tvshows/i, 760],
-      [/amber/i, 730],
       [/anidub/i, 700],
       [/shiza/i, 670],
       [/onwave/i, 640],
@@ -307,8 +358,10 @@ export async function fetchRuVoiceOptions(params: {
 
   if (Platform.OS === 'web') return [];
 
-  // Native direct parallel lookup: AniLibria 1080p + AnimeOn + YummyAnime
-  const fetchYaniNative = async (): Promise<RuVoiceOption[]> => {
+  // Native direct parallel lookup: AniLibria 1080p + AnimeOn + YummyAnime + RU license check
+  const fetchYaniNative = async (): Promise<
+    Array<{ id: string; rawDubbing: string; player: string; embedUrl: string }>
+  > => {
     let yaniId = params.malId ? yaniIdCache.get(params.malId) || '' : '';
     if (!yaniId) {
       const queries = [params.titleRu, params.titleEn, params.titleRomaji]
@@ -344,7 +397,7 @@ export async function fetchRuVoiceOptions(params: {
       if (!vRes.ok) return [];
       const vJson = await vRes.json();
       const videos = Array.isArray(vJson?.response) ? vJson.response : [];
-      const out: RuVoiceOption[] = [];
+      const out: Array<{ id: string; rawDubbing: string; player: string; embedUrl: string }> = [];
       for (const v of videos) {
         if (!v || String(v.number) !== String(params.episode)) continue;
         const playerName = String(v.data?.player || '');
@@ -352,15 +405,11 @@ export async function fetchRuVoiceOptions(params: {
         if (!/kodik/i.test(playerName)) continue;
         if (!rawDub || /субтитр|\bsub\b|\bsubs\b/i.test(rawDub)) continue;
         if (typeof v.iframe_url !== 'string' || !v.iframe_url) continue;
-        const cls = classifyAndScoreRuStudio(rawDub);
         out.push({
-          id: `kodik-${v.video_id || cls.studio.toLowerCase()}`,
-          studio: cls.studio,
+          id: `kodik-${v.video_id || rawDub.toLowerCase().replace(/\s+/g, '-')}`,
           rawDubbing: rawDub,
           player: playerName,
           embedUrl: v.iframe_url.startsWith('//') ? `https:${v.iframe_url}` : v.iframe_url,
-          isDub: cls.isDub,
-          priorityScore: cls.priorityScore,
         });
       }
       return out;
@@ -369,7 +418,9 @@ export async function fetchRuVoiceOptions(params: {
     }
   };
 
-  const fetchAnimeOnNative = async (): Promise<RuVoiceOption[]> => {
+  const fetchAnimeOnNative = async (): Promise<
+    Array<{ cleanName: string; player: string; embedUrl: string }>
+  > => {
     if (!params.malId) return [];
     try {
       const res = await fetch(
@@ -379,21 +430,16 @@ export async function fetchRuVoiceOptions(params: {
       if (!res.ok) return [];
       const info = await res.json();
       if (!info?.translations || typeof info.translations !== 'object') return [];
-      const out: RuVoiceOption[] = [];
+      const out: Array<{ cleanName: string; player: string; embedUrl: string }> = [];
       for (const [trName, trData] of Object.entries<any>(info.translations)) {
         if (/subtitle|субтитр|\bsub\b|\bsubs\b/i.test(trName)) continue;
         const epLink = trData?.episodes?.[String(params.episode)]?.link;
         if (typeof epLink !== 'string' || !epLink) continue;
         const cleanName = trName.replace(/_TV$/i, '').trim();
-        const cls = classifyAndScoreRuStudio(cleanName);
         out.push({
-          id: `ao-${params.malId}-${cleanName.toLowerCase().replace(/\s+/g, '-')}-${params.episode}`,
-          studio: cls.studio,
-          rawDubbing: cleanName,
+          cleanName,
           player: info.has_self_hosted ? 'AnimeOn / Kodik' : 'Kodik',
           embedUrl: epLink.startsWith('//') ? `https:${epLink}` : epLink,
-          isDub: cls.isDub,
-          priorityScore: cls.priorityScore,
         });
       }
       return out;
@@ -402,7 +448,7 @@ export async function fetchRuVoiceOptions(params: {
     }
   };
 
-  const [alOpts, aoOpts, yaniOpts] = await Promise.all([
+  const [alOpts, aoRaw, yaniRaw, isOfficialRuLicense] = await Promise.all([
     fetchAnilibriaEpisodeOption({
       episode: params.episode,
       titleRu: params.titleRu,
@@ -412,7 +458,34 @@ export async function fetchRuVoiceOptions(params: {
     }),
     fetchAnimeOnNative(),
     fetchYaniNative(),
+    fetchIsOfficialRuLicense(params.malId),
   ]);
+
+  const classifyCtx: RuStudioClassifyContext = { isOfficialRuLicense };
+  const aoOpts: RuVoiceOption[] = aoRaw.map((item) => {
+    const cls = classifyAndScoreRuStudio(item.cleanName, classifyCtx);
+    return {
+      id: `ao-${params.malId}-${item.cleanName.toLowerCase().replace(/\s+/g, '-')}-${params.episode}`,
+      studio: cls.studio,
+      rawDubbing: item.cleanName,
+      player: item.player,
+      embedUrl: item.embedUrl,
+      isDub: cls.isDub,
+      priorityScore: cls.priorityScore,
+    };
+  });
+  const yaniOpts: RuVoiceOption[] = yaniRaw.map((item) => {
+    const cls = classifyAndScoreRuStudio(item.rawDubbing, classifyCtx);
+    return {
+      id: item.id,
+      studio: cls.studio,
+      rawDubbing: item.rawDubbing,
+      player: item.player,
+      embedUrl: item.embedUrl,
+      isDub: cls.isDub,
+      priorityScore: cls.priorityScore,
+    };
+  });
 
   const byStudio = new Map<string, RuVoiceOption>();
   const upsert = (opt: RuVoiceOption) => {

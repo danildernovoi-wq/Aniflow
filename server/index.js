@@ -1345,32 +1345,72 @@ async function handleSubtitleTranslate(req, res) {
 
 const yaniIdCacheNode = new Map();
 
-function classifyAndScoreRuStudioNode(rawDubbing) {
+const officialRuLicenseCacheNode = new Map();
+const OFFICIAL_RU_LICENSOR_RE_NODE =
+  /кинопоиск|kinopoisk|\bdeep\b|вольга|экспонента|пионер|capella|истари|каро|русский\s*репортаж|reanimedia|реанимедиа/i;
+
+async function fetchIsOfficialRuLicenseNode(malId) {
+  const key = String(malId || '').trim();
+  if (!key) return false;
+  if (officialRuLicenseCacheNode.has(key)) {
+    return officialRuLicenseCacheNode.get(key) === true;
+  }
+  try {
+    const res = await fetch(`https://shikimori.one/api/animes/${encodeURIComponent(key)}`, {
+      headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok) {
+      officialRuLicenseCacheNode.set(key, false);
+      return false;
+    }
+    const data = await res.json();
+    const licensors = Array.isArray(data?.licensors)
+      ? data.licensors.map((x) => String(x || ''))
+      : [];
+    const matched = licensors.some((l) => OFFICIAL_RU_LICENSOR_RE_NODE.test(l));
+    officialRuLicenseCacheNode.set(key, matched);
+    return matched;
+  } catch {
+    return false;
+  }
+}
+
+function classifyAndScoreRuStudioNode(rawDubbing, ctx) {
   const raw = String(rawDubbing || '').trim();
   const studio = raw.replace(/^(?:Озвучка|Дубляж)\s+/i, '').trim() || raw || 'RU Озвучка';
-  const isExplicitDub = /дубляж|dubbing/i.test(raw);
-  const isKnownDubStudio =
-    /studioband|студийная\s*банда|flarrow|crunchyroll|реанимедиа|reanimedia|мосфильм|невафильм|пифагор|red\s*head\s*sound|\brhs\b|force\s*media|дубляжная|\bdeep\b|рудуб|rudub|кириллица|искусство\s*дубляжа|св-дубль|арк-тв|hdrezka/i.test(
+  const isExplicitDub =
+    /(?:^|[\s([\-–])(?:полный\s+)?дубляж(?:$|[\s)\]\-–,.])|дублированн|полное\s+дублирование/i.test(
       raw
     );
-  const isDub = isExplicitDub || isKnownDubStudio;
+  const isKnownVoiceover =
+    /amazing\s*dubbing|anilibria|анилибрия|anidub|dream\s*cast|shiza|anistar|animevost|animedia|onwave|anibaza|anifilm|anirise|anilot|anifame|aniplague|kansai|youkai|dubclub|tvshows|\b2x2\b|\bjam\b|winmedia|hdrezka|bebradub|fumodub|freedub|kriodub|2d-dub|nomi\s*dub|бубняж|комната\s*диди|кладбище\s*топовых/i.test(
+      raw
+    );
+  const isAlwaysDubStudio =
+    /flarrow|crunchyroll|реанимедиа|reanimedia|мосфильм|невафильм|пифагор|red\s*head\s*sound|\brhs\b|force\s*media|дубляжная|\bdeep\b|рудуб|rudub|кириллица|искусство\s*дубляжа|св-дубль|арк-тв/i.test(
+      raw
+    );
+  const isAmberDub = /\bamber\b|амбер/i.test(raw) && Boolean(ctx?.isOfficialRuLicense);
+  const isDub = isExplicitDub || (!isKnownVoiceover && (isAlwaysDubStudio || isAmberDub));
 
   let score = 100;
   if (isDub) {
-    if (/дубляж/i.test(raw)) score = 1200;
-    else if (/studioband|студийная\s*банда/i.test(raw)) score = 1180;
+    if (isExplicitDub) score = 1200;
     else if (/flarrow|реанимедиа|reanimedia/i.test(raw)) score = 1150;
     else if (/crunchyroll/i.test(raw)) score = 1130;
     else if (/red\s*head\s*sound|\brhs\b|мосфильм|невафильм|пифагор/i.test(raw)) score = 1110;
-    else if (/дубляжная|force\s*media|\bdeep\b|hdrezka/i.test(raw)) score = 1080;
+    else if (/\bamber\b|амбер/i.test(raw)) score = 1095;
+    else if (/дубляжная|force\s*media|\bdeep\b/i.test(raw)) score = 1080;
     else score = 1020;
   } else {
     const multiVoiceRanking = [
+      [/studioband|studio\s*band|студийная\s*банда/i, 880],
+      [/\bamber\b|амбер/i, 860],
       [/anilibria|анилибрия/i, 850],
       [/dream\s*cast/i, 820],
       [/\bjam\b/i, 790],
       [/tvshows/i, 760],
-      [/amber/i, 730],
       [/anidub/i, 700],
       [/shiza/i, 670],
       [/onwave/i, 640],
@@ -1723,15 +1763,11 @@ async function handleRuVoiceList(res, parsedUrl) {
         if (!/kodik/i.test(playerName)) continue;
         if (!rawDub || /субтитр|\bsub\b|\bsubs\b/i.test(rawDub)) continue;
         if (typeof v.iframe_url !== 'string' || !v.iframe_url) continue;
-        const cls = classifyAndScoreRuStudioNode(rawDub);
         out.push({
-          id: `kodik-${v.video_id || cls.studio.toLowerCase()}`,
-          studio: cls.studio,
+          id: `kodik-${v.video_id || rawDub.toLowerCase().replace(/\s+/g, '-')}`,
           rawDubbing: rawDub,
           player: playerName,
           embedUrl: v.iframe_url.startsWith('//') ? `https:${v.iframe_url}` : v.iframe_url,
-          isDub: cls.isDub,
-          priorityScore: cls.priorityScore,
         });
       }
       return out;
@@ -1740,12 +1776,27 @@ async function handleRuVoiceList(res, parsedUrl) {
     }
   };
 
-  // Run AniLibria (1080p!), AnimeOn (exact malId), and YummyAnime in parallel!
-  const [alOpts, aoInfo, yaniOpts] = await Promise.all([
+  // Run AniLibria (1080p!), AnimeOn (exact malId), YummyAnime, and RU license check in parallel!
+  const [alOpts, aoInfo, yaniRaw, isOfficialRuLicense] = await Promise.all([
     fetchAnilibriaEpisodeOptionNode({ episode, titleRu, titleEn, titleRomaji, year }),
     fetchAnimeOnInfoNode(malId),
     fetchYaniKodik(),
+    fetchIsOfficialRuLicenseNode(malId),
   ]);
+
+  const classifyCtx = { isOfficialRuLicense };
+  const yaniOpts = yaniRaw.map((item) => {
+    const cls = classifyAndScoreRuStudioNode(item.rawDubbing, classifyCtx);
+    return {
+      id: item.id,
+      studio: cls.studio,
+      rawDubbing: item.rawDubbing,
+      player: item.player,
+      embedUrl: item.embedUrl,
+      isDub: cls.isDub,
+      priorityScore: cls.priorityScore,
+    };
+  });
 
   const byStudio = new Map();
   const upsert = (opt) => {
@@ -1773,7 +1824,7 @@ async function handleRuVoiceList(res, parsedUrl) {
       const epLink = trData?.episodes?.[String(episode)]?.link;
       if (typeof epLink !== 'string' || !epLink) continue;
       const cleanName = trName.replace(/_TV$/i, '').trim();
-      const cls = classifyAndScoreRuStudioNode(cleanName);
+      const cls = classifyAndScoreRuStudioNode(cleanName, classifyCtx);
       upsert({
         id: `ao-${malId}-${cleanName.toLowerCase().replace(/\s+/g, '-')}-${episode}`,
         studio: cls.studio,
