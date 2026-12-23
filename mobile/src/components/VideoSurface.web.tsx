@@ -58,11 +58,13 @@ function loadHlsJs(): Promise<any> {
 
 function isHlsStreamUri(url: string): boolean {
   if (/\.m3u8(\?|#|$)/i.test(url)) return true;
+  if (/[?&]hls=1(?:&|$)/i.test(url)) return true;
   if (/\/hls\//i.test(url) || /libria\.fun/i.test(url)) return true;
   if (url.includes('/api/proxy?')) {
     try {
       const decoded = decodeURIComponent(url);
-      return /\.m3u8(\?|#|$)/i.test(decoded);
+      if (/\.m3u8(\?|#|$)/i.test(decoded)) return true;
+      return false;
     } catch {
       return /m3u8/i.test(url);
     }

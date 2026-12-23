@@ -18,6 +18,7 @@ const KEYS = {
   USER_RATINGS: '@aniflow/user_ratings_v1',
   PREFERRED_AUDIO: '@aniflow/preferred_audio_v1',
   PREFERRED_RU_STUDIO: '@aniflow/preferred_ru_studio_v1',
+  PREFERRED_SUBS_ENABLED: '@aniflow/preferred_subs_enabled_v1',
   CUSTOM_LINKS: '@aniflow/custom_episode_links_v1',
   COVER_QUALITY_MODE: '@aniflow/cover_quality_mode_v1',
   CUSTOM_COVERS: '@aniflow/custom_covers_v1',
@@ -338,12 +339,21 @@ export async function saveWatchedIds(ids: string[]): Promise<void> {
   await AsyncStorage.setItem(KEYS.WATCHED_IDS, JSON.stringify(ids));
 }
 
+const memPreferredAudio = new Map<string, string>();
+const memPreferredRuStudio = new Map<string, string>();
+const memPreferredSubsEnabled = new Map<string, boolean>();
+
 export async function getPreferredAudioForAnime(malId: string): Promise<string | null> {
+  if (memPreferredAudio.has(malId)) {
+    return memPreferredAudio.get(malId) || null;
+  }
   try {
     const raw = await AsyncStorage.getItem(KEYS.PREFERRED_AUDIO);
     if (!raw) return null;
     const map = JSON.parse(raw) || {};
-    return typeof map[malId] === 'string' ? map[malId] : null;
+    const val = typeof map[malId] === 'string' ? map[malId] : null;
+    if (val) memPreferredAudio.set(malId, val);
+    return val;
   } catch {
     return null;
   }
@@ -353,6 +363,7 @@ export async function savePreferredAudioForAnime(
   malId: string,
   audioKey: string
 ): Promise<void> {
+  memPreferredAudio.set(malId, audioKey);
   try {
     const raw = await AsyncStorage.getItem(KEYS.PREFERRED_AUDIO);
     const map = raw ? JSON.parse(raw) || {} : {};
@@ -364,11 +375,16 @@ export async function savePreferredAudioForAnime(
 }
 
 export async function getPreferredRuStudioForAnime(malId: string): Promise<string | null> {
+  if (memPreferredRuStudio.has(malId)) {
+    return memPreferredRuStudio.get(malId) || null;
+  }
   try {
     const raw = await AsyncStorage.getItem(KEYS.PREFERRED_RU_STUDIO);
     if (!raw) return null;
     const map = JSON.parse(raw) || {};
-    return typeof map[malId] === 'string' ? map[malId] : null;
+    const val = typeof map[malId] === 'string' ? map[malId] : null;
+    if (val) memPreferredRuStudio.set(malId, val);
+    return val;
   } catch {
     return null;
   }
@@ -378,11 +394,45 @@ export async function savePreferredRuStudioForAnime(
   malId: string,
   studio: string
 ): Promise<void> {
+  memPreferredRuStudio.set(malId, studio);
   try {
     const raw = await AsyncStorage.getItem(KEYS.PREFERRED_RU_STUDIO);
     const map = raw ? JSON.parse(raw) || {} : {};
     map[malId] = studio;
     await AsyncStorage.setItem(KEYS.PREFERRED_RU_STUDIO, JSON.stringify(map));
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export async function getPreferredSubtitlesEnabledForAnime(
+  malId: string
+): Promise<boolean | null> {
+  if (memPreferredSubsEnabled.has(malId)) {
+    return memPreferredSubsEnabled.get(malId) ?? null;
+  }
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.PREFERRED_SUBS_ENABLED);
+    if (!raw) return null;
+    const map = JSON.parse(raw) || {};
+    const val = typeof map[malId] === 'boolean' ? map[malId] : null;
+    if (val !== null) memPreferredSubsEnabled.set(malId, val);
+    return val;
+  } catch {
+    return null;
+  }
+}
+
+export async function savePreferredSubtitlesEnabledForAnime(
+  malId: string,
+  enabled: boolean
+): Promise<void> {
+  memPreferredSubsEnabled.set(malId, Boolean(enabled));
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.PREFERRED_SUBS_ENABLED);
+    const map = raw ? JSON.parse(raw) || {} : {};
+    map[malId] = Boolean(enabled);
+    await AsyncStorage.setItem(KEYS.PREFERRED_SUBS_ENABLED, JSON.stringify(map));
   } catch {
     // Ignore storage error
   }

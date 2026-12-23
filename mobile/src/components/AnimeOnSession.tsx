@@ -68,7 +68,7 @@ const SNIFFER_BEFORE_LOAD_JS = `
     if (url.indexOf('/api/playback/resolve') !== -1 || url.indexOf('animeon.cc/api/') !== -1) {
       return false;
     }
-    return /\\.animeon\\.cloud\\//i.test(url) || /\\.(m3u8|ts|m4s|mp4|aac)(\\?|$)/i.test(url);
+    return /\\.animeon\\.cloud\\//i.test(url);
   }
 
   try {
@@ -447,6 +447,12 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
   const episodeRef = useRef<number>(episode);
   const mountedKeyRef = useRef<string>('');
   episodeRef.current = episode;
+  const onStatusRef = useRef(onStatus);
+  onStatusRef.current = onStatus;
+  const onResolvedRef = useRef(onResolved);
+  onResolvedRef.current = onResolved;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   const [bootUri, setBootUri] = useState<string>('');
 
@@ -470,7 +476,7 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
 
   // Per-episode timeout + in-place episode switching on the already-warm WebView
   useEffect(() => {
-    if (!pageUrl) return;
+    if (!pageUrl || !bootUri) return;
     doneRef.current = false;
     const ep = Math.max(1, Math.floor(episode));
     try {
@@ -479,21 +485,21 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
       );
     } catch {}
 
-    const timeoutMs = expanded ? 120000 : 14000;
+    const timeoutMs = expanded ? 120000 : 28000;
     const timer = setTimeout(() => {
       if (!doneRef.current) {
         doneRef.current = true;
-        onError('timeout');
+        onErrorRef.current('timeout');
       }
     }, timeoutMs);
     return () => clearTimeout(timer);
-  }, [pageUrl, episode, requestKey, expanded, onError]);
+  }, [pageUrl, bootUri, episode, requestKey, expanded]);
 
   const handleMessage = (event: WebViewMessageEvent) => {
     try {
       const msg = JSON.parse(event.nativeEvent.data || '{}');
       if (msg?.type === 'animeon-status' && msg.text) {
-        onStatus?.(String(msg.text));
+        onStatusRef.current?.(String(msg.text));
       } else if (msg?.type === 'animeon-resolve' && msg.data?.hls_url) {
         const msgEp = Number(msg.episode || 0);
         if (msgEp > 0 && msgEp !== episodeRef.current) {
@@ -525,19 +531,19 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
           durationSec:
             typeof msg.data.episode_duration === 'number' ? msg.data.episode_duration : 0,
         };
-        onResolved(resolved);
+        onResolvedRef.current(resolved);
       } else if (msg?.type === 'animeon-login-required') {
         if (doneRef.current) return;
         doneRef.current = true;
-        onError('login_required');
+        onErrorRef.current('login_required');
       } else if (msg?.type === 'animeon-resolve-error') {
         if (doneRef.current) return;
         if (msg.status === 401 || msg.status === 403 || msg.code === 'auth_required') {
           doneRef.current = true;
-          onError('login_required');
+          onErrorRef.current('login_required');
         } else if (msg.status >= 400) {
           doneRef.current = true;
-          onError(`http_${msg.status}`);
+          onErrorRef.current(`http_${msg.status}`);
         }
       }
     } catch {
@@ -557,7 +563,7 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
       domStorageEnabled
       sharedCookiesEnabled
       thirdPartyCookiesEnabled
-      mediaPlaybackRequiresUserAction={!expanded}
+      mediaPlaybackRequiresUserAction={false}
       allowsInlineMediaPlayback
       injectedJavaScriptBeforeContentLoaded={SNIFFER_BEFORE_LOAD_JS}
       injectedJavaScriptBeforeContentLoadedForMainFrameOnly
@@ -668,13 +674,13 @@ const styles = StyleSheet.create({
     left: 0,
     top: 0,
     width: 360,
-    height: 220,
+    height: 640,
     opacity: 0.01,
     overflow: 'hidden',
     zIndex: 0,
   },
   hiddenWebView: {
     width: 360,
-    height: 220,
+    height: 640,
   },
 });

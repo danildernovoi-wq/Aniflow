@@ -130,7 +130,11 @@ export interface RuVoiceOption {
   embedUrl: string;
   isDub: boolean;
   priorityScore: number;
+  maxHeight?: number;
+  fallbackEmbedUrl?: string;
   directVariants?: VideoStreamVariant[];
+  aoTrackName?: string;
+  aoPageUrl?: string;
 }
 
 export interface FranchiseNode {

@@ -286,6 +286,7 @@ export default function App() {
     async (nextEp: number) => {
       if (!playingAnime) return;
       setPlayingEpisode(nextEp);
+      setPlayingSource(null);
       const resolved = await resolveEpisodeSource(
         serverConfig,
         playingAnime.malId,
