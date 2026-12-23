@@ -457,27 +457,19 @@ export default function App() {
 
       {/* App Top Bar */}
       <View style={styles.appHeader}>
-        <View style={styles.brandRow}>
-          <View style={styles.logoDot} />
-          <Text style={styles.brandTitle}>AniFlow</Text>
-          <Text style={styles.brandSub}>JP/EN • RU SUB • UHD</Text>
-        </View>
+        <Text style={styles.brandTitle}>
+          Ani<Text style={styles.brandAccent}>Flow</Text>
+        </Text>
 
-        <TouchableOpacity
-          style={[
-            styles.serverIndicator,
-            serverHealth?.ok && styles.serverIndicatorOk,
-          ]}
-          onPress={() => setActiveTab('settings')}
-        >
-          <Text style={styles.serverIndicatorText}>
-            {serverHealth?.ok
-              ? '● Сервер ОК'
-              : customLinkedAnimeIds.size > 0
-              ? `● Плейлистов: ${customLinkedAnimeIds.size}`
-              : '○ Без сервера'}
-          </Text>
-        </TouchableOpacity>
+        {serverConfig.animeonLoggedIn ? (
+          <TouchableOpacity
+            style={styles.accountLink}
+            onPress={() => setActiveTab('settings')}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
+            <Text style={styles.accountLinkText}>AnimeOn</Text>
+          </TouchableOpacity>
+        ) : null}
       </View>
 
       {/* Active Screen */}
@@ -491,6 +483,7 @@ export default function App() {
             watchHistory={watchHistory}
             coverQualityMode={coverQualityMode}
             customCovers={customCovers}
+            serverUrl={serverConfig.serverUrl}
             onChangeCoverQualityMode={handleChangeCoverQualityMode}
             onToggleFavorite={handleToggleFavorite}
             onToggleWatched={(anime) => handleToggleWatchedByMalId(anime.malId, anime)}
@@ -536,38 +529,29 @@ export default function App() {
       {/* Bottom Tab Navigation */}
       <View style={styles.bottomNav}>
         <TouchableOpacity
-          style={styles.navItem}
+          style={[styles.navItem, activeTab === 'catalog' && styles.navItemActive]}
           onPress={() => setActiveTab('catalog')}
         >
-          <Text style={[styles.navIcon, activeTab === 'catalog' && styles.navActive]}>
-            🧭
-          </Text>
           <Text style={[styles.navLabel, activeTab === 'catalog' && styles.navActive]}>
             Каталог
           </Text>
         </TouchableOpacity>
 
         <TouchableOpacity
-          style={styles.navItem}
+          style={[styles.navItem, activeTab === 'library' && styles.navItemActive]}
           onPress={() => setActiveTab('library')}
         >
-          <Text style={[styles.navIcon, activeTab === 'library' && styles.navActive]}>
-            ♥
-          </Text>
           <Text style={[styles.navLabel, activeTab === 'library' && styles.navActive]}>
             Моё аниме
           </Text>
         </TouchableOpacity>
 
         <TouchableOpacity
-          style={styles.navItem}
+          style={[styles.navItem, activeTab === 'settings' && styles.navItemActive]}
           onPress={() => setActiveTab('settings')}
         >
-          <Text style={[styles.navIcon, activeTab === 'settings' && styles.navActive]}>
-            ⚙
-          </Text>
           <Text style={[styles.navLabel, activeTab === 'settings' && styles.navActive]}>
-            Источники
+            Настройки
           </Text>
         </TouchableOpacity>
       </View>
@@ -628,79 +612,62 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 14,
-    paddingVertical: 11,
-    backgroundColor: COLORS.surface,
+    paddingHorizontal: 18,
+    height: 52,
+    backgroundColor: COLORS.bg,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.border,
   },
-  brandRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  logoDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: COLORS.accent,
-  },
   brandTitle: {
     color: COLORS.textPrimary,
-    fontSize: 18,
-    fontWeight: '900',
-    letterSpacing: 0.4,
+    fontSize: 19,
+    fontWeight: '800',
+    letterSpacing: -0.3,
   },
-  brandSub: {
-    color: COLORS.textMuted,
-    fontSize: 11,
-    fontWeight: '700',
-    marginTop: 2,
+  brandAccent: {
+    color: COLORS.accent,
   },
-  serverIndicator: {
-    backgroundColor: COLORS.surfaceElevated,
+  accountLink: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 6,
+    backgroundColor: COLORS.surface,
     borderWidth: 1,
     borderColor: COLORS.border,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 14,
   },
-  serverIndicatorOk: {
-    backgroundColor: COLORS.successSoft,
-    borderColor: COLORS.success,
-  },
-  serverIndicatorText: {
-    color: COLORS.textPrimary,
-    fontSize: 11,
-    fontWeight: '700',
+  accountLinkText: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
   },
   mainBody: {
     flex: 1,
   },
   bottomNav: {
     flexDirection: 'row',
-    backgroundColor: COLORS.surface,
+    backgroundColor: COLORS.bg,
     borderTopWidth: 1,
     borderTopColor: COLORS.border,
-    paddingTop: 8,
-    paddingBottom: Platform.OS === 'android' ? 46 : 10,
+    paddingBottom: Platform.OS === 'android' ? 42 : 6,
   },
   navItem: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 2,
+    minHeight: 46,
+    borderTopWidth: 2,
+    borderTopColor: 'transparent',
   },
-  navIcon: {
-    fontSize: 17,
-    color: COLORS.textMuted,
+  navItemActive: {
+    borderTopColor: COLORS.accent,
   },
   navLabel: {
-    fontSize: 11,
-    fontWeight: '700',
+    fontSize: 13,
+    fontWeight: '600',
     color: COLORS.textMuted,
   },
   navActive: {
-    color: COLORS.accent,
+    color: COLORS.textPrimary,
+    fontWeight: '700',
   },
 });

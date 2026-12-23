@@ -75,6 +75,7 @@ import {
   parseHlsMaster,
   writeLocalFilteredMaster,
 } from '../utils/hlsMasterFilter';
+import { fetchSkipTimes, SkipInterval } from '../utils/skipTimesClient';
 import { alignSubtitlesToReference } from '../utils/subtitleAutoSync';
 import { translateCuesEnToRu } from '../utils/subtitleTranslator';
 import { findThumbnailCue, parseThumbnailVtt, ThumbnailCue } from '../utils/thumbnails';
@@ -207,11 +208,16 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     requestKey: number;
   } | null>(null);
   const [aoResolved, setAoResolved] = useState<AnimeOnResolved | null>(null);
+  const aoResolvedEpTagRef = useRef<string>('');
   const [aoMasterParsed, setAoMasterParsed] = useState<ParsedHlsMaster | null>(null);
   const [aoFilteredUri, setAoFilteredUri] = useState<string | null>(null);
   const aoFilteredKeyRef = useRef<string>('');
   const [aoTrackName, setAoTrackName] = useState<string | null>(null);
   const [aoStatusText, setAoStatusText] = useState<string>('');
+  const [skipIntervals, setSkipIntervals] = useState<SkipInterval[]>([]);
+  const [skipAutoVisible, setSkipAutoVisible] = useState<boolean>(false);
+  const skipAutoKeyRef = useRef<string>('');
+  const skipAutoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aoResolving = Boolean(aoSnifferReq && !aoSnifferReq.expanded);
 
   const playerErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -238,6 +244,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     return () => {
       if (playerErrorTimerRef.current) {
         clearTimeout(playerErrorTimerRef.current);
+      }
+      if (skipAutoTimerRef.current) {
+        clearTimeout(skipAutoTimerRef.current);
       }
     };
   }, []);
@@ -679,11 +688,19 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     lastAoFallbackOptRef.current = null;
     setAoSnifferReq(null);
     setAoResolved(null);
+    aoResolvedEpTagRef.current = '';
     setAoMasterParsed(null);
     setAoFilteredUri(null);
     aoFilteredKeyRef.current = '';
     setAoTrackName(null);
     setAoStatusText('');
+    setSkipIntervals([]);
+    skipAutoKeyRef.current = '';
+    setSkipAutoVisible(false);
+    if (skipAutoTimerRef.current) {
+      clearTimeout(skipAutoTimerRef.current);
+      skipAutoTimerRef.current = null;
+    }
 
     const sp = savedProgressRef.current;
     const rawSpAudio = sp?.preferredAudio === 'AO' ? 'RU' : sp?.preferredAudio || '';
@@ -1157,6 +1174,38 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     return findActiveCues(parsedCues, currentTimeSec, subtitleOffsetSec);
   }, [subtitlesEnabled, parsedCues, currentTimeSec, subtitleOffsetSec]);
 
+  const activeSkipInterval = useMemo(() => {
+    if (!currentStreamUri || isEmbedMode || skipIntervals.length === 0) return null;
+    return (
+      skipIntervals.find(
+        (it) => currentTimeSec >= it.startTime && currentTimeSec < it.endTime - 1.5
+      ) || null
+    );
+  }, [currentStreamUri, isEmbedMode, skipIntervals, currentTimeSec]);
+
+  useEffect(() => {
+    if (!activeSkipInterval || !anime) {
+      if (skipAutoTimerRef.current) {
+        clearTimeout(skipAutoTimerRef.current);
+        skipAutoTimerRef.current = null;
+      }
+      setSkipAutoVisible(false);
+      return;
+    }
+    const key = `${anime.malId}:${episode}:${activeSkipInterval.type}:${Math.round(activeSkipInterval.startTime)}`;
+    if (skipAutoKeyRef.current !== key) {
+      skipAutoKeyRef.current = key;
+      setSkipAutoVisible(true);
+      if (skipAutoTimerRef.current) {
+        clearTimeout(skipAutoTimerRef.current);
+      }
+      skipAutoTimerRef.current = setTimeout(() => {
+        skipAutoTimerRef.current = null;
+        setSkipAutoVisible(false);
+      }, 10000);
+    }
+  }, [activeSkipInterval, anime?.malId, episode]);
+
   const persistCurrentProgress = useCallback(
     (posSec: number, durSec: number, audioKey: string, offsetSec: number) => {
       if (!anime) return;
@@ -1177,6 +1226,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
   const handleProgress = useCallback(
     (posSec: number, durSec: number) => {
+      // Ignore trailing timeUpdate ticks from the previous episode's unmounting VideoSurface
+      if (!currentSourceRef.current || currentSourceRef.current.episode !== episode) {
+        return;
+      }
       setCurrentTimeSec(posSec);
       if (durSec > 0) {
         setDurationSec(durSec);
@@ -1231,7 +1284,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         clearPlayerErrorNow();
         setPlaying(true);
 
-        if (aoResolved && !isExpired) {
+        const curEpTag = `${anime.malId}:${episode}`;
+        if (aoResolved && !isExpired && aoResolvedEpTagRef.current === curEpTag) {
           const rawBase = currentSourceRef.current;
           const base =
             rawBase && rawBase.malId === anime.malId && rawBase.episode === episode
@@ -1458,6 +1512,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       if (failedMode === 'AO') {
         tried.add('ao');
         setAoResolved(null);
+        aoResolvedEpTagRef.current = '';
         setAoMasterParsed(null);
         setAoFilteredUri(null);
         aoFilteredKeyRef.current = '';
@@ -1507,6 +1562,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       ) {
         tried.add('ao');
         setAoResolved(null);
+        aoResolvedEpTagRef.current = '';
         setAoMasterParsed(null);
         setAoFilteredUri(null);
         aoFilteredKeyRef.current = '';
@@ -1582,6 +1638,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           };
       currentSourceRef.current = merged;
       setActiveSource(merged);
+      aoResolvedEpTagRef.current = reqEpTag;
       setAoResolved(resolved);
       setAoStatusText('1080p поток готов');
       clearPlayerErrorNow();
@@ -1728,7 +1785,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               opts.find((o) => o.isDub) ||
               opts[0];
             if (chosen && handleSelectRuVoiceRef.current) {
-              await handleSelectRuVoiceRef.current(chosen, true, false);
+              await handleSelectRuVoiceRef.current(chosen, false, false);
             } else {
               ruAutoResolvingRef.current = false;
             }
@@ -1737,7 +1794,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             const curTracks = currentSourceRef.current?.tracks || {};
             if (!snifferOpenRef.current && !curTracks.EN?.length && !curTracks.JP?.length) {
               ruAutoAppliedEpRef.current = epTag;
-              await handleSelectRuVoiceRef.current?.(opts[0], true, false);
+              await handleSelectRuVoiceRef.current?.(opts[0], false, false);
             }
           }
         }
@@ -1755,6 +1812,27 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       cancelled = true;
     };
   }, [visible, anime?.malId, episode, serverUrl]);
+
+  // Fetch real Opening / Ending / Recap skip timestamps (YummyAnime primary + AniSkip recaps/fallback)
+  useEffect(() => {
+    if (!visible || !anime) return;
+    let cancelled = false;
+    fetchSkipTimes({
+      malId: anime.malId,
+      episode,
+      titleRu: anime.titleRu,
+      titleEn: anime.titleEn,
+      titleRomaji: anime.titleRomaji,
+      serverUrl,
+    }).then((intervals) => {
+      if (!cancelled) {
+        setSkipIntervals(intervals);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, anime?.malId, episode, anime?.titleRu, anime?.titleEn, anime?.titleRomaji, serverUrl]);
 
   const handleClose = async () => {
     setIsSpeed2x(false);
@@ -2498,6 +2576,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         {/* On-demand fallback AnimeOn 2.0 WebView (ONLY for studios lacking 1080p in AniLibria & CVH) */}
         {visible && Platform.OS !== 'web' && animeonLoggedIn && aoSnifferReq ? (
           <AnimeOnStreamSniffer
+            key={`${anime?.malId || ''}-${episode}-${aoSnifferReq.requestKey}`}
             pageUrl={aoSnifferReq.pageUrl}
             episode={episode}
             requestKey={aoSnifferReq.requestKey}
@@ -2603,7 +2682,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           >
             {effectiveVideoUri ? (
               <VideoSurface
-                key={`${effectiveVideoUri}-${playerResetKey}`}
+                key={`${anime?.malId || ''}-${episode}-${effectiveVideoUri}-${playerResetKey}`}
                 ref={videoRef}
                 uri={effectiveVideoUri}
                 headers={effectiveStreamHeaders}
@@ -2703,6 +2782,53 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                   </Text>
                 </View>
               </View>
+            ) : null}
+
+            {activeSkipInterval &&
+            activeDrawer === 'none' &&
+            (skipAutoVisible || controlsVisible) ? (
+              <TouchableOpacity
+                style={[
+                  styles.smartSkipBtn,
+                  { bottom: controlsVisible ? 128 : 28 },
+                ]}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  if (skipAutoTimerRef.current) {
+                    clearTimeout(skipAutoTimerRef.current);
+                    skipAutoTimerRef.current = null;
+                  }
+                  setSkipAutoVisible(false);
+                  const isEndNextEp =
+                    activeSkipInterval.type === 'ed' &&
+                    durationSec > 0 &&
+                    activeSkipInterval.endTime >= durationSec - 12 &&
+                    episode < totalEpisodes;
+                  if (isEndNextEp) {
+                    onChangeEpisode(episode + 1);
+                    return;
+                  }
+                  const target = Math.max(
+                    0,
+                    durationSec > 0
+                      ? Math.min(durationSec - 1, activeSkipInterval.endTime)
+                      : activeSkipInterval.endTime
+                  );
+                  videoRef.current?.seekTo(target);
+                  setCurrentTimeSec(target);
+                  lastSavedSecRef.current = target;
+                  persistCurrentProgress(target, durationSec, selectedAudio, subtitleOffsetSec);
+                }}
+              >
+                <Text style={styles.smartSkipBtnText}>
+                  {activeSkipInterval.type === 'ed' &&
+                  durationSec > 0 &&
+                  activeSkipInterval.endTime >= durationSec - 12 &&
+                  episode < totalEpisodes
+                    ? '⏭ Следующая серия'
+                    : `⏭ ${activeSkipInterval.label}`}
+                </Text>
+              </TouchableOpacity>
             ) : null}
 
             {isSpeed2x ? (
@@ -2805,18 +2931,6 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 ) : (
                   <View />
                 )}
-
-                {currentStreamUri && !isEmbedMode ? (
-                  <TouchableOpacity
-                    style={styles.floatingSkip85}
-                    onPress={(e) => {
-                      e.stopPropagation?.();
-                      handleSeekBy(85);
-                    }}
-                  >
-                    <Text style={styles.floatingSkip85Text}>+85с Опенинг ▸</Text>
-                  </TouchableOpacity>
-                ) : null}
 
                 <View
                   style={[
@@ -4377,6 +4491,28 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 13,
     fontWeight: '700',
+  },
+  smartSkipBtn: {
+    position: 'absolute',
+    right: 22,
+    backgroundColor: 'rgba(139, 92, 246, 0.92)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.35)',
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+    borderRadius: 12,
+    zIndex: 40,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.45,
+    shadowRadius: 8,
+    elevation: 8,
+  },
+  smartSkipBtnText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '800',
+    letterSpacing: 0.2,
   },
   playCircle: {
     width: 68,

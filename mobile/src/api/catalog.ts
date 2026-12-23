@@ -118,11 +118,43 @@ async function fetchAniListCoversByMalIds(
   }
 }
 
+export interface AdvancedSearchFilters {
+  order?: 'popularity' | 'ranked' | 'aired_on';
+  kind?: '' | 'tv' | 'movie' | 'ova' | 'ona' | 'special';
+  status?: '' | 'ongoing' | 'released';
+  genreIds?: number[];
+  yearPreset?: '' | '2024_2026' | '2020_2023' | '2015_2019' | '2010_2014' | '1980_2009';
+  minScore?: number;
+  hasRuDub?: boolean;
+  hasEnDub?: boolean;
+}
+
+export const SHIKIMORI_GENRES: Array<{ id: number; label: string }> = [
+  { id: 1, label: 'Экшен' },
+  { id: 2, label: 'Приключения' },
+  { id: 4, label: 'Комедия' },
+  { id: 8, label: 'Драма' },
+  { id: 10, label: 'Фэнтези' },
+  { id: 22, label: 'Романтика' },
+  { id: 24, label: 'Фантастика' },
+  { id: 41, label: 'Триллер' },
+  { id: 7, label: 'Детектив' },
+  { id: 36, label: 'Повседневность' },
+  { id: 40, label: 'Психологическое' },
+  { id: 30, label: 'Спорт' },
+  { id: 14, label: 'Ужасы' },
+  { id: 23, label: 'Школа' },
+  { id: 27, label: 'Сёнен' },
+  { id: 42, label: 'Сейнен' },
+  { id: 62, label: 'Исэкай' },
+];
+
 interface FetchCatalogParams {
   page: number;
   limit?: number;
   search?: string;
   filter?: CatalogFilter;
+  advanced?: AdvancedSearchFilters | null;
 }
 
 function mapShikimoriNode(item: any): AnimeItem {
@@ -176,24 +208,27 @@ async function fetchFromShikimori({
   limit = 20,
   search = '',
   filter = 'popular',
+  advanced = null,
 }: FetchCatalogParams): Promise<AnimeItem[]> {
-  let order = 'popularity';
-  let status: string | undefined;
-  let kind: string | undefined;
+  let order = advanced?.order || 'popularity';
+  let status: string | undefined = advanced?.status || undefined;
+  let kind: string | undefined = advanced?.kind || undefined;
 
-  if (filter === 'ongoing') {
-    order = 'popularity';
-    status = 'ongoing';
-  } else if (filter === 'top') {
-    order = 'ranked';
-  } else if (filter === 'movie') {
-    order = 'popularity';
-    kind = 'movie';
+  if (!advanced) {
+    if (filter === 'ongoing') {
+      order = 'popularity';
+      status = 'ongoing';
+    } else if (filter === 'top') {
+      order = 'ranked';
+    } else if (filter === 'movie') {
+      order = 'popularity';
+      kind = 'movie';
+    }
   }
 
   const query = `
-    query($page: PositiveInt, $limit: PositiveInt, $order: OrderEnum, $search: String, $status: AnimeStatusString, $kind: AnimeKindString) {
-      animes(page: $page, limit: $limit, order: $order, search: $search, status: $status, kind: $kind, censored: false) {
+    query($page: PositiveInt, $limit: PositiveInt, $order: OrderEnum, $search: String, $status: AnimeStatusString, $kind: AnimeKindString, $genre: String, $season: SeasonString, $score: Int) {
+      animes(page: $page, limit: $limit, order: $order, search: $search, status: $status, kind: $kind, genre: $genre, season: $season, score: $score, censored: false) {
         id
         malId
         name
@@ -234,6 +269,15 @@ async function fetchFromShikimori({
   if (search.trim()) variables.search = search.trim();
   if (status) variables.status = status;
   if (kind) variables.kind = kind;
+  if (advanced?.genreIds && advanced.genreIds.length > 0) {
+    variables.genre = advanced.genreIds.join(',');
+  }
+  if (advanced?.yearPreset) {
+    variables.season = advanced.yearPreset;
+  }
+  if (advanced?.minScore && advanced.minScore > 0) {
+    variables.score = Math.floor(advanced.minScore);
+  }
 
   const res = await fetch(SHIKIMORI_GQL, {
     method: 'POST',

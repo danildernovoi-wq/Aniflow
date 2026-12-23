@@ -134,7 +134,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         <TouchableOpacity style={styles.rowCard} onPress={() => onOpenHistoryDetail(item)}>
           <Image source={{ uri: thumbUri }} style={styles.thumb} />
           <View style={styles.rowBody}>
-            <Text style={styles.historyDateText}>🕒 {formatHistoryDate(item.updatedAt)}</Text>
+            <Text style={styles.historyDateText}>{formatHistoryDate(item.updatedAt)}</Text>
             <Text numberOfLines={2} style={styles.rowTitle}>
               {item.animeTitle}
             </Text>
@@ -261,7 +261,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           onPress={() => setTab('history')}
         >
           <Text style={[styles.switchText, tab === 'history' && styles.switchTextActive]}>
-            ▶ История ({activeHistory.length})
+            История <Text style={styles.switchCount}>{activeHistory.length}</Text>
           </Text>
         </TouchableOpacity>
         <TouchableOpacity
@@ -269,7 +269,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           onPress={() => setTab('favorites')}
         >
           <Text style={[styles.switchText, tab === 'favorites' && styles.switchTextActive]}>
-            ♥ Избранное ({favorites.length})
+            Избранное <Text style={styles.switchCount}>{favorites.length}</Text>
           </Text>
         </TouchableOpacity>
         <TouchableOpacity
@@ -277,7 +277,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           onPress={() => setTab('watched')}
         >
           <Text style={[styles.switchText, tab === 'watched' && styles.switchTextActive]}>
-            ✓ Просмотрено ({watchedHistory.length})
+            Просмотрено <Text style={styles.switchCount}>{watchedHistory.length}</Text>
           </Text>
         </TouchableOpacity>
       </View>
@@ -408,48 +408,47 @@ const styles = StyleSheet.create({
   },
   switchRow: {
     flexDirection: 'row',
-    padding: 14,
-    gap: 10,
+    paddingHorizontal: 18,
+    gap: 24,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.border,
+    marginBottom: 8,
   },
   switchTab: {
-    flex: 1,
-    backgroundColor: COLORS.surface,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    paddingVertical: 10,
-    borderRadius: 12,
-    alignItems: 'center',
+    paddingVertical: 13,
+    borderBottomWidth: 2,
+    borderBottomColor: 'transparent',
   },
   switchTabActive: {
-    backgroundColor: COLORS.accent,
-    borderColor: COLORS.accent,
+    borderBottomColor: COLORS.accent,
   },
   switchText: {
     color: COLORS.textSecondary,
-    fontSize: 11.5,
-    fontWeight: '700',
+    fontSize: 14,
+    fontWeight: '500',
   },
   switchTextActive: {
-    color: '#FFFFFF',
+    color: COLORS.textPrimary,
+    fontWeight: '700',
+  },
+  switchCount: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    fontWeight: '600',
   },
   listContent: {
-    paddingHorizontal: 14,
+    paddingHorizontal: 18,
     paddingBottom: 28,
-    gap: 10,
   },
   rowCardWrap: {
-    backgroundColor: COLORS.surface,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    overflow: 'hidden',
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.border,
   },
   rowCard: {
     flexDirection: 'row',
-    backgroundColor: COLORS.surface,
-    padding: 10,
+    paddingVertical: 12,
     alignItems: 'center',
-    gap: 12,
+    gap: 14,
   },
   watchedWrap: {
     flex: 1,
@@ -467,13 +466,13 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.surface,
     borderWidth: 1,
     borderColor: COLORS.border,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 6,
   },
   ratingFilterChipActive: {
-    backgroundColor: COLORS.accent,
-    borderColor: '#A78BFA',
+    backgroundColor: COLORS.accentSoft,
+    borderColor: COLORS.accent,
   },
   ratingFilterText: {
     color: COLORS.textSecondary,
@@ -591,9 +590,9 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   progressTrack: {
-    height: 4,
+    height: 2,
     backgroundColor: COLORS.surfaceElevated,
-    borderRadius: 2,
+    borderRadius: 1,
     marginTop: 8,
     overflow: 'hidden',
   },
@@ -602,25 +601,25 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.accent,
   },
   playPill: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: COLORS.accentSoft,
+    width: 36,
+    height: 36,
+    borderRadius: 8,
+    backgroundColor: COLORS.surfaceElevated,
     borderWidth: 1,
-    borderColor: COLORS.accent,
+    borderColor: COLORS.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
   playPillText: {
-    color: '#FFFFFF',
-    fontSize: 14,
+    color: COLORS.textPrimary,
+    fontSize: 13,
     fontWeight: '700',
   },
   historyDateText: {
     color: COLORS.textMuted,
     fontSize: 11,
-    fontWeight: '600',
-    marginBottom: 2,
+    fontWeight: '500',
+    marginBottom: 3,
   },
   cardActions: {
     alignItems: 'center',
@@ -634,36 +633,36 @@ const styles = StyleSheet.create({
   deleteBtn: {
     width: 30,
     height: 30,
-    borderRadius: 15,
-    backgroundColor: 'rgba(239, 68, 68, 0.14)',
+    borderRadius: 6,
+    backgroundColor: COLORS.surface,
     borderWidth: 1,
-    borderColor: 'rgba(239, 68, 68, 0.45)',
+    borderColor: COLORS.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
   deleteBtnText: {
-    color: '#FCA5A5',
-    fontSize: 13,
-    fontWeight: '700',
+    color: COLORS.textMuted,
+    fontSize: 12,
+    fontWeight: '600',
   },
   watchedToggleBtn: {
     width: 30,
     height: 30,
-    borderRadius: 15,
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderRadius: 6,
+    backgroundColor: COLORS.surface,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.22)',
+    borderColor: COLORS.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
   watchedToggleBtnActive: {
-    backgroundColor: 'rgba(34, 197, 94, 0.25)',
+    backgroundColor: COLORS.successSoft,
     borderColor: COLORS.success,
   },
   watchedToggleText: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '800',
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
   },
   emptyBox: {
     padding: 36,

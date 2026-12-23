@@ -1960,6 +1960,209 @@ async function fetchYaniHasFullDubNode(malId, yaniId) {
   }
 }
 
+const skipTimesCacheNode = new Map();
+const yaniSkipIdCacheNode = new Map();
+const yaniSkipVideosCacheNode = new Map();
+const SKIP_TIMES_TTL_MS = 15 * 60 * 1000;
+
+function medianNode(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function pickBestYaniPairNode(pairs, kind) {
+  if (!pairs.length) return { pair: null, unreliable: false };
+  const stdPairs = pairs.filter((p) => p.length >= 60 && p.length <= 125);
+  const longCount = pairs.filter((p) => p.length > 130).length;
+  if (kind === 'op' && pairs.length >= 4 && longCount / pairs.length >= 0.35) {
+    return { pair: null, unreliable: true };
+  }
+  const pool = stdPairs.length > 0 ? stdPairs : pairs;
+  let bestCluster = [];
+  for (const anchor of pool) {
+    const cluster = pool.filter(
+      (p) => Math.abs(p.time - anchor.time) <= 12 && Math.abs(p.length - anchor.length) <= 12
+    );
+    if (cluster.length > bestCluster.length) bestCluster = cluster;
+  }
+  const chosen = bestCluster.length > 0 ? bestCluster : pool;
+  return {
+    pair: {
+      time: Math.round(medianNode(chosen.map((p) => p.time))),
+      length: Math.round(medianNode(chosen.map((p) => p.length))),
+    },
+    unreliable: false,
+  };
+}
+
+async function fetchYaniSkipIntervalsNode({ malId, episode, titleRu, titleEn, titleRomaji }) {
+  const empty = { op: null, ed: null, hasYaniSkips: false, yaniSaysNoOp: false };
+  const numericMalId = Number(malId);
+  if (!Number.isFinite(numericMalId) || numericMalId <= 0) return empty;
+
+  let yaniId = yaniSkipIdCacheNode.get(malId) || '';
+  if (!yaniId) {
+    const queries = [titleEn, titleRu, titleRomaji]
+      .map((q) => String(q || '').trim())
+      .filter((q, idx, arr) => Boolean(q) && arr.indexOf(q) === idx);
+    for (const q of queries) {
+      try {
+        const sr = await fetch(`https://api.yani.tv/search?q=${encodeURIComponent(q)}`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!sr.ok) continue;
+        const sj = await sr.json();
+        const list = Array.isArray(sj?.response) ? sj.response : [];
+        const exact = list.find((it) => Number(it?.remote_ids?.myanimelist_id) === numericMalId);
+        if (exact?.anime_id) {
+          yaniId = String(exact.anime_id);
+          yaniSkipIdCacheNode.set(malId, yaniId);
+          break;
+        }
+      } catch {}
+    }
+  }
+  if (!yaniId) return empty;
+
+  let videos = [];
+  const cached = yaniSkipVideosCacheNode.get(yaniId);
+  if (cached && Date.now() - cached.ts < SKIP_TIMES_TTL_MS) {
+    videos = cached.videos;
+  } else {
+    try {
+      const vr = await fetch(`https://api.yani.tv/anime/${encodeURIComponent(yaniId)}/videos`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (vr.ok) {
+        const vj = await vr.json();
+        if (Array.isArray(vj?.response)) {
+          videos = vj.response;
+          yaniSkipVideosCacheNode.set(yaniId, { ts: Date.now(), videos });
+        }
+      }
+    } catch {}
+  }
+  if (!videos.length) return empty;
+
+  const epVids = videos.filter((v) => v && Number(v.number) === episode && v.skips && typeof v.skips === 'object');
+  if (!epVids.length) return empty;
+
+  const opPairs = [];
+  const edPairs = [];
+  for (const v of epVids) {
+    const oTime = Number(v.skips?.opening?.time);
+    const oLen = Number(v.skips?.opening?.length);
+    if (v.skips?.opening && v.skips.opening.time != null && Number.isFinite(oTime) && Number.isFinite(oLen) && oTime >= 0 && oLen >= 15) {
+      opPairs.push({ time: oTime, length: oLen });
+    }
+    const eTime = Number(v.skips?.ending?.time);
+    const eLen = Number(v.skips?.ending?.length);
+    if (v.skips?.ending && v.skips.ending.time != null && Number.isFinite(eTime) && Number.isFinite(eLen) && eTime >= 300 && eLen >= 15) {
+      edPairs.push({ time: eTime, length: eLen });
+    }
+  }
+
+  const bestOp = pickBestYaniPairNode(opPairs, 'op');
+  const bestEd = pickBestYaniPairNode(edPairs, 'ed');
+  const op = bestOp.pair
+    ? { type: 'op', startTime: bestOp.pair.time, endTime: bestOp.pair.time + bestOp.pair.length, label: 'Пропустить опенинг' }
+    : null;
+  const ed = bestEd.pair
+    ? { type: 'ed', startTime: bestEd.pair.time, endTime: bestEd.pair.time + bestEd.pair.length, label: 'Пропустить эндинг' }
+    : null;
+
+  return { op, ed, hasYaniSkips: true, yaniSaysNoOp: opPairs.length === 0 };
+}
+
+async function fetchAniSkipRawNode(malId, episode) {
+  const empty = { recaps: [], ops: [], eds: [] };
+  try {
+    const url =
+      `https://api.aniskip.com/v2/skip-times/${encodeURIComponent(malId)}/${episode}` +
+      `?types=op&types=ed&types=recap&types=mixed-op&types=mixed-ed&episodeLength=0`;
+    const r = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) return empty;
+    const j = await r.json();
+    if (!j?.found || !Array.isArray(j?.results)) return empty;
+    const valid = j.results.filter((it) => {
+      if (!it || typeof it.skipType !== 'string' || !it.interval) return false;
+      const s = Number(it.interval.startTime);
+      const e = Number(it.interval.endTime);
+      return Number.isFinite(s) && Number.isFinite(e) && s >= 0 && e - s >= 5;
+    });
+    const recaps = valid
+      .filter((x) => x.skipType === 'recap')
+      .map((x) => ({ type: 'recap', startTime: x.interval.startTime, endTime: x.interval.endTime, label: 'Пропустить повтор' }));
+    const opsExact = valid.filter((x) => x.skipType === 'op');
+    const ops = (opsExact.length ? opsExact : valid.filter((x) => x.skipType === 'mixed-op')).map((x) => ({
+      type: 'op',
+      startTime: x.interval.startTime,
+      endTime: x.interval.endTime,
+      label: 'Пропустить опенинг',
+    }));
+    const edsExact = valid.filter((x) => x.skipType === 'ed');
+    const eds = (
+      edsExact.length
+        ? edsExact
+        : valid.filter((x) => x.skipType === 'mixed-ed' && Number(x.interval.startTime) >= 300)
+    ).map((x) => ({
+      type: 'ed',
+      startTime: x.interval.startTime,
+      endTime: x.interval.endTime,
+      label: 'Пропустить эндинг',
+    }));
+    return { recaps, ops, eds };
+  } catch {
+    return empty;
+  }
+}
+
+async function handleSkipTimes(res, parsedUrl) {
+  const malId = (parsedUrl.searchParams.get('malId') || '').trim();
+  const episode = Math.max(1, Math.floor(Number(parsedUrl.searchParams.get('episode') || 0)));
+  const titleRu = (parsedUrl.searchParams.get('titleRu') || '').trim();
+  const titleEn = (parsedUrl.searchParams.get('titleEn') || '').trim();
+  const titleRomaji = (parsedUrl.searchParams.get('titleRomaji') || '').trim();
+
+  if (!malId || !episode) {
+    sendJson(res, 200, { intervals: [] });
+    return;
+  }
+  const cacheKey = `${malId}:${episode}`;
+  const cached = skipTimesCacheNode.get(cacheKey);
+  if (cached && Date.now() - cached.ts < SKIP_TIMES_TTL_MS) {
+    sendJson(res, 200, { intervals: cached.intervals });
+    return;
+  }
+
+  const [yaniRes, aniRes] = await Promise.all([
+    fetchYaniSkipIntervalsNode({ malId, episode, titleRu, titleEn, titleRomaji }),
+    fetchAniSkipRawNode(malId, episode),
+  ]);
+
+  const combined = [...aniRes.recaps];
+  if (yaniRes.op) {
+    combined.push(yaniRes.op);
+  } else if (!yaniRes.yaniSaysNoOp && aniRes.ops.length > 0) {
+    combined.push(...aniRes.ops);
+  }
+  if (yaniRes.ed) {
+    combined.push(yaniRes.ed);
+  } else if (aniRes.eds.length > 0) {
+    combined.push(...aniRes.eds);
+  }
+
+  combined.sort((a, b) => a.startTime - b.startTime);
+  skipTimesCacheNode.set(cacheKey, { ts: Date.now(), intervals: combined });
+  sendJson(res, 200, { intervals: combined });
+}
+
 async function handleRuVoiceList(res, parsedUrl) {
   const malId = (parsedUrl.searchParams.get('malId') || '').trim();
   const episode = Math.max(1, Number(parsedUrl.searchParams.get('episode') || 1));
@@ -2546,6 +2749,15 @@ const server = http.createServer(async (req, res) => {
       await handleRuVoiceList(res, parsedUrl);
     } catch {
       if (!res.headersSent) sendJson(res, 200, { options: [] });
+    }
+    return;
+  }
+
+  if (pathname === '/api/skip-times') {
+    try {
+      await handleSkipTimes(res, parsedUrl);
+    } catch {
+      if (!res.headersSent) sendJson(res, 200, { intervals: [] });
     }
     return;
   }

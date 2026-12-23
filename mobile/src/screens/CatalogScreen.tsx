@@ -11,7 +11,16 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { fetchAnimeCatalog, resolveAnimePoster } from '../api/catalog';
+import {
+  AdvancedSearchFilters,
+  fetchAnimeCatalog,
+  resolveAnimePoster,
+} from '../api/catalog';
+import {
+  AdvancedSearchModal,
+  countActiveAdvancedFilters,
+} from '../components/AdvancedSearchModal';
+import { fetchRuVoiceOptions } from '../utils/ruVoiceResolver';
 import {
   addSearchHistoryEntry,
   clearSearchHistory,
@@ -29,6 +38,7 @@ interface CatalogScreenProps {
   watchHistory: Record<string, WatchProgress>;
   coverQualityMode: CoverQualityMode;
   customCovers: Record<string, string>;
+  serverUrl?: string;
   onChangeCoverQualityMode: (mode: CoverQualityMode) => void;
   onSelectAnime: (anime: AnimeItem) => void;
   onToggleFavorite: (anime: AnimeItem) => void;
@@ -37,16 +47,10 @@ interface CatalogScreenProps {
 }
 
 const FILTERS: { key: CatalogFilter; label: string }[] = [
-  { key: 'popular', label: '🔥 Популярное' },
-  { key: 'ongoing', label: '📺 Онгоинги' },
-  { key: 'top', label: '⭐ Топ рейтинга' },
-  { key: 'movie', label: '🎬 Фильмы' },
-];
-
-const COVER_MODES: { key: CoverQualityMode; label: string }[] = [
-  { key: 'anilist_uhd', label: 'Ultra HD (AniList)' },
-  { key: 'shikimori_hd', label: 'Full HD (Оригинал)' },
-  { key: 'compact', label: 'Экономия' },
+  { key: 'popular', label: 'Популярное' },
+  { key: 'ongoing', label: 'Онгоинги' },
+  { key: 'top', label: 'Топ рейтинга' },
+  { key: 'movie', label: 'Фильмы' },
 ];
 
 export const CatalogScreen: React.FC<CatalogScreenProps> = ({
@@ -57,6 +61,7 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   watchHistory,
   coverQualityMode,
   customCovers,
+  serverUrl,
   onChangeCoverQualityMode,
   onSelectAnime,
   onToggleFavorite,
@@ -74,6 +79,13 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   }, [watchHistory, watchedIds]);
 
   const [filter, setFilter] = useState<CatalogFilter>('popular');
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
+  const [advancedFilters, setAdvancedFilters] = useState<AdvancedSearchFilters>({});
+  const activeAdvancedCount = useMemo(
+    () => countActiveAdvancedFilters(advancedFilters),
+    [advancedFilters]
+  );
+  const [dubCheckStatus, setDubCheckStatus] = useState<string>('');
   const [searchInput, setSearchInput] = useState<string>('');
   const [debouncedSearch, setDebouncedSearch] = useState<string>('');
   const [suggestions, setSuggestions] = useState<AnimeItem[]>([]);
@@ -145,14 +157,65 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
           setLoadingMore(true);
         }
 
-        const data = await fetchAnimeCatalog({
+        const activeAdv = activeAdvancedCount > 0 ? advancedFilters : null;
+        let data = await fetchAnimeCatalog({
           page: targetPage,
-          limit: 20,
+          limit: activeAdv?.hasRuDub || activeAdv?.hasEnDub ? 24 : 20,
           search: debouncedSearch,
           filter,
+          advanced: activeAdv,
         });
 
-        setHasMore(data.length >= 16);
+        // Optional client-side dub availability verification when checkboxes are enabled
+        if (activeAdv?.hasRuDub || activeAdv?.hasEnDub) {
+          setDubCheckStatus('Проверяем дубляж…');
+          const checked = await Promise.all(
+            data.map(async (item) => {
+              let ruOk = true;
+              let enOk = true;
+              if (activeAdv.hasRuDub) {
+                try {
+                  const opts = await fetchRuVoiceOptions({
+                    malId: item.malId,
+                    episode: 1,
+                    titleRu: item.titleRu,
+                    titleEn: item.titleEn,
+                    titleRomaji: item.titleRomaji,
+                    year: item.year,
+                    serverUrl,
+                  });
+                  ruOk = opts.some((o) => o.isDub);
+                } catch {
+                  ruOk = false;
+                }
+              }
+              if (ruOk && activeAdv.hasEnDub) {
+                try {
+                  const q = encodeURIComponent(item.titleEn || item.titleRomaji || item.titleRu);
+                  const base = serverUrl?.replace(/\/+$/, '') || (typeof window !== 'undefined' ? `http://${window.location.hostname || 'localhost'}:4000` : '');
+                  if (base) {
+                    const r = await fetch(`${base}/api/anikoto/resolve?malId=${encodeURIComponent(item.malId)}&episode=1&titleEn=${q}`);
+                    if (r.ok) {
+                      const j = await r.json();
+                      enOk = Boolean(j?.tracks?.EN?.length);
+                    } else {
+                      enOk = false;
+                    }
+                  }
+                } catch {
+                  enOk = false;
+                }
+              }
+              return ruOk && enOk ? item : null;
+            })
+          );
+          data = checked.filter((x): x is AnimeItem => Boolean(x));
+          setDubCheckStatus('');
+        } else {
+          setDubCheckStatus('');
+        }
+
+        setHasMore(data.length >= (activeAdv?.hasRuDub || activeAdv?.hasEnDub ? 1 : 16));
         setPage(targetPage);
         setItems((prev) => {
           if (replace) return data;
@@ -167,7 +230,7 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
         setLoadingMore(false);
       }
     },
-    [debouncedSearch, filter]
+    [debouncedSearch, filter, advancedFilters, activeAdvancedCount, serverUrl]
   );
 
   useEffect(() => {
@@ -199,7 +262,7 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
               addSearchHistoryEntry(q).then(setSearchHistory).catch(() => {});
             }
           }}
-          placeholder="Поиск (RU / EN / Romaji, от 2 букв)..."
+          placeholder="Поиск аниме"
           placeholderTextColor={COLORS.textMuted}
           style={styles.searchInput}
           returnKeyType="search"
@@ -216,12 +279,28 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
             <Text style={styles.clearBtnText}>✕</Text>
           </TouchableOpacity>
         )}
+        <TouchableOpacity
+          style={[
+            styles.advFilterBtn,
+            activeAdvancedCount > 0 && styles.advFilterBtnActive,
+          ]}
+          onPress={() => setAdvancedOpen(true)}
+        >
+          <Text
+            style={[
+              styles.advFilterBtnText,
+              activeAdvancedCount > 0 && styles.advFilterBtnTextActive,
+            ]}
+          >
+            {activeAdvancedCount > 0 ? `Фильтры (${activeAdvancedCount})` : 'Фильтры'}
+          </Text>
+        </TouchableOpacity>
       </View>
 
       {searchFocused && searchInput.trim().length < 2 && searchHistory.length > 0 && (
         <View style={styles.historyBox}>
           <View style={styles.historyHeader}>
-            <Text style={styles.historyTitle}>🕘 История поиска</Text>
+            <Text style={styles.historyTitle}>Недавние запросы</Text>
             <TouchableOpacity
               onPress={() => {
                 clearSearchHistory().then(setSearchHistory).catch(() => {});
@@ -300,55 +379,36 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
         </View>
       )}
 
-      {/* Filter Chips */}
-      <View style={styles.filterRow}>
+      {/* Underline Filter Tabs */}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={styles.filterScroll}
+        contentContainerStyle={styles.filterRow}
+      >
         {FILTERS.map((f) => {
           const active = filter === f.key;
           return (
             <TouchableOpacity
               key={f.key}
-              style={[styles.filterChip, active && styles.filterChipActive]}
+              style={[styles.filterTab, active && styles.filterTabActive]}
               onPress={() => setFilter(f.key)}
             >
-              <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
+              <Text style={[styles.filterTabText, active && styles.filterTabTextActive]}>
                 {f.label}
               </Text>
             </TouchableOpacity>
           );
         })}
-      </View>
-
-      {/* Cover Art Quality / Source Switcher */}
-      <View style={styles.coverModeBar}>
-        <Text style={styles.coverModeLabel}>🖼 Обложки:</Text>
-        <View style={styles.coverModeGroup}>
-          {COVER_MODES.map((m) => {
-            const active = coverQualityMode === m.key;
-            return (
-              <TouchableOpacity
-                key={m.key}
-                style={[styles.coverModeBtn, active && styles.coverModeBtnActive]}
-                onPress={() => onChangeCoverQualityMode(m.key)}
-              >
-                <Text
-                  style={[
-                    styles.coverModeBtnText,
-                    active && styles.coverModeBtnTextActive,
-                  ]}
-                >
-                  {m.label}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-      </View>
+      </ScrollView>
 
       {/* Content */}
       {loading ? (
         <View style={styles.centerBox}>
           <ActivityIndicator size="large" color={COLORS.accent} />
-          <Text style={styles.loadingText}>Загрузка каталога и HD-обложек...</Text>
+          <Text style={styles.loadingText}>
+            {dubCheckStatus || 'Загрузка каталога…'}
+          </Text>
         </View>
       ) : errorMsg ? (
         <View style={styles.centerBox}>
@@ -463,6 +523,7 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                       styles.favHeartBtn,
                       favoriteIds.has(item.malId) && styles.favHeartBtnActive,
                     ]}
+                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
                     activeOpacity={0.8}
                     onPress={(e) => {
                       e.stopPropagation?.();
@@ -484,6 +545,7 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                         styles.watchedCornerBtn,
                         watchedIds?.has(item.malId) && styles.watchedCornerBtnActive,
                       ]}
+                      hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
                       activeOpacity={0.8}
                       onPress={(e) => {
                         e.stopPropagation?.();
@@ -550,6 +612,20 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
           }
         />
       )}
+
+      <AdvancedSearchModal
+        visible={advancedOpen}
+        initialFilters={advancedFilters}
+        onClose={() => setAdvancedOpen(false)}
+        onApply={(next) => {
+          setAdvancedFilters(next);
+          setAdvancedOpen(false);
+        }}
+        onReset={() => {
+          setAdvancedFilters({});
+          setAdvancedOpen(false);
+        }}
+      />
     </View>
   );
 };
@@ -562,8 +638,8 @@ const styles = StyleSheet.create({
   searchRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingTop: 10,
+    paddingHorizontal: 18,
+    paddingTop: 14,
     gap: 8,
   },
   searchInput: {
@@ -571,113 +647,96 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.surface,
     borderWidth: 1,
     borderColor: COLORS.border,
-    borderRadius: 12,
+    borderRadius: 8,
     paddingHorizontal: 14,
-    paddingVertical: 11,
+    minHeight: 42,
     color: COLORS.textPrimary,
     fontSize: 14,
   },
   clearBtn: {
-    backgroundColor: COLORS.surfaceElevated,
-    width: 38,
-    height: 38,
-    borderRadius: 10,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    width: 42,
+    height: 42,
+    borderRadius: 8,
     alignItems: 'center',
     justifyContent: 'center',
   },
   clearBtnText: {
     color: COLORS.textSecondary,
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  filterRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    paddingHorizontal: 14,
-    paddingTop: 10,
-    paddingBottom: 6,
-    gap: 8,
-  },
-  filterChip: {
-    backgroundColor: COLORS.surface,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 18,
-  },
-  filterChipActive: {
-    backgroundColor: COLORS.accent,
-    borderColor: COLORS.accent,
-  },
-  filterChipText: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
+    fontSize: 14,
     fontWeight: '600',
   },
-  filterChipTextActive: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-  },
-  coverModeBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    paddingHorizontal: 14,
-    paddingBottom: 10,
-    gap: 8,
-  },
-  coverModeLabel: {
-    color: COLORS.textMuted,
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  coverModeGroup: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  coverModeBtn: {
+  advFilterBtn: {
     backgroundColor: COLORS.surface,
     borderWidth: 1,
     borderColor: COLORS.border,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 10,
+    paddingHorizontal: 14,
+    minHeight: 42,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  coverModeBtnActive: {
+  advFilterBtnActive: {
     backgroundColor: COLORS.accentSoft,
     borderColor: COLORS.accent,
   },
-  coverModeBtnText: {
-    color: COLORS.textMuted,
-    fontSize: 11,
+  advFilterBtnText: {
+    color: COLORS.textSecondary,
+    fontSize: 13,
     fontWeight: '600',
   },
-  coverModeBtnTextActive: {
-    color: '#E0E7FF',
+  advFilterBtnTextActive: {
+    color: COLORS.textPrimary,
+    fontWeight: '700',
+  },
+  filterScroll: {
+    flexGrow: 0,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.border,
+    marginTop: 6,
+    marginBottom: 14,
+  },
+  filterRow: {
+    flexDirection: 'row',
+    paddingHorizontal: 18,
+    gap: 22,
+  },
+  filterTab: {
+    paddingVertical: 11,
+    borderBottomWidth: 2,
+    borderBottomColor: 'transparent',
+  },
+  filterTabActive: {
+    borderBottomColor: COLORS.accent,
+  },
+  filterTabText: {
+    color: COLORS.textSecondary,
+    fontSize: 14,
+    fontWeight: '500',
+  },
+  filterTabTextActive: {
+    color: COLORS.textPrimary,
     fontWeight: '700',
   },
   listContent: {
-    paddingHorizontal: 14,
-    paddingBottom: 24,
+    paddingHorizontal: 18,
+    paddingBottom: 28,
   },
   columnWrapper: {
-    gap: 12,
-    marginBottom: 12,
+    gap: 14,
+    marginBottom: 18,
   },
   card: {
     flex: 1,
-    backgroundColor: COLORS.surface,
-    borderRadius: 14,
-    overflow: 'hidden',
-    borderWidth: 1,
-    borderColor: COLORS.border,
   },
   posterContainer: {
     width: '100%',
     aspectRatio: 0.71,
-    backgroundColor: '#1E2438',
+    backgroundColor: COLORS.surface,
+    borderRadius: 8,
+    overflow: 'hidden',
     position: 'relative',
   },
   poster: {
@@ -688,108 +747,102 @@ const styles = StyleSheet.create({
     position: 'absolute',
     top: 8,
     left: 8,
-    backgroundColor: 'rgba(11, 13, 20, 0.85)',
-    paddingHorizontal: 8,
+    backgroundColor: 'rgba(11, 11, 16, 0.84)',
+    paddingHorizontal: 7,
     paddingVertical: 3,
-    borderRadius: 8,
+    borderRadius: 5,
   },
   scoreText: {
-    color: '#FBBF24',
-    fontSize: 12,
+    color: '#F4F4F8',
+    fontSize: 11,
     fontWeight: '700',
   },
   customCoverDot: {
     position: 'absolute',
     bottom: 8,
     left: 8,
-    backgroundColor: 'rgba(124, 92, 255, 0.9)',
+    backgroundColor: 'rgba(11, 11, 16, 0.84)',
     paddingHorizontal: 6,
     paddingVertical: 2,
-    borderRadius: 6,
+    borderRadius: 4,
   },
   favHeartBtn: {
     position: 'absolute',
     top: 8,
     right: 8,
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: 'rgba(11, 13, 20, 0.78)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.2)',
+    width: 30,
+    height: 30,
+    borderRadius: 6,
+    backgroundColor: 'rgba(11, 11, 16, 0.72)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   favHeartBtnActive: {
-    backgroundColor: 'rgba(225, 29, 72, 0.88)',
-    borderColor: '#FB7185',
+    backgroundColor: 'rgba(225, 29, 72, 0.9)',
   },
   favHeartText: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    lineHeight: 18,
-    fontWeight: '700',
+    color: '#F4F4F8',
+    fontSize: 15,
+    lineHeight: 17,
+    fontWeight: '600',
   },
   favHeartTextActive: {
     color: '#FFFFFF',
   },
   watchedCornerBtn: {
     position: 'absolute',
-    top: 46,
+    top: 44,
     right: 8,
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: 'rgba(11, 13, 20, 0.78)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.2)',
+    width: 30,
+    height: 30,
+    borderRadius: 6,
+    backgroundColor: 'rgba(11, 11, 16, 0.72)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   watchedCornerBtnActive: {
     backgroundColor: 'rgba(22, 163, 74, 0.9)',
-    borderColor: '#4ADE80',
   },
   watchedCornerText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '800',
+    color: '#F4F4F8',
+    fontSize: 13,
+    fontWeight: '700',
   },
   customCoverDotText: {
-    color: '#FFFFFF',
+    color: '#E4E4ED',
     fontSize: 9,
-    fontWeight: '800',
+    fontWeight: '700',
   },
   serverBadge: {
     position: 'absolute',
     bottom: 8,
     right: 8,
-    backgroundColor: 'rgba(22, 163, 74, 0.92)',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 8,
+    backgroundColor: 'rgba(22, 163, 74, 0.9)',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 4,
   },
   playlistBadge: {
     position: 'absolute',
     bottom: 8,
     right: 8,
-    backgroundColor: 'rgba(37, 99, 235, 0.92)',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 8,
+    backgroundColor: 'rgba(139, 92, 246, 0.9)',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 4,
   },
   serverBadgeText: {
     color: '#FFFFFF',
     fontSize: 10,
-    fontWeight: '800',
+    fontWeight: '700',
   },
   cardBody: {
-    padding: 10,
+    paddingTop: 8,
   },
   cardTitle: {
     color: COLORS.textPrimary,
     fontSize: 13,
-    fontWeight: '700',
+    fontWeight: '600',
     lineHeight: 18,
   },
   cardSubtitle: {
@@ -800,8 +853,8 @@ const styles = StyleSheet.create({
   cardMeta: {
     color: COLORS.textSecondary,
     fontSize: 11,
-    marginTop: 5,
-    fontWeight: '600',
+    marginTop: 3,
+    fontWeight: '500',
   },
   centerBox: {
     flex: 1,
@@ -996,8 +1049,8 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    height: 3.5,
-    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+    height: 2.5,
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
   },
   continueProgressFill: {
     height: '100%',

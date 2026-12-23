@@ -1,17 +1,17 @@
 export const COLORS = {
-  bg: '#08080D',
-  surface: '#11111A',
-  surfaceElevated: '#191926',
-  border: '#26263A',
+  bg: '#0B0B10',
+  surface: '#12121A',
+  surfaceElevated: '#1A1A26',
+  border: '#1F1F2E',
   accent: '#8B5CF6',
-  accentSoft: 'rgba(139, 92, 246, 0.18)',
+  accentSoft: 'rgba(139, 92, 246, 0.14)',
   success: '#22C55E',
-  successSoft: 'rgba(34, 197, 94, 0.16)',
+  successSoft: 'rgba(34, 197, 94, 0.12)',
   warning: '#F59E0B',
   danger: '#EF4444',
-  textPrimary: '#F8FAFC',
-  textSecondary: '#94A3B8',
-  textMuted: '#64748B',
+  textPrimary: '#F4F4F8',
+  textSecondary: '#9898AD',
+  textMuted: '#68687D',
 };
 
 export function formatTime(seconds: number): string {

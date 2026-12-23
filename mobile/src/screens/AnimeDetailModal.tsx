@@ -5,6 +5,7 @@ import {
   Modal,
   Platform,
   ScrollView,
+  StatusBar as RNStatusBar,
   StyleSheet,
   Text,
   TextInput,
@@ -19,7 +20,15 @@ import {
 } from '../api/catalog';
 import { fetchServerEpisodes } from '../api/sourceClient';
 import { fetchAnimeFranchise } from '../api/franchiseClient';
-import { makeEpisodeKey } from '../storage/appStorage';
+import {
+  getPreferredAudioForAnime,
+  getPreferredRuStudioForAnime,
+  getPreferredSubtitlesEnabledForAnime,
+  makeEpisodeKey,
+  savePreferredAudioForAnime,
+  savePreferredRuStudioForAnime,
+} from '../storage/appStorage';
+import { fetchRuVoiceOptions, normalizeStudioKey } from '../utils/ruVoiceResolver';
 import { COLORS, formatTime } from '../theme/colors';
 import {
   AnimeItem,
@@ -27,6 +36,7 @@ import {
   CoverQualityMode,
   EpisodeSource,
   FranchiseNode,
+  RuVoiceOption,
   ServerConfig,
   ServerEpisodeSummary,
   WatchProgress,
@@ -89,6 +99,12 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
   const [franchiseNodes, setFranchiseNodes] = useState<FranchiseNode[]>([]);
   const [loadingFranchise, setLoadingFranchise] = useState<boolean>(false);
   const [showAllFranchise, setShowAllFranchise] = useState<boolean>(false);
+  const [descExpanded, setDescExpanded] = useState<boolean>(false);
+  const [selectedEp, setSelectedEp] = useState<number>(1);
+  const [ruVoices, setRuVoices] = useState<RuVoiceOption[]>([]);
+  const [prefAudio, setPrefAudio] = useState<string>('EN');
+  const [prefRuStudio, setPrefRuStudio] = useState<string>('');
+  const [prefSubsOn, setPrefSubsOn] = useState<boolean | null>(null);
   const timelineScrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
   const timelineScrollXRef = useRef<number>(0);
 
@@ -261,6 +277,43 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     return [...franchiseNodes].reverse();
   }, [franchiseNodes]);
 
+  useEffect(() => {
+    if (!visible || !anime) return;
+    let cancelled = false;
+    setDescExpanded(false);
+    setSelectedEp(savedProgress?.episode ? Math.max(1, savedProgress.episode) : 1);
+    setRuVoices([]);
+
+    Promise.all([
+      getPreferredAudioForAnime(anime.malId),
+      getPreferredRuStudioForAnime(anime.malId),
+      getPreferredSubtitlesEnabledForAnime(anime.malId),
+    ]).then(([a, s, subs]) => {
+      if (cancelled) return;
+      setPrefAudio(a === 'AO' ? 'RU' : a || savedProgress?.preferredAudio || 'EN');
+      setPrefRuStudio(s || '');
+      setPrefSubsOn(subs);
+    });
+
+    fetchRuVoiceOptions({
+      malId: anime.malId,
+      episode: savedProgress?.episode || 1,
+      titleRu: anime.titleRu,
+      titleEn: anime.titleEn,
+      titleRomaji: anime.titleRomaji,
+      year: anime.year,
+      serverUrl: serverConfig.serverUrl,
+    })
+      .then((opts) => {
+        if (!cancelled) setRuVoices(opts);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, anime?.malId, savedProgress?.episode, serverConfig.serverUrl]);
+
   if (!visible || !anime) return null;
 
   const isSpecialKind = (kind: string) => {
@@ -371,209 +424,244 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
         {/* Header */}
         <View style={styles.topHeader}>
           <TouchableOpacity style={styles.closeBtn} onPress={onClose}>
-            <Text style={styles.closeBtnText}>← Каталог</Text>
+            <Text style={styles.closeBtnText}>←</Text>
           </TouchableOpacity>
 
           <Text numberOfLines={1} style={styles.headerTitle}>
-            MAL #{anime.malId}
+            {anime.titleRu}
           </Text>
 
           <View style={styles.headerActions}>
             {onToggleWatched && (
               <TouchableOpacity
-                style={[styles.favBtn, isWatched && styles.watchedBtnActive]}
+                style={[styles.iconActionBtn, isWatched && styles.watchedBtnActive]}
                 onPress={() => onToggleWatched(anime)}
+                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
               >
-                <Text style={styles.favBtnText}>
-                  {isWatched ? '✓ Просмотрено' : '○ Просмотрено'}
-                </Text>
+                <Text style={styles.favBtnText}>{isWatched ? '✓' : '○'}</Text>
               </TouchableOpacity>
             )}
             <TouchableOpacity
-              style={[styles.favBtn, isFavorite && styles.favBtnActive]}
+              style={[styles.iconActionBtn, isFavorite && styles.favBtnActive]}
               onPress={() => onToggleFavorite(anime)}
+              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
             >
-              <Text style={styles.favBtnText}>
-                {isFavorite ? '♥ В избранном' : '♡ В избранное'}
-              </Text>
+              <Text style={styles.favBtnText}>{isFavorite ? '♥' : '♡'}</Text>
             </TouchableOpacity>
           </View>
         </View>
 
         <ScrollView contentContainerStyle={styles.scrollContent}>
-          {/* Optional Wide HD Banner */}
-          {anime.bannerUrl ? (
-            <View style={styles.bannerBox}>
+          {/* HDRezka-style Hero with subtle AnimeOn banner backdrop */}
+          <View style={styles.heroWrap}>
+            {anime.bannerUrl ? (
               <Image
                 source={{ uri: anime.bannerUrl }}
-                style={styles.bannerImage}
+                style={styles.heroBackdrop}
                 resizeMode="cover"
               />
-            </View>
-          ) : null}
-
-          {/* Hero Card */}
-          <View style={styles.heroRow}>
-            <View style={styles.posterCol}>
+            ) : null}
+            <View style={styles.heroBackdropShade} />
+            <View style={styles.heroRow}>
               <Image
                 source={{ uri: activePosterUrl }}
                 style={styles.poster}
                 resizeMode="cover"
               />
+              <View style={styles.heroMeta}>
+                <Text style={styles.titleRu}>{anime.titleRu}</Text>
+                {anime.titleEn || anime.titleRomaji ? (
+                  <Text style={styles.titleSub}>
+                    {[anime.titleRomaji, anime.titleEn]
+                      .filter((v, idx, arr) => v && v !== anime.titleRu && arr.indexOf(v) === idx)
+                      .join(' / ')}
+                  </Text>
+                ) : null}
+              </View>
+            </View>
+          </View>
+
+          {/* 3-Column Stat Strip (HDRezka structure) */}
+          <View style={styles.statsStrip}>
+            <View style={styles.statCol}>
+              <Text style={[styles.statValue, anime.score >= 7.5 && styles.statValueGood]}>
+                {anime.score > 0 ? anime.score.toFixed(1) : '—'}
+              </Text>
+              <Text style={styles.statLabel}>MAL</Text>
+            </View>
+            <View style={styles.statDivider} />
+            <View style={styles.statCol}>
+              <Text style={styles.statValue}>{totalEpisodes} эп.</Text>
+              <Text style={styles.statLabel}>Эпизодов</Text>
+            </View>
+            <View style={styles.statDivider} />
+            <View style={styles.statCol}>
+              <Text style={styles.statValue}>{anime.year || '—'}</Text>
+              <Text style={styles.statLabel}>Год</Text>
+            </View>
+          </View>
+
+          {/* HDRezka Metadata Lines */}
+          <View style={styles.metaList}>
+            <Text style={styles.metaLine}>
+              <Text style={styles.metaKey}>Статус: </Text>
+              {statusRu}
+            </Text>
+            {anime.genres.length > 0 && (
+              <Text style={styles.metaLine}>
+                <Text style={styles.metaKey}>Жанры: </Text>
+                {anime.genres.slice(0, 6).join(', ')}
+              </Text>
+            )}
+            {prefSubsOn !== null && (
+              <Text style={styles.metaLine}>
+                <Text style={styles.metaKey}>Субтитры: </Text>
+                {prefSubsOn ? 'Включены' : 'Выключены'}
+              </Text>
+            )}
+          </View>
+
+          {/* Description (collapsible, HDRezka style) */}
+          <View style={styles.sectionBlock}>
+            <Text style={styles.blockHeading}>Описание</Text>
+            <Text
+              numberOfLines={descExpanded ? undefined : 4}
+              style={styles.descriptionText}
+            >
+              {anime.descriptionRu}
+            </Text>
+            {anime.descriptionRu && anime.descriptionRu.length > 180 && (
               <TouchableOpacity
-                style={styles.changeCoverBtn}
-                onPress={() => setShowCoverPicker((v) => !v)}
+                style={styles.expandDescBtn}
+                onPress={() => setDescExpanded((v) => !v)}
               >
-                <Text style={styles.changeCoverBtnText}>
-                  🖼 {showCoverPicker ? 'Скрыть обложки' : 'Выбрать обложку HD'}
+                <Text style={styles.expandDescText}>
+                  {descExpanded ? 'Свернуть' : 'Развернуть'}
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+
+          {/* HDRezka-style «Смотреть» block (Voiceover -> Episode -> Play CTA) */}
+          <View style={styles.watchBlock}>
+            <Text style={styles.blockHeading}>Смотреть</Text>
+
+            <Text style={styles.watchSubLabel}>ВЫБЕРИТЕ ОЗВУЧКУ:</Text>
+            <View style={styles.watchChipsWrap}>
+              {ruVoices.slice(0, 8).map((opt) => {
+                const isActive =
+                  prefAudio === 'RU' &&
+                  Boolean(prefRuStudio) &&
+                  normalizeStudioKey(prefRuStudio) === normalizeStudioKey(opt.studio);
+                return (
+                  <TouchableOpacity
+                    key={opt.id}
+                    style={[styles.watchChip, isActive && styles.watchChipActive]}
+                    onPress={() => {
+                      setPrefAudio('RU');
+                      setPrefRuStudio(opt.studio);
+                      savePreferredAudioForAnime(anime.malId, 'RU').catch(() => {});
+                      savePreferredRuStudioForAnime(anime.malId, opt.studio).catch(() => {});
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.watchChipText,
+                        isActive && styles.watchChipTextActive,
+                      ]}
+                    >
+                      {opt.studio}
+                      {opt.isDub ? ' (дубляж)' : ''}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+              <TouchableOpacity
+                style={[styles.watchChip, prefAudio === 'EN' && styles.watchChipActive]}
+                onPress={() => {
+                  setPrefAudio('EN');
+                  savePreferredAudioForAnime(anime.malId, 'EN').catch(() => {});
+                }}
+              >
+                <Text
+                  style={[
+                    styles.watchChipText,
+                    prefAudio === 'EN' && styles.watchChipTextActive,
+                  ]}
+                >
+                  English Dub
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.watchChip, prefAudio === 'JP' && styles.watchChipActive]}
+                onPress={() => {
+                  setPrefAudio('JP');
+                  savePreferredAudioForAnime(anime.malId, 'JP').catch(() => {});
+                }}
+              >
+                <Text
+                  style={[
+                    styles.watchChipText,
+                    prefAudio === 'JP' && styles.watchChipTextActive,
+                  ]}
+                >
+                  Оригинал (JP)
                 </Text>
               </TouchableOpacity>
             </View>
 
-            <View style={styles.heroMeta}>
-              <Text style={styles.titleRu}>{anime.titleRu}</Text>
-              {anime.titleEn ? <Text style={styles.titleSub}>{anime.titleEn}</Text> : null}
-              {anime.titleJp ? <Text style={styles.titleJp}>{anime.titleJp}</Text> : null}
-
-              <View style={styles.badgesRow}>
-                {anime.score > 0 && (
-                  <View style={styles.scorePill}>
-                    <Text style={styles.scorePillText}>★ {anime.score.toFixed(1)}</Text>
-                  </View>
-                )}
-                <View style={styles.metaPill}>
-                  <Text style={styles.metaPillText}>{statusRu}</Text>
-                </View>
-                {anime.year && (
-                  <View style={styles.metaPill}>
-                    <Text style={styles.metaPillText}>{anime.year}</Text>
-                  </View>
-                )}
-                <View style={styles.metaPill}>
-                  <Text style={styles.metaPillText}>{totalEpisodes} эп.</Text>
-                </View>
-              </View>
-
-              {anime.genres.length > 0 && (
-                <Text style={styles.genresText}>{anime.genres.slice(0, 5).join(' • ')}</Text>
-              )}
+            <Text style={styles.watchSubLabel}>ВЫБЕРИТЕ СЕРИЮ:</Text>
+            <View style={styles.watchChipsWrap}>
+              {episodeNumbers.map((epNum) => {
+                const isSelected = selectedEp === epNum;
+                const isSaved = savedProgress?.episode === epNum;
+                return (
+                  <TouchableOpacity
+                    key={epNum}
+                    style={[
+                      styles.epChip,
+                      isSaved && styles.epChipSaved,
+                      isSelected && styles.epChipActive,
+                    ]}
+                    onPress={() => setSelectedEp(epNum)}
+                  >
+                    <Text
+                      style={[
+                        styles.epChipText,
+                        isSelected && styles.epChipTextActive,
+                      ]}
+                    >
+                      Серия {epNum}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
             </View>
+
+            <TouchableOpacity
+              style={styles.resumeBtn}
+              onPress={() => onPlayEpisode(anime, selectedEp, totalEpisodes)}
+            >
+              <Text style={styles.resumeBtnText}>
+                {savedProgress && savedProgress.episode === selectedEp && savedProgress.positionSec > 5
+                  ? `Продолжить · Серия ${selectedEp} (${formatTime(savedProgress.positionSec)})`
+                  : `Смотреть · Серия ${selectedEp}`}
+              </Text>
+            </TouchableOpacity>
           </View>
 
-          {/* HD Cover Art Picker Panel */}
-          {showCoverPicker && (
-            <View style={styles.sectionCard}>
-              <View style={styles.episodesHeader}>
-                <Text style={styles.sectionTitle}>Выбор HD-обложки для этого аниме</Text>
-                {hasCustomCover && (
-                  <TouchableOpacity onPress={() => onSelectCustomCover(anime.malId, null)}>
-                    <Text style={styles.resetLink}>Сбросить</Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-
-              {loadingCovers ? (
-                <View style={styles.coverLoadingBox}>
-                  <ActivityIndicator size="small" color={COLORS.accent} />
-                  <Text style={styles.episodesHint}>
-                    Загружаем варианты Ultra HD (AniList, Shikimori, Kitsu)...
-                  </Text>
-                </View>
-              ) : (
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={styles.coverOptionsRow}
-                >
-                  {coverOptions.map((opt) => {
-                    const selected = activePosterUrl === opt.url;
-                    return (
-                      <TouchableOpacity
-                        key={opt.id}
-                        style={[
-                          styles.coverOptionCard,
-                          selected && styles.coverOptionCardActive,
-                        ]}
-                        onPress={() => onSelectCustomCover(anime.malId, opt.url)}
-                      >
-                        <Image
-                          source={{ uri: opt.url }}
-                          style={styles.coverOptionImg}
-                          resizeMode="cover"
-                        />
-                        <View style={styles.coverBadgePill}>
-                          <Text style={styles.coverBadgeText}>{opt.badge}</Text>
-                        </View>
-                        <Text numberOfLines={1} style={styles.coverOptionLabel}>
-                          {opt.label}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </ScrollView>
-              )}
-
-              <View style={styles.customCoverRow}>
-                <TextInput
-                  value={customCoverInput}
-                  onChangeText={setCustomCoverInput}
-                  placeholder="Или вставьте URL своей HD-обложки..."
-                  placeholderTextColor={COLORS.textMuted}
-                  style={styles.inlineInput}
-                  autoCapitalize="none"
-                />
-                <TouchableOpacity
-                  style={styles.inlineActionBtn}
-                  onPress={() => {
-                    if (customCoverInput.trim()) {
-                      onSelectCustomCover(anime.malId, customCoverInput.trim());
-                      setCustomCoverInput('');
-                    }
-                  }}
-                >
-                  <Text style={styles.inlineActionText}>ОК</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.fileMiniBtn}
-                  onPress={handlePickLocalCoverImage}
-                >
-                  <Text style={styles.inlineActionText}>📂</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          )}
-
-          {/* Primary Play / Resume CTA */}
-          <TouchableOpacity
-            style={styles.resumeBtn}
-            onPress={() =>
-              onPlayEpisode(anime, savedProgress ? savedProgress.episode : 1, totalEpisodes)
-            }
-          >
-            <Text style={styles.resumeBtnText}>
-              {savedProgress
-                ? `▶ Продолжить: Серия ${savedProgress.episode} (${formatTime(
-                    savedProgress.positionSec
-                  )}) • ${savedProgress.preferredAudio}`
-                : '▶ Смотреть с 1 серии (встроенный плеер без рекламы)'}
-            </Text>
-          </TouchableOpacity>
-
-          {/* Personal 10/10 Rating Card */}
+          {/* Compact inline Personal 10/10 Rating */}
           {onRateAnime && (
-            <View style={styles.sectionCard}>
+            <View style={styles.sectionBlock}>
               <View style={styles.ratingHeader}>
-                <Text style={styles.sectionTitle}>★ Моя оценка</Text>
+                <Text style={styles.blockHeading}>Моя оценка</Text>
                 {userRating ? (
                   <TouchableOpacity onPress={() => onRateAnime(anime, null)}>
                     <Text style={styles.ratingCurrentText}>
-                      {userRating} / 10 •{' '}
-                      <Text style={styles.resetLink}>Сбросить</Text>
+                      {userRating}/10 · <Text style={styles.resetLink}>Сбросить</Text>
                     </Text>
                   </TouchableOpacity>
-                ) : (
-                  <Text style={styles.episodesHint}>Нажмите от 1 до 10</Text>
-                )}
+                ) : null}
               </View>
               <View style={styles.ratingButtonsRow}>
                 {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((val) => {
@@ -602,13 +690,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
             </View>
           )}
 
-          {/* Description */}
-          <View style={styles.sectionCard}>
-            <Text style={styles.sectionTitle}>Описание</Text>
-            <Text style={styles.descriptionText}>{anime.descriptionRu}</Text>
-          </View>
-
-          {/* Franchise Chronology: AnimeOn Timeline + HDRezka Numbered List */}
+          {/* Franchise Chronology (kept clean right below Смотреть) */}
           {(loadingFranchise || franchiseNodes.length > 1) && (
             <View style={styles.sectionCard}>
               <View style={styles.franchiseHeader}>
@@ -842,59 +924,83 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
             </View>
           )}
 
-          {/* Episodes */}
-          <View style={styles.sectionCard}>
-            <View style={styles.episodesHeaderWrap}>
-              <View>
-                <Text style={styles.sectionTitle}>Серии ({totalEpisodes})</Text>
-                <Text style={styles.episodesHint}>
-                  Нажмите на серию, чтобы запустить воспроизведение
-                </Text>
+          {/* Secondary quiet action link for custom cover */}
+          <View style={styles.footerUtilsRow}>
+            <TouchableOpacity onPress={() => setShowCoverPicker((v) => !v)}>
+              <Text style={styles.footerUtilLink}>
+                {showCoverPicker ? 'Скрыть выбор обложки' : 'Сменить обложку'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          {showCoverPicker && (
+            <View style={styles.sectionCard}>
+              <View style={styles.episodesHeader}>
+                <Text style={styles.sectionTitle}>Обложки</Text>
+                {hasCustomCover && (
+                  <TouchableOpacity onPress={() => onSelectCustomCover(anime.malId, null)}>
+                    <Text style={styles.resetLink}>Сбросить</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+              {loadingCovers ? (
+                <ActivityIndicator size="small" color={COLORS.accent} />
+              ) : (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.coverOptionsRow}
+                >
+                  {coverOptions.map((opt) => {
+                    const active = customCovers[anime.malId] === opt.url;
+                    return (
+                      <TouchableOpacity
+                        key={opt.id}
+                        style={[styles.coverOptionCard, active && styles.coverOptionCardActive]}
+                        onPress={() => onSelectCustomCover(anime.malId, opt.url)}
+                      >
+                        <Image
+                          source={{ uri: opt.url }}
+                          style={styles.coverOptionImg}
+                          resizeMode="cover"
+                        />
+                        <Text numberOfLines={1} style={styles.coverOptionLabel}>
+                          {active ? 'Выбрано' : opt.label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              )}
+              <View style={styles.customCoverRow}>
+                <TextInput
+                  value={customCoverInput}
+                  onChangeText={setCustomCoverInput}
+                  placeholder="URL своей обложки"
+                  placeholderTextColor={COLORS.textMuted}
+                  style={styles.inlineInput}
+                  autoCapitalize="none"
+                />
+                <TouchableOpacity
+                  style={styles.inlineActionBtn}
+                  onPress={() => {
+                    if (customCoverInput.trim()) {
+                      onSelectCustomCover(anime.malId, customCoverInput.trim());
+                      setCustomCoverInput('');
+                    }
+                  }}
+                >
+                  <Text style={styles.inlineActionText}>ОК</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.fileMiniBtn}
+                  onPress={handlePickLocalCoverImage}
+                >
+                  <Text style={styles.inlineActionText}>Файл</Text>
+                </TouchableOpacity>
               </View>
             </View>
-
-            {/* Episode Grid */}
-            <View style={styles.episodeGrid}>
-              {episodeNumbers.map((epNum) => {
-                const srvEp = serverEpisodes[epNum];
-                const customEp = customLinks[makeEpisodeKey(anime.malId, epNum)];
-                const hasCustom = Boolean(customEp);
-                const isLastWatched = savedProgress?.episode === epNum;
-                const customAudioLabel = customEp
-                  ? Object.keys(customEp.tracks || {}).join('/')
-                  : '';
-
-                return (
-                  <TouchableOpacity
-                    key={epNum}
-                    style={[
-                      styles.epButton,
-                      (srvEp || hasCustom) && styles.epButtonReady,
-                      isLastWatched && styles.epButtonWatched,
-                    ]}
-                    onPress={() => onPlayEpisode(anime, epNum, totalEpisodes)}
-                  >
-                    <Text style={styles.epNumText}>{epNum}</Text>
-                    {srvEp ? (
-                      <Text style={styles.epTagServer}>
-                        {srvEp.audioTracks.join('/')}
-                        {srvEp.hasRuSub ? ' • RU' : ''}
-                      </Text>
-                    ) : hasCustom ? (
-                      <Text style={styles.epTagCustom}>
-                        {customEp.sourceLabel === 'YouTube 1080p' ||
-                        customEp.sourceLabel === 'YouTube'
-                          ? `YT • ${customAudioLabel}`
-                          : `${customAudioLabel || 'Ссылка'}`}
-                      </Text>
-                    ) : isLastWatched ? (
-                      <Text style={styles.epTagWatched}>Просмотр</Text>
-                    ) : null}
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          </View>
+          )}
         </ScrollView>
       </View>
     </Modal>
@@ -910,28 +1016,40 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingTop: Platform.OS === 'ios' ? 48 : 16,
+    paddingTop:
+      Platform.OS === 'ios'
+        ? 48
+        : Platform.OS === 'android'
+        ? Math.max(36, (RNStatusBar.currentHeight || 28) + 10)
+        : 12,
     paddingBottom: 12,
     paddingHorizontal: 14,
-    backgroundColor: COLORS.surface,
+    backgroundColor: COLORS.bg,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.border,
+    gap: 8,
   },
   closeBtn: {
-    backgroundColor: COLORS.surfaceElevated,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 10,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    width: 42,
+    height: 42,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   closeBtnText: {
     color: COLORS.textPrimary,
-    fontSize: 13,
+    fontSize: 18,
     fontWeight: '700',
   },
   headerTitle: {
-    color: COLORS.textMuted,
-    fontSize: 12,
+    flex: 1,
+    color: COLORS.textPrimary,
+    fontSize: 15,
     fontWeight: '700',
+    marginHorizontal: 4,
   },
   favBtn: {
     backgroundColor: COLORS.surfaceElevated,
@@ -961,7 +1079,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     padding: 14,
-    paddingBottom: 36,
+    paddingBottom: Platform.OS === 'android' ? 58 : 36,
   },
   bannerBox: {
     width: '100%',
@@ -1685,5 +1803,185 @@ const styles = StyleSheet.create({
     color: '#C4B5FD',
     fontSize: 12.5,
     fontWeight: '700',
+  },
+  iconActionBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 8,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  heroWrap: {
+    position: 'relative',
+    borderRadius: 10,
+    overflow: 'hidden',
+    backgroundColor: COLORS.surface,
+    marginBottom: 14,
+  },
+  heroBackdrop: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    opacity: 0.28,
+  },
+  heroBackdropShade: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: 'rgba(11, 11, 16, 0.62)',
+  },
+  statsStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingVertical: 14,
+    borderTopWidth: 1,
+    borderBottomWidth: 1,
+    borderColor: COLORS.border,
+    marginBottom: 14,
+  },
+  statCol: {
+    flex: 1,
+    alignItems: 'center',
+  },
+  statValue: {
+    color: COLORS.textPrimary,
+    fontSize: 19,
+    fontWeight: '800',
+  },
+  statValueGood: {
+    color: '#A3E635',
+  },
+  statLabel: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    marginTop: 2,
+    fontWeight: '600',
+  },
+  statDivider: {
+    width: 1,
+    height: 28,
+    backgroundColor: COLORS.border,
+  },
+  metaList: {
+    gap: 6,
+    marginBottom: 16,
+    paddingHorizontal: 2,
+  },
+  metaLine: {
+    color: COLORS.textPrimary,
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  metaKey: {
+    color: COLORS.textSecondary,
+    fontWeight: '600',
+  },
+  sectionBlock: {
+    marginBottom: 18,
+    paddingBottom: 16,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.border,
+  },
+  blockHeading: {
+    color: COLORS.textPrimary,
+    fontSize: 18,
+    fontWeight: '800',
+    marginBottom: 10,
+  },
+  expandDescBtn: {
+    marginTop: 6,
+    alignSelf: 'flex-start',
+  },
+  expandDescText: {
+    color: COLORS.accent,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  watchBlock: {
+    backgroundColor: COLORS.surface,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    padding: 16,
+    marginBottom: 18,
+  },
+  watchSubLabel: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    marginTop: 8,
+    marginBottom: 8,
+  },
+  watchChipsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 10,
+  },
+  watchChip: {
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  watchChipActive: {
+    backgroundColor: COLORS.accent,
+    borderColor: COLORS.accent,
+  },
+  watchChipText: {
+    color: COLORS.textSecondary,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  watchChipTextActive: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+  },
+  epChip: {
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
+    minWidth: 82,
+    alignItems: 'center',
+  },
+  epChipSaved: {
+    borderColor: 'rgba(139, 92, 246, 0.55)',
+  },
+  epChipActive: {
+    backgroundColor: COLORS.accent,
+    borderColor: COLORS.accent,
+  },
+  epChipText: {
+    color: COLORS.textSecondary,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  epChipTextActive: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+  },
+  footerUtilsRow: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    paddingVertical: 12,
+  },
+  footerUtilLink: {
+    color: COLORS.textMuted,
+    fontSize: 13,
+    fontWeight: '600',
   },
 });
