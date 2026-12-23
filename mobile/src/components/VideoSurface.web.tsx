@@ -146,6 +146,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
   (
     {
       uri,
+      contentType = 'auto',
       playing,
       playbackRate,
       preferredQuality = 1080,
@@ -215,7 +216,13 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
       networkRetryRef.current = 0;
       knownHeightsRef.current = [];
 
-      if (isHlsStreamUri(uri)) {
+      const useHls =
+        contentType === 'hls'
+          ? true
+          : contentType === 'progressive'
+            ? false
+            : isHlsStreamUri(uri);
+      if (useHls) {
         usingHlsJsRef.current = true;
         loadHlsJs().then((Hls) => {
           if (cancelled || !videoRef.current) return;
@@ -304,7 +311,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
           }
         }
       };
-    }, [uri]);
+    }, [uri, contentType]);
 
     useEffect(() => {
       const el = videoRef.current;

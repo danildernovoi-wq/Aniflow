@@ -48,6 +48,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
     {
       uri,
       headers,
+      contentType = 'auto',
       playing,
       playbackRate,
       preferredQuality = 'auto',
@@ -116,11 +117,24 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
 
     const videoSource = useMemo<VideoSource>(() => {
       if (!uri) return null;
-      if (headersKey) {
-        return { uri, headers: JSON.parse(headersKey) as Record<string, string> };
+      const resolvedType: 'hls' | 'progressive' | undefined =
+        contentType === 'hls' || (contentType === 'auto' && /\.m3u8(\?|#|$)/i.test(uri))
+          ? 'hls'
+          : contentType === 'progressive'
+            ? 'progressive'
+            : undefined;
+      const parsedHeaders = headersKey
+        ? (JSON.parse(headersKey) as Record<string, string>)
+        : undefined;
+      if (parsedHeaders || resolvedType) {
+        return {
+          uri,
+          ...(parsedHeaders ? { headers: parsedHeaders } : {}),
+          ...(resolvedType ? { contentType: resolvedType } : {}),
+        };
       }
       return uri;
-    }, [uri, headersKey]);
+    }, [uri, headersKey, contentType]);
 
     const player = useVideoPlayer(videoSource, (instance) => {
       instance.loop = false;

@@ -13,6 +13,7 @@ export interface VideoSurfaceHandle {
 export interface VideoSurfaceProps {
   uri: string;
   headers?: Record<string, string>;
+  contentType?: 'auto' | 'hls' | 'progressive';
   playing: boolean;
   playbackRate: number;
   preferredQuality?: 'auto' | number;
