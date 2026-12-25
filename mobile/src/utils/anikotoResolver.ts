@@ -8,7 +8,103 @@ import {
 import { buildMegaPlaySignedUrl, decryptMegaPlayEnc } from './megaCrypto';
 
 const STORAGE_PREFIX = 'aniflow_anikoto_base_v2_';
-export const ANIKOTO_DOMAIN = 'https://anikoto.cz';
+export const ANIKOTO_DOMAINS = ['https://anikoto.cz', 'https://anikoto.tv'] as const;
+let activeAnikotoDomain: string = ANIKOTO_DOMAINS[0];
+export const ANIKOTO_DOMAIN = ANIKOTO_DOMAINS[0];
+const aniListTitleCache = new Map<string, { english: string; romaji: string } | null>();
+
+function getOrderedAnikotoDomains(): string[] {
+  return [
+    activeAnikotoDomain,
+    ...ANIKOTO_DOMAINS.filter((d) => d !== activeAnikotoDomain),
+  ];
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs: number = 6000
+): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetch(url, init);
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ac.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function looksLikeSlugOnly(str?: string): boolean {
+  const s = String(str || '').trim();
+  return Boolean(s && s.includes('-') && /^[a-z0-9-]+$/i.test(s));
+}
+
+function buildAnikotoSearchQueries(rawList: Array<string | undefined>): string[] {
+  const out: string[] = [];
+  const push = (val: string) => {
+    const clean = val.trim();
+    if (clean && !out.includes(clean)) out.push(clean);
+  };
+  for (const raw of rawList) {
+    const s = String(raw || '').trim();
+    if (!s) continue;
+    push(s);
+    const cleaned = s
+      .replace(/^\[([^\]]+)\]\s*/, '$1 ')
+      .replace(/\s*\((?:tv|movie|ova|ona|special)\)\s*$/i, '')
+      .replace(/\.+$/, '')
+      .trim();
+    if (cleaned && cleaned !== s) push(cleaned);
+    if (cleaned.includes(':')) {
+      const base = cleaned.split(':')[0].trim();
+      if (base.length >= 4) push(base);
+    }
+  }
+  return out;
+}
+
+async function fetchAniListTitlesByMalId(
+  malId: string
+): Promise<{ english: string; romaji: string } | null> {
+  const key = String(malId || '').trim();
+  const num = Number(key);
+  if (!Number.isInteger(num) || num <= 0) return null;
+  if (aniListTitleCache.has(key)) {
+    return aniListTitleCache.get(key) || null;
+  }
+  try {
+    const query =
+      'query($idMal: Int) { Media(idMal: $idMal, type: ANIME) { title { english romaji } } }';
+    const res = await fetchWithTimeout(
+      'https://graphql.anilist.co',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ query, variables: { idMal: num } }),
+      },
+      4000
+    );
+    if (!res.ok) {
+      aniListTitleCache.set(key, null);
+      return null;
+    }
+    const json = await res.json();
+    const t = json?.data?.Media?.title;
+    const out = t
+      ? {
+          english: typeof t.english === 'string' ? t.english.trim() : '',
+          romaji: typeof t.romaji === 'string' ? t.romaji.trim() : '',
+        }
+      : null;
+    aniListTitleCache.set(key, out);
+    return out;
+  } catch {
+    return null;
+  }
+}
 
 export interface AnikotoCandidate {
   baseUrl: string;
@@ -31,7 +127,7 @@ export function extractAnikotoBaseUrl(rawUrl: string): string | null {
  */
 export function buildAnikotoEpisodeUrl(baseUrl: string, episode: number): string {
   const trimmed = baseUrl.trim();
-  const absolute = trimmed.startsWith('/') ? `${ANIKOTO_DOMAIN}${trimmed}` : trimmed;
+  const absolute = trimmed.startsWith('/') ? `${activeAnikotoDomain}${trimmed}` : trimmed;
   const clean = absolute.split('#')[0].split('?')[0].replace(/\/ep-\d+\/?$/i, '').replace(/\/+$/, '');
   return `${clean}/ep-${episode}`;
 }
@@ -63,7 +159,7 @@ export async function getSavedAnikotoBaseUrl(malId: string): Promise<string | nu
  */
 export function buildAnikotoSearchPageUrl(anime: AnimeItem): string {
   const query = (anime.titleEn || anime.titleRomaji || anime.titleRu || '').trim();
-  return `${ANIKOTO_DOMAIN}/filter?keyword=${encodeURIComponent(query)}`;
+  return `${activeAnikotoDomain}/filter?keyword=${encodeURIComponent(query)}`;
 }
 
 function normalizeTitle(str?: string): string {
@@ -144,7 +240,10 @@ function extractOrigin(url: string): string {
   return m ? m[1] : ANIKOTO_DOMAIN;
 }
 
-function parseAnikotoSearchHtml(html: string): AnikotoCandidate[] {
+function parseAnikotoSearchHtml(
+  html: string,
+  domain: string = activeAnikotoDomain
+): AnikotoCandidate[] {
   const candidates: AnikotoCandidate[] = [];
   const regex =
     /<a\b([^>]*\bclass="[^"]*\bname\b[^"]*\bd-title\b[^"]*"[^>]*)>([\s\S]*?)<\/a>/gi;
@@ -156,7 +255,7 @@ function parseAnikotoSearchHtml(html: string): AnikotoCandidate[] {
     if (!hrefMatch) continue;
     let rawHref = hrefMatch[1].trim();
     if (rawHref.startsWith('/')) {
-      rawHref = `${ANIKOTO_DOMAIN}${rawHref}`;
+      rawHref = `${domain}${rawHref}`;
     }
     const baseUrl = extractAnikotoBaseUrl(rawHref);
     if (!baseUrl) continue;
@@ -183,26 +282,56 @@ function parseAnikotoSearchHtml(html: string): AnikotoCandidate[] {
 export async function resolveAnikotoSearchDirect(
   anime: AnimeItem
 ): Promise<string | null> {
-  const queries = [anime.titleEn, anime.titleRomaji, anime.titleRu]
-    .map((q) => (q || '').trim())
-    .filter((q, idx, arr) => Boolean(q) && arr.indexOf(q) === idx);
+  let enriched: AnimeItem = anime;
+  if (
+    anime.malId &&
+    (!anime.titleEn ||
+      !anime.titleRomaji ||
+      (looksLikeSlugOnly(anime.titleRomaji) && !anime.titleEn))
+  ) {
+    const ani = await fetchAniListTitlesByMalId(anime.malId);
+    if (ani) {
+      enriched = {
+        ...anime,
+        titleEn: anime.titleEn || ani.english,
+        titleRomaji:
+          !anime.titleRomaji || looksLikeSlugOnly(anime.titleRomaji)
+            ? ani.romaji || anime.titleRomaji
+            : anime.titleRomaji,
+      };
+    }
+  }
 
-  for (const query of queries) {
-    try {
-      const searchUrl = `${ANIKOTO_DOMAIN}/filter?keyword=${encodeURIComponent(query)}`;
-      const res = await fetch(searchUrl, {
-        headers: { Referer: `${ANIKOTO_DOMAIN}/` },
-      });
-      if (!res.ok) continue;
-      const html = await res.text();
-      const candidates = parseAnikotoSearchHtml(html);
-      const bestBase = pickBestAnikotoCandidate(candidates, anime);
-      if (bestBase) {
-        await saveAnikotoBaseUrl(anime.malId, bestBase);
-        return bestBase;
+  const primaryQueries = buildAnikotoSearchQueries([
+    enriched.titleEn,
+    enriched.titleRomaji,
+  ]);
+  const ruQueries = buildAnikotoSearchQueries([enriched.titleRu]).filter(
+    (q) => !primaryQueries.includes(q)
+  );
+  const queries = [...primaryQueries, ...ruQueries];
+
+  for (const domain of getOrderedAnikotoDomains()) {
+    for (const query of queries) {
+      try {
+        const searchUrl = `${domain}/filter?keyword=${encodeURIComponent(query)}`;
+        const res = await fetchWithTimeout(
+          searchUrl,
+          { headers: { Referer: `${domain}/` } },
+          6000
+        );
+        if (!res.ok) continue;
+        const html = await res.text();
+        const candidates = parseAnikotoSearchHtml(html, domain);
+        const bestBase = pickBestAnikotoCandidate(candidates, enriched);
+        if (bestBase) {
+          activeAnikotoDomain = domain;
+          await saveAnikotoBaseUrl(anime.malId, bestBase);
+          return bestBase;
+        }
+      } catch {
+        // Try next query variant or mirror
       }
-    } catch {
-      // Try next query variant
     }
   }
   return null;
@@ -228,7 +357,8 @@ function extractServerLinkIds(serverListHtml: string, type: 'sub' | 'dub'): stri
 async function resolveTrackType(
   linkIds: string[],
   type: 'sub' | 'dub',
-  epPageUrl: string
+  epPageUrl: string,
+  originDomain: string = activeAnikotoDomain
 ): Promise<{
   variant: VideoStreamVariant;
   ruSubs: SubtitleTrack[];
@@ -237,14 +367,15 @@ async function resolveTrackType(
 } | null> {
   for (const linkId of linkIds) {
     try {
-      const srvRes = await fetch(
-        `${ANIKOTO_DOMAIN}/ajax/server?get=${encodeURIComponent(linkId)}`,
+      const srvRes = await fetchWithTimeout(
+        `${originDomain}/ajax/server?get=${encodeURIComponent(linkId)}`,
         {
           headers: {
             Referer: epPageUrl,
             'X-Requested-With': 'XMLHttpRequest',
           },
-        }
+        },
+        6000
       );
       if (!srvRes.ok) continue;
       const srvJson = await srvRes.json();
@@ -252,9 +383,11 @@ async function resolveTrackType(
       if (!embedUrl || typeof embedUrl !== 'string') continue;
 
       const embedOrigin = extractOrigin(embedUrl);
-      const embedHtmlRes = await fetch(embedUrl, {
-        headers: { Referer: `${ANIKOTO_DOMAIN}/` },
-      });
+      const embedHtmlRes = await fetchWithTimeout(
+        embedUrl,
+        { headers: { Referer: `${originDomain}/` } },
+        6000
+      );
       if (!embedHtmlRes.ok) continue;
       const embedHtml = await embedHtmlRes.text();
 
@@ -264,14 +397,15 @@ async function resolveTrackType(
       if (!idMatch) continue;
       const megaDataId = idMatch[1];
 
-      const gsRes = await fetch(
+      const gsRes = await fetchWithTimeout(
         `${embedOrigin}/stream/getSources?id=${encodeURIComponent(megaDataId)}`,
         {
           headers: {
             Referer: embedUrl,
             'X-Requested-With': 'XMLHttpRequest',
           },
-        }
+        },
+        6000
       );
       if (!gsRes.ok) continue;
       const gs = await gsRes.json();
@@ -352,12 +486,47 @@ export async function resolveAnikotoEpisodeDirect(
       (await resolveAnikotoSearchDirect(anime));
     if (!baseUrl) return null;
 
-    const epUrl = buildAnikotoEpisodeUrl(baseUrl, episode);
-    const epRes = await fetch(epUrl, {
-      headers: { Referer: `${ANIKOTO_DOMAIN}/` },
-    });
-    if (!epRes.ok) return null;
-    const epHtml = await epRes.text();
+    const cleanBase = baseUrl
+      .trim()
+      .split('#')[0]
+      .split('?')[0]
+      .replace(/\/ep-\d+\/?$/i, '')
+      .replace(/\/+$/, '');
+    const basePath = cleanBase.replace(/^https?:\/\/[^/]+/i, '');
+    const baseOrigin = extractOrigin(cleanBase);
+    const tryOrigins = [
+      baseOrigin,
+      ...getOrderedAnikotoDomains().filter((d) => d !== baseOrigin),
+    ];
+
+    let epOrigin = baseOrigin;
+    let epUrl = '';
+    let epHtml = '';
+    for (const origin of tryOrigins) {
+      const candidateBase = `${origin}${basePath}`;
+      const candidateUrls =
+        episode === 1 ? [`${candidateBase}/ep-1`, candidateBase] : [`${candidateBase}/ep-${episode}`];
+      let hit = false;
+      for (const u of candidateUrls) {
+        try {
+          const epRes = await fetchWithTimeout(u, { headers: { Referer: `${origin}/` } }, 6000);
+          if (!epRes.ok) continue;
+          const html = await epRes.text();
+          if (html && (/id="watch-main"/i.test(html) || /watch-wrap[^>]*data-id=/i.test(html))) {
+            epOrigin = origin;
+            epUrl = u;
+            epHtml = html;
+            activeAnikotoDomain = origin;
+            hit = true;
+            break;
+          }
+        } catch {
+          // Try next candidate URL / mirror
+        }
+      }
+      if (hit) break;
+    }
+    if (!epHtml) return null;
 
     const dataIdMatch =
       epHtml.match(/id="watch-main"[\s\S]{0,300}?data-id="(\d+)"/i) ||
@@ -365,14 +534,15 @@ export async function resolveAnikotoEpisodeDirect(
     if (!dataIdMatch) return null;
     const animeDataId = dataIdMatch[1];
 
-    const listRes = await fetch(
-      `${ANIKOTO_DOMAIN}/ajax/episode/list/${encodeURIComponent(animeDataId)}?vrf=`,
+    const listRes = await fetchWithTimeout(
+      `${epOrigin}/ajax/episode/list/${encodeURIComponent(animeDataId)}?vrf=`,
       {
         headers: {
           Referer: epUrl,
           'X-Requested-With': 'XMLHttpRequest',
         },
-      }
+      },
+      6000
     );
     if (!listRes.ok) return null;
     const listJson = await listRes.json();
@@ -380,23 +550,29 @@ export async function resolveAnikotoEpisodeDirect(
     if (!listHtml) return null;
 
     const epNumStr = String(episode);
-    const epAnchorMatch =
+    let epAnchorMatch =
       listHtml.match(new RegExp(`<a\\b[^>]*data-num="${epNumStr}"[^>]*>`, 'i')) ||
       listHtml.match(new RegExp(`<a\\b[^>]*data-slug="${epNumStr}"[^>]*>`, 'i'));
+    if (!epAnchorMatch && episode === 1) {
+      epAnchorMatch =
+        listHtml.match(/<a\b[^>]*data-num="(?:full|movie|0)"[^>]*>/i) ||
+        listHtml.match(/<a\b[^>]*data-ids="[^"]+"[^>]*>/i);
+    }
     if (!epAnchorMatch) return null;
 
     const idsMatch = epAnchorMatch[0].match(/data-ids="([^"]+)"/i);
     if (!idsMatch) return null;
     const serverIds = idsMatch[1];
 
-    const srvListRes = await fetch(
-      `${ANIKOTO_DOMAIN}/ajax/server/list?servers=${encodeURIComponent(serverIds)}`,
+    const srvListRes = await fetchWithTimeout(
+      `${epOrigin}/ajax/server/list?servers=${encodeURIComponent(serverIds)}`,
       {
         headers: {
           Referer: epUrl,
           'X-Requested-With': 'XMLHttpRequest',
         },
-      }
+      },
+      6000
     );
     if (!srvListRes.ok) return null;
     const srvListJson = await srvListRes.json();
@@ -407,8 +583,8 @@ export async function resolveAnikotoEpisodeDirect(
     const dubLinkIds = extractServerLinkIds(srvListHtml, 'dub');
 
     const [subResolved, dubResolved] = await Promise.all([
-      resolveTrackType(subLinkIds, 'sub', epUrl),
-      resolveTrackType(dubLinkIds, 'dub', epUrl),
+      resolveTrackType(subLinkIds, 'sub', epUrl, epOrigin),
+      resolveTrackType(dubLinkIds, 'dub', epUrl, epOrigin),
     ]);
 
     const tracks: EpisodeSource['tracks'] = {};

@@ -5,8 +5,38 @@ import {
   CoverQualityMode,
 } from '../types/anime';
 
-const SHIKIMORI_GQL = 'https://shikimori.io/api/graphql';
+const SHIKIMORI_HOSTS = ['https://shikimori.io', 'https://shikimori.one'] as const;
+const YUMMY_API = 'https://api.yani.tv';
 const ANILIST_GQL = 'https://graphql.anilist.co';
+
+type CatalogSourceKey = 'shikimori_io' | 'shikimori_one' | 'yummy' | 'anilist';
+let activeCatalogSource: CatalogSourceKey | null = null;
+let activeShikiHost: string = SHIKIMORI_HOSTS[0];
+
+export function getActiveCatalogSourceLabel(): string {
+  if (activeCatalogSource === 'shikimori_io') return 'Shikimori (shikimori.io)';
+  if (activeCatalogSource === 'shikimori_one') return 'Shikimori (shikimori.one)';
+  if (activeCatalogSource === 'yummy') return 'YummyAnime (api.yani.tv)';
+  if (activeCatalogSource === 'anilist') return 'AniList (graphql.anilist.co)';
+  return '';
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs: number = 5000
+): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetch(url, init);
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ac.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function cleanBbCode(input: string | null | undefined): string {
   if (!input) return 'Описание пока не добавлено.';
@@ -20,10 +50,10 @@ export function cleanBbCode(input: string | null | undefined): string {
     .trim();
 }
 
-function normalizePosterUrl(url?: string | null): string {
+function normalizePosterUrl(url?: string | null, baseHost: string = activeShikiHost): string {
   if (!url) return '';
   if (url.startsWith('//')) return `https:${url}`;
-  if (url.startsWith('/')) return `https://shikimori.io${url}`;
+  if (url.startsWith('/')) return `${baseHost}${url}`;
   return url;
 }
 
@@ -63,13 +93,16 @@ export function resolveAnimePoster(
   );
 }
 
-interface AniListCoverEntry {
+export interface AniListCoverEntry {
   extraLarge?: string;
   large?: string;
   bannerImage?: string;
+  titleEn?: string;
+  titleRomaji?: string;
+  titleJp?: string;
 }
 
-async function fetchAniListCoversByMalIds(
+export async function fetchAniListCoversByMalIds(
   malIds: string[]
 ): Promise<Record<string, AniListCoverEntry>> {
   const numericIds = malIds
@@ -82,6 +115,11 @@ async function fetchAniListCoversByMalIds(
       Page(perPage: 50) {
         media(idMal_in: $ids, type: ANIME) {
           idMal
+          title {
+            english
+            romaji
+            native
+          }
           bannerImage
           coverImage {
             extraLarge
@@ -93,11 +131,15 @@ async function fetchAniListCoversByMalIds(
   `;
 
   try {
-    const res = await fetch(ANILIST_GQL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, variables: { ids: numericIds } }),
-    });
+    const res = await fetchWithTimeout(
+      ANILIST_GQL,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, variables: { ids: numericIds } }),
+      },
+      5000
+    );
     if (!res.ok) return {};
     const json = await res.json();
     const mediaList = json?.data?.Page?.media;
@@ -110,6 +152,9 @@ async function fetchAniListCoversByMalIds(
         extraLarge: m.coverImage?.extraLarge || m.coverImage?.large || undefined,
         large: m.coverImage?.large || undefined,
         bannerImage: m.bannerImage || undefined,
+        titleEn: m.title?.english || m.title?.romaji || undefined,
+        titleRomaji: m.title?.romaji || undefined,
+        titleJp: m.title?.native || undefined,
       };
     }
     return out;
@@ -157,25 +202,25 @@ interface FetchCatalogParams {
   advanced?: AdvancedSearchFilters | null;
 }
 
-function mapShikimoriNode(item: any): AnimeItem {
+function mapShikimoriNode(item: any, baseHost: string = activeShikiHost): AnimeItem {
   const malId = String(item.malId || item.id);
   const episodesTotal = Number(item.episodes || 0);
   const episodesAired = Number(item.episodesAired || episodesTotal || 1);
 
-  const shikiOriginal = normalizePosterUrl(item.poster?.originalUrl);
-  const shiki2x = normalizePosterUrl(item.poster?.main2xUrl);
-  const shikiMain = normalizePosterUrl(item.poster?.mainUrl);
+  const shikiOriginal = normalizePosterUrl(item.poster?.originalUrl, baseHost);
+  const shiki2x = normalizePosterUrl(item.poster?.main2xUrl, baseHost);
+  const shikiMain = normalizePosterUrl(item.poster?.mainUrl, baseHost);
 
   const hdPoster =
     shikiOriginal ||
     shiki2x ||
     shikiMain ||
-    'https://shikimori.io/assets/globals/missing_original.jpg';
+    `${baseHost}/assets/globals/missing_original.jpg`;
 
   const screenshots: string[] = Array.isArray(item.screenshots)
     ? item.screenshots
         .slice(0, 6)
-        .map((s: any) => normalizePosterUrl(s.originalUrl || s.x332Url))
+        .map((s: any) => normalizePosterUrl(s.originalUrl || s.x332Url, baseHost))
         .filter(Boolean)
     : [];
 
@@ -203,13 +248,16 @@ function mapShikimoriNode(item: any): AnimeItem {
   };
 }
 
-async function fetchFromShikimori({
-  page,
-  limit = 20,
-  search = '',
-  filter = 'popular',
-  advanced = null,
-}: FetchCatalogParams): Promise<AnimeItem[]> {
+async function fetchFromShikimori(
+  {
+    page,
+    limit = 20,
+    search = '',
+    filter = 'popular',
+    advanced = null,
+  }: FetchCatalogParams,
+  baseHost: string
+): Promise<AnimeItem[]> {
   let order = advanced?.order || 'popularity';
   let status: string | undefined = advanced?.status || undefined;
   let kind: string | undefined = advanced?.kind || undefined;
@@ -279,14 +327,18 @@ async function fetchFromShikimori({
     variables.score = Math.floor(advanced.minScore);
   }
 
-  const res = await fetch(SHIKIMORI_GQL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query, variables }),
-  });
+  const res = await fetchWithTimeout(
+    `${baseHost}/api/graphql`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, variables }),
+    },
+    5000
+  );
 
   if (!res.ok) {
-    throw new Error(`Shikimori HTTP ${res.status}`);
+    throw new Error(`Shikimori (${baseHost}) HTTP ${res.status}`);
   }
 
   const json = await res.json();
@@ -295,20 +347,95 @@ async function fetchFromShikimori({
     throw new Error('Unexpected Shikimori GraphQL payload');
   }
 
-  const mapped = list.map(mapShikimoriNode);
+  const mapped = list.map((node: any) => mapShikimoriNode(node, baseHost));
+  return mapped;
+}
 
-  // Enrich with AniList Ultra HD covers & banners in a single fast batch query
-  const aniCovers = await fetchAniListCoversByMalIds(mapped.map((a) => a.malId));
-  return mapped.map((anime) => {
-    const ani = aniCovers[anime.malId];
-    if (!ani) return anime;
+async function fetchFromYummyAnime({
+  page,
+  limit = 20,
+  search = '',
+  filter = 'popular',
+  advanced = null,
+}: FetchCatalogParams): Promise<AnimeItem[]> {
+  const offset = Math.max(0, (page - 1) * limit);
+  const q = search.trim();
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'X-Application': 'aniflow',
+  };
+
+  let url = '';
+  if (q) {
+    url = `${YUMMY_API}/search?q=${encodeURIComponent(q)}&limit=${limit}&offset=${offset}`;
+  } else {
+    const sortKey =
+      advanced?.order === 'ranked' || (!advanced && filter === 'top')
+        ? 'top'
+        : advanced?.order === 'aired_on'
+        ? 'year'
+        : 'top';
+    const statusKey = advanced?.status || (!advanced && filter === 'ongoing' ? 'ongoing' : '');
+    const kindKey = advanced?.kind || (!advanced && filter === 'movie' ? 'movie' : '');
+    const qs: string[] = [`limit=${limit}`, `offset=${offset}`, `sort=${sortKey}`];
+    if (statusKey) qs.push(`status=${encodeURIComponent(statusKey)}`);
+    if (kindKey) qs.push(`types=${encodeURIComponent(kindKey)}`);
+    url = `${YUMMY_API}/anime?${qs.join('&')}`;
+  }
+
+  const res = await fetchWithTimeout(url, { headers }, 5500);
+  if (!res.ok) {
+    throw new Error(`YummyAnime HTTP ${res.status}`);
+  }
+  const json = await res.json();
+  const list = Array.isArray(json?.response) ? json.response : null;
+  if (!list) {
+    throw new Error('Unexpected YummyAnime payload');
+  }
+
+  const mapped: AnimeItem[] = list.map((item: any): AnimeItem => {
+    const malNum =
+      Number(item?.remote_ids?.myanimelist_id) ||
+      Number(item?.remote_ids?.shikimori_id) ||
+      0;
+    const malId = malNum > 0 ? String(malNum) : String(item.anime_id);
+    const posterRaw =
+      item?.poster?.fullsize ||
+      item?.poster?.huge ||
+      item?.poster?.big ||
+      item?.poster?.medium ||
+      '';
+    const poster = normalizePosterUrl(posterRaw, 'https://static.yani.tv');
+    const scoreRaw = Number(item?.rating?.shikimori_rating || item?.rating?.myanimelist_rating || item?.rating?.average || 0);
+    const statusAlias = String(item?.anime_status?.alias || 'released').toLowerCase();
+    const kindAlias = String(item?.type?.alias || 'tv').toLowerCase();
+    const totalEp = Number(item?.episodes?.count || 0);
+    const airedEp = Number(item?.episodes?.aired || totalEp || 1);
+
     return {
-      ...anime,
-      posterAnilistUhd: ani.extraLarge,
-      posterUrl: ani.extraLarge || anime.posterShikimoriHd || anime.posterUrl,
-      bannerUrl: ani.bannerImage || anime.screenshots?.[0],
+      id: String(item.anime_id),
+      malId,
+      titleRu: item.title || `Аниме #${malId}`,
+      titleEn: '',
+      titleJp: '',
+      titleRomaji: '',
+      posterUrl: poster,
+      posterShikimoriHd: poster,
+      posterCompact: poster,
+      score: scoreRaw > 0 ? Number(scoreRaw.toFixed(1)) : 0,
+      year: item.year ? Number(item.year) : null,
+      kind: kindAlias,
+      status: statusAlias === 'ongoing' ? 'ongoing' : 'released',
+      episodesTotal: totalEp,
+      episodesAired: airedEp,
+      descriptionRu: item.description ? String(item.description).trim() : 'Описание пока не добавлено.',
+      genres: Array.isArray(item.genres)
+        ? item.genres.map((g: any) => g?.title).filter(Boolean)
+        : [],
     };
   });
+
+  return mapped;
 }
 
 async function fetchFromAniListFallback({
@@ -369,11 +496,15 @@ async function fetchFromAniListFallback({
   if (status) variables.status = status;
   if (format) variables.format = format;
 
-  const res = await fetch(ANILIST_GQL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query, variables }),
-  });
+  const res = await fetchWithTimeout(
+    ANILIST_GQL,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, variables }),
+    },
+    6000
+  );
 
   if (!res.ok) {
     throw new Error(`AniList HTTP ${res.status}`);
@@ -423,62 +554,188 @@ async function fetchFromAniListFallback({
 }
 
 export async function fetchAnimeCatalog(params: FetchCatalogParams): Promise<AnimeItem[]> {
-  try {
-    return await fetchFromShikimori(params);
-  } catch (err) {
-    console.warn('[Catalog] Shikimori unavailable, falling back to AniList:', err);
-    return await fetchFromAniListFallback(params);
+  const order: CatalogSourceKey[] = [
+    'shikimori_io',
+    'yummy',
+    'anilist',
+  ];
+  // Put last working source first so subsequent pages/searches don't wait on blocked domains in RU
+  if (activeCatalogSource) {
+    const idx = order.indexOf(activeCatalogSource);
+    if (idx > 0) {
+      order.splice(idx, 1);
+      order.unshift(activeCatalogSource);
+    }
   }
+
+  let lastErr: unknown = null;
+  for (const source of order) {
+    try {
+      if (source === 'shikimori_io') {
+        const items = await fetchFromShikimori(params, SHIKIMORI_HOSTS[0]);
+        activeCatalogSource = 'shikimori_io';
+        activeShikiHost = SHIKIMORI_HOSTS[0];
+        return items;
+      }
+      if (source === 'shikimori_one') {
+        const items = await fetchFromShikimori(params, SHIKIMORI_HOSTS[1]);
+        activeCatalogSource = 'shikimori_one';
+        activeShikiHost = SHIKIMORI_HOSTS[1];
+        return items;
+      }
+      if (source === 'yummy') {
+        const items = await fetchFromYummyAnime(params);
+        activeCatalogSource = 'yummy';
+        return items;
+      }
+      const items = await fetchFromAniListFallback(params);
+      activeCatalogSource = 'anilist';
+      return items;
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[Catalog] ${source} unavailable, trying next fallback:`, err);
+    }
+  }
+  throw lastErr || new Error('Не удалось загрузить каталог ни из одного источника.');
 }
 
 export async function fetchAnimeByMalId(malId: string): Promise<AnimeItem | null> {
-  try {
-    const query = `
-      query($ids: String) {
-        animes(ids: $ids, limit: 1, censored: false) {
-          id
-          malId
-          name
-          russian
-          english
-          japanese
-          score
-          kind
-          status
-          episodes
-          episodesAired
-          airedOn { year }
-          description
-          genres { name russian }
-          poster { originalUrl main2xUrl mainUrl }
-          screenshots { originalUrl x332Url }
-        }
-      }
-    `;
-    const res = await fetch(SHIKIMORI_GQL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, variables: { ids: malId } }),
-    });
-    if (res.ok) {
-      const json = await res.json();
-      const item = json?.data?.animes?.[0];
-      if (item) {
-        const mapped = mapShikimoriNode(item);
-        const ani = await fetchAniListCoversByMalIds([mapped.malId]);
-        const cover = ani[mapped.malId];
-        return cover
-          ? {
-              ...mapped,
-              posterAnilistUhd: cover.extraLarge,
-              posterUrl: cover.extraLarge || mapped.posterUrl,
-              bannerUrl: cover.bannerImage || mapped.bannerUrl,
-            }
-          : mapped;
+  const query = `
+    query($ids: String) {
+      animes(ids: $ids, limit: 1, censored: false) {
+        id
+        malId
+        name
+        russian
+        english
+        japanese
+        score
+        kind
+        status
+        episodes
+        episodesAired
+        airedOn { year }
+        description
+        genres { name russian }
+        poster { originalUrl main2xUrl mainUrl }
+        screenshots { originalUrl x332Url }
       }
     }
-  } catch {
-    // Ignore
+  `;
+
+  const hosts =
+    activeShikiHost === SHIKIMORI_HOSTS[1]
+      ? [SHIKIMORI_HOSTS[1], SHIKIMORI_HOSTS[0]]
+      : [SHIKIMORI_HOSTS[0], SHIKIMORI_HOSTS[1]];
+
+  for (const host of hosts) {
+    try {
+      const res = await fetchWithTimeout(
+        `${host}/api/graphql`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query, variables: { ids: malId } }),
+        },
+        4500
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const item = json?.data?.animes?.[0];
+        if (item) {
+          activeShikiHost = host;
+          const mapped = mapShikimoriNode(item, host);
+          const ani = await fetchAniListCoversByMalIds([mapped.malId]);
+          const cover = ani[mapped.malId];
+          return cover
+            ? {
+                ...mapped,
+                titleEn: mapped.titleEn || cover.titleEn || '',
+                titleRomaji: mapped.titleRomaji || cover.titleRomaji || '',
+                titleJp: mapped.titleJp || cover.titleJp || '',
+                posterAnilistUhd: cover.extraLarge,
+                posterUrl: cover.extraLarge || mapped.posterUrl,
+                bannerUrl: cover.bannerImage || mapped.bannerUrl,
+              }
+            : mapped;
+        }
+      }
+    } catch {
+      // Try next host
+    }
+  }
+
+  // Fallback to AniList by idMal when Shikimori is blocked (e.g. in Russia without VPN)
+  const numericId = Number(malId);
+  if (Number.isInteger(numericId) && numericId > 0) {
+    try {
+      const aniQuery = `
+        query($idMal: Int) {
+          Media(idMal: $idMal, type: ANIME) {
+            id
+            idMal
+            title { romaji english native }
+            bannerImage
+            coverImage { extraLarge large }
+            averageScore
+            seasonYear
+            format
+            status
+            episodes
+            nextAiringEpisode { episode }
+            description(asHtml: false)
+            genres
+          }
+        }
+      `;
+      const res = await fetchWithTimeout(
+        ANILIST_GQL,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: aniQuery, variables: { idMal: numericId } }),
+        },
+        5000
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const item = json?.data?.Media;
+        if (item) {
+          const total = Number(item.episodes || 0);
+          const aired = item.nextAiringEpisode?.episode
+            ? Math.max(1, Number(item.nextAiringEpisode.episode) - 1)
+            : total || 1;
+          const rawDesc = String(item.description || '')
+            .replace(/<br\s*\/?>/gi, '\n')
+            .replace(/<[^>]+>/g, '')
+            .trim();
+          const uhd = item.coverImage?.extraLarge || item.coverImage?.large || '';
+          return {
+            id: String(item.id),
+            malId: String(item.idMal || malId),
+            titleRu: item.title?.english || item.title?.romaji || `Anime #${malId}`,
+            titleEn: item.title?.english || item.title?.romaji || '',
+            titleJp: item.title?.native || '',
+            titleRomaji: item.title?.romaji || '',
+            posterUrl: uhd,
+            posterAnilistUhd: uhd,
+            posterShikimoriHd: uhd,
+            posterCompact: item.coverImage?.large || uhd,
+            bannerUrl: item.bannerImage || undefined,
+            score: item.averageScore ? Number((item.averageScore / 10).toFixed(1)) : 0,
+            year: item.seasonYear ? Number(item.seasonYear) : null,
+            kind: (item.format || 'TV').toLowerCase(),
+            status: item.status === 'RELEASING' ? 'ongoing' : 'released',
+            episodesTotal: total,
+            episodesAired: aired,
+            descriptionRu: rawDesc || 'Описание отсутствует.',
+            genres: Array.isArray(item.genres) ? item.genres : [],
+          };
+        }
+      }
+    } catch {
+      // Ignore
+    }
   }
   return null;
 }
@@ -549,4 +806,77 @@ export async function fetchCoverOptionsForAnime(anime: AnimeItem): Promise<Cover
   });
 
   return options;
+}
+
+export interface ExternalRatings {
+  kpRating: number | null;
+  imdbRating: number | null;
+}
+
+const externalRatingsCache = new Map<string, { ts: number; data: ExternalRatings }>();
+const RATINGS_CACHE_TTL_MS = 30 * 60 * 1000;
+
+export async function fetchExternalRatings(params: {
+  malId: string;
+  titleRu?: string;
+  titleEn?: string;
+  titleRomaji?: string;
+}): Promise<ExternalRatings> {
+  const empty: ExternalRatings = { kpRating: null, imdbRating: null };
+  const key = String(params.malId || '').trim();
+  const numMal = Number(key);
+  if (!key) return empty;
+
+  const cached = externalRatingsCache.get(key);
+  if (cached && Date.now() - cached.ts < RATINGS_CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'X-Application': 'aniflow',
+  };
+  const queries = [params.titleEn, params.titleRu, params.titleRomaji]
+    .map((q) => String(q || '').trim())
+    .filter((q, i, a) => Boolean(q) && a.indexOf(q) === i);
+
+  for (const q of queries) {
+    try {
+      const sRes = await fetchWithTimeout(
+        `${YUMMY_API}/search?q=${encodeURIComponent(q)}`,
+        { headers },
+        4500
+      );
+      if (!sRes.ok) continue;
+      const sJson = await sRes.json();
+      const list = Array.isArray(sJson?.response) ? sJson.response : [];
+      if (!list.length) continue;
+      const matched =
+        (numMal > 0 &&
+          list.find((it: any) => Number(it?.remote_ids?.myanimelist_id) === numMal)) ||
+        list[0];
+      const yaniId = matched?.anime_id;
+      if (!yaniId) continue;
+
+      const dRes = await fetchWithTimeout(
+        `${YUMMY_API}/anime/${encodeURIComponent(String(yaniId))}`,
+        { headers },
+        4500
+      );
+      if (!dRes.ok) continue;
+      const dJson = await dRes.json();
+      const r = dJson?.response?.rating || {};
+      const kp = Number(r.kp_rating);
+      const imdb = Number(r.imdb_rating);
+      const data: ExternalRatings = {
+        kpRating: Number.isFinite(kp) && kp > 0 ? Number(kp.toFixed(1)) : null,
+        imdbRating: Number.isFinite(imdb) && imdb > 0 ? Number(imdb.toFixed(1)) : null,
+      };
+      externalRatingsCache.set(key, { ts: Date.now(), data });
+      return data;
+    } catch {
+      // Try next query
+    }
+  }
+  return empty;
 }

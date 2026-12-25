@@ -15,7 +15,9 @@ import {
 import * as DocumentPicker from 'expo-document-picker';
 import { File as ExpoFile } from 'expo-file-system';
 import {
+  ExternalRatings,
   fetchCoverOptionsForAnime,
+  fetchExternalRatings,
   resolveAnimePoster,
 } from '../api/catalog';
 import { fetchServerEpisodes } from '../api/sourceClient';
@@ -102,6 +104,10 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
   const [descExpanded, setDescExpanded] = useState<boolean>(false);
   const [selectedEp, setSelectedEp] = useState<number>(1);
   const [ruVoices, setRuVoices] = useState<RuVoiceOption[]>([]);
+  const [externalRatings, setExternalRatings] = useState<ExternalRatings>({
+    kpRating: null,
+    imdbRating: null,
+  });
   const [prefAudio, setPrefAudio] = useState<string>('EN');
   const [prefRuStudio, setPrefRuStudio] = useState<string>('');
   const [prefSubsOn, setPrefSubsOn] = useState<boolean | null>(null);
@@ -283,6 +289,18 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     setDescExpanded(false);
     setSelectedEp(savedProgress?.episode ? Math.max(1, savedProgress.episode) : 1);
     setRuVoices([]);
+    setExternalRatings({ kpRating: null, imdbRating: null });
+
+    fetchExternalRatings({
+      malId: anime.malId,
+      titleRu: anime.titleRu,
+      titleEn: anime.titleEn,
+      titleRomaji: anime.titleRomaji,
+    })
+      .then((ratings) => {
+        if (!cancelled) setExternalRatings(ratings);
+      })
+      .catch(() => {});
 
     Promise.all([
       getPreferredAudioForAnime(anime.malId),
@@ -481,13 +499,20 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
             </View>
           </View>
 
-          {/* 3-Column Stat Strip (HDRezka structure) */}
+          {/* 4-Column Stat Strip (HDRezka-style KP + IMDb ratings) */}
           <View style={styles.statsStrip}>
             <View style={styles.statCol}>
-              <Text style={[styles.statValue, anime.score >= 7.5 && styles.statValueGood]}>
-                {anime.score > 0 ? anime.score.toFixed(1) : '—'}
+              <Text style={[styles.statValue, styles.statValueKp]}>
+                {externalRatings.kpRating ? externalRatings.kpRating.toFixed(1) : '—'}
               </Text>
-              <Text style={styles.statLabel}>MAL</Text>
+              <Text style={styles.statLabel}>Кинопоиск</Text>
+            </View>
+            <View style={styles.statDivider} />
+            <View style={styles.statCol}>
+              <Text style={[styles.statValue, styles.statValueImdb]}>
+                {externalRatings.imdbRating ? externalRatings.imdbRating.toFixed(1) : '—'}
+              </Text>
+              <Text style={styles.statLabel}>IMDb</Text>
             </View>
             <View style={styles.statDivider} />
             <View style={styles.statCol}>
@@ -1853,11 +1878,17 @@ const styles = StyleSheet.create({
   },
   statValue: {
     color: COLORS.textPrimary,
-    fontSize: 19,
+    fontSize: 17,
     fontWeight: '800',
   },
   statValueGood: {
     color: '#A3E635',
+  },
+  statValueKp: {
+    color: '#FF6B1A',
+  },
+  statValueImdb: {
+    color: '#F5C518',
   },
   statLabel: {
     color: COLORS.textMuted,

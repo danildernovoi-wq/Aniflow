@@ -139,9 +139,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               {item.animeTitle}
             </Text>
             <Text style={styles.rowSub}>
-              Последняя: Серия {item.episode} • {formatTime(item.positionSec)}
-              {item.durationSec > 0 ? ` / ${formatTime(item.durationSec)}` : ''} •{' '}
-              {item.preferredAudio}
+              {item.positionSec <= 0 && item.durationSec <= 0
+                ? `Серия ${item.episode} • 00:00 • ${item.preferredAudio}`
+                : `Последняя: Серия ${item.episode} • ${formatTime(item.positionSec)}${
+                    item.durationSec > 0 ? ` / ${formatTime(item.durationSec)}` : ''
+                  } • ${item.preferredAudio}`}
             </Text>
             {item.subtitleOffsetSec !== 0 && (
               <Text style={styles.offsetTag}>

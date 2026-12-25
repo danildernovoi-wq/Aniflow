@@ -2,6 +2,36 @@ import { Platform } from 'react-native';
 import type { RuVoiceOption, VideoStreamVariant } from '../types/anime';
 
 const yaniIdCache = new Map<string, string>();
+const ANILIBRIA_BASES = [
+  'https://aniliberty.top/api/v1',
+  'https://anilibria.top/api/v1',
+  'https://api.anilibria.app/api/v1',
+] as const;
+let activeAnilibriaBase: string = ANILIBRIA_BASES[0];
+
+function getOrderedAnilibriaBases(): string[] {
+  return [
+    activeAnilibriaBase,
+    ...ANILIBRIA_BASES.filter((b) => b !== activeAnilibriaBase),
+  ];
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs: number = 4500
+): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetch(url, init);
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ac.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -141,13 +171,12 @@ export async function fetchIsOfficialRuLicense(malId: string): Promise<boolean> 
   if (officialRuLicenseCache.has(key)) {
     return officialRuLicenseCache.get(key) === true;
   }
-  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), 2500) : null;
   try {
-    const res = await fetch(`https://shikimori.one/api/animes/${encodeURIComponent(key)}`, {
-      headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' },
-      ...(ctrl ? { signal: ctrl.signal } : {}),
-    });
+    const res = await fetchWithTimeout(
+      `https://shikimori.io/api/animes/${encodeURIComponent(key)}`,
+      { headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' } },
+      2500
+    );
     if (!res.ok) {
       officialRuLicenseCache.set(key, false);
       return false;
@@ -161,8 +190,6 @@ export async function fetchIsOfficialRuLicense(malId: string): Promise<boolean> 
     return matched;
   } catch {
     return false;
-  } finally {
-    if (timer) clearTimeout(timer);
   }
 }
 
@@ -329,17 +356,36 @@ async function fetchAnilibriaEpisodeOption(params: {
   const queries = [params.titleRu, params.titleEn, params.titleRomaji]
     .map((q) => (q || '').trim())
     .filter((q, i, a) => Boolean(q) && a.indexOf(q) === i);
+  const bases = getOrderedAnilibriaBases();
 
   for (const q of queries) {
-    try {
-      const sRes = await fetch(
-        `https://api.anilibria.app/api/v1/app/search/releases?query=${encodeURIComponent(q)}`,
-        { headers: { Accept: 'application/json' } }
-      );
-      if (!sRes.ok) continue;
-      const list = await sRes.json();
-      if (!Array.isArray(list) || list.length === 0) continue;
+    let searchBase: string | null = null;
+    let list: any[] | null = null;
+    for (const base of bases) {
+      try {
+        const sRes = await fetchWithTimeout(
+          `${base}/app/search/releases?query=${encodeURIComponent(q)}`,
+          { headers: { Accept: 'application/json' } },
+          4500
+        );
+        if (!sRes.ok) {
+          if (sRes.status >= 500) continue;
+          break;
+        }
+        const parsed = await sRes.json();
+        if (Array.isArray(parsed)) {
+          searchBase = base;
+          activeAnilibriaBase = base;
+          list = parsed;
+          break;
+        }
+      } catch {
+        // Try next AniLibria mirror (e.g. aniliberty.top in RF)
+      }
+    }
+    if (!searchBase || !Array.isArray(list) || list.length === 0) continue;
 
+    try {
       let bestItem: any = null;
       let bestScore = -1;
       for (const item of list) {
@@ -351,12 +397,26 @@ async function fetchAnilibriaEpisodeOption(params: {
       }
       const relId = bestItem?.id;
       if (!relId) continue;
-      const dRes = await fetch(
-        `https://api.anilibria.app/api/v1/anime/releases/${encodeURIComponent(String(relId))}`,
-        { headers: { Accept: 'application/json' } }
-      );
-      if (!dRes.ok) continue;
-      const detail = await dRes.json();
+      let detail: any = null;
+      for (const base of [searchBase, ...bases.filter((b) => b !== searchBase)]) {
+        try {
+          const dRes = await fetchWithTimeout(
+            `${base}/anime/releases/${encodeURIComponent(String(relId))}`,
+            { headers: { Accept: 'application/json' } },
+            4500
+          );
+          if (!dRes.ok) {
+            if (dRes.status >= 500) continue;
+            break;
+          }
+          detail = await dRes.json();
+          activeAnilibriaBase = base;
+          break;
+        } catch {
+          // Try next mirror
+        }
+      }
+      if (!detail) continue;
       const episodes = Array.isArray(detail?.episodes) ? detail.episodes : [];
       const ep = episodes.find((e: any) => Number(e?.ordinal) === params.episode);
       if (!ep) continue;
@@ -405,7 +465,7 @@ async function fetchCvhPlaylistNative(malId: string): Promise<any[]> {
     return cached.items;
   }
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `https://plapi.cdnvideohub.com/api/v1/player/sv/playlist?pub=1124&aggr=mali&id=${encodeURIComponent(key)}`,
       {
         headers: {
@@ -415,7 +475,8 @@ async function fetchCvhPlaylistNative(malId: string): Promise<any[]> {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
         },
-      }
+      },
+      5000
     );
     if (!res.ok || res.status === 204) {
       cvhPlaylistCache.set(key, { ts: Date.now(), items: [] });
@@ -445,9 +506,9 @@ function buildCvhEpisodeOptionsNative(
   const epMatches = items.filter(
     (it) =>
       it &&
-      Number(it.episode) === episode &&
+      (Number(it.episode) === episode ||
+        (episode === 1 && (it.episode == null || Number(it.episode) === 0))) &&
       it.vkId &&
-      it.voiceStudio &&
       !/субтитр/i.test(String(it.voiceType || ''))
   );
   if (!epMatches.length) return [];
@@ -455,10 +516,13 @@ function buildCvhEpisodeOptionsNative(
   const chosen = season1.length > 0 ? season1 : epMatches;
 
   return chosen.map((it) => {
-    const rawStudio = String(it.voiceStudio || '').trim();
+    const vt = String(it.voiceType || '').trim();
+    const rawStudio =
+      String(it.voiceStudio || '').trim() ||
+      (vt && !/неизвест/i.test(vt) ? `Озвучка (${vt})` : 'Озвучка CVH');
     const cls = classifyAndScoreRuStudio(rawStudio, {
       ...classifyCtx,
-      cvhVoiceType: String(it.voiceType || ''),
+      cvhVoiceType: vt,
     });
     return {
       id: `cvh-${malId}-${it.vkId}`,
@@ -478,7 +542,7 @@ async function resolveCvhStreamVariantsNative(vkId: string): Promise<VideoStream
   const ua =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36';
   try {
-    const vr = await fetch(
+    const vr = await fetchWithTimeout(
       `https://plapi.cdnvideohub.com/api/v1/player/sv/video/${encodeURIComponent(String(vkId))}`,
       {
         headers: {
@@ -487,7 +551,8 @@ async function resolveCvhStreamVariantsNative(vkId: string): Promise<VideoStream
           Referer: 'https://anime-bit.ru/',
           'User-Agent': ua,
         },
-      }
+      },
+      6000
     );
     if (!vr.ok) return [];
     const vj = await vr.json();
@@ -497,7 +562,7 @@ async function resolveCvhStreamVariantsNative(vkId: string): Promise<VideoStream
     if (hlsUrl) {
       try {
         // Do NOT send Referer/Origin to vkuser.net!
-        const mr = await fetch(hlsUrl, { headers: { 'User-Agent': ua } });
+        const mr = await fetchWithTimeout(hlsUrl, { headers: { 'User-Agent': ua } }, 6000);
         if (mr.ok) {
           const masterTxt = await mr.text();
           const lines = masterTxt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -620,9 +685,11 @@ export async function fetchRuVoiceOptions(params: {
 
       for (const q of queries) {
         try {
-          const sRes = await fetch(`https://api.yani.tv/search?q=${encodeURIComponent(q)}`, {
-            headers: { Accept: 'application/json' },
-          });
+          const sRes = await fetchWithTimeout(
+            `https://api.yani.tv/search?q=${encodeURIComponent(q)}`,
+            { headers: { Accept: 'application/json' } },
+            5000
+          );
           if (!sRes.ok) continue;
           const sJson = await sRes.json();
           const list = Array.isArray(sJson?.response) ? sJson.response : [];
@@ -642,9 +709,11 @@ export async function fetchRuVoiceOptions(params: {
     if (!yaniId) return { items: [], hasFullDub: false };
     try {
       const [vRes, hasFullDub] = await Promise.all([
-        fetch(`https://api.yani.tv/anime/${encodeURIComponent(yaniId)}/videos`, {
-          headers: { Accept: 'application/json' },
-        }),
+        fetchWithTimeout(
+          `https://api.yani.tv/anime/${encodeURIComponent(yaniId)}/videos`,
+          { headers: { Accept: 'application/json' } },
+          5000
+        ),
         fetchYaniHasFullDubNative(params.malId, yaniId),
       ]);
       if (!vRes.ok) return { items: [], hasFullDub };
@@ -678,12 +747,30 @@ export async function fetchRuVoiceOptions(params: {
   }> => {
     const empty = { kodikItems: [], aoPageUrl: '', aoSelfHostedMap: new Map<string, string>() };
     if (!params.malId) return empty;
+    let res: Response | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const r = await fetchWithTimeout(
+          `https://animeon.cc/api/anime/${encodeURIComponent(params.malId)}`,
+          {
+            headers: {
+              Accept: 'application/json',
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+            },
+          },
+          6500
+        );
+        if (r.ok || (r.status >= 400 && r.status < 500)) {
+          res = r;
+          break;
+        }
+      } catch {
+        // Retry once for transient RF/VPN latency spikes
+      }
+    }
     try {
-      const res = await fetch(
-        `https://animeon.cc/api/anime/${encodeURIComponent(params.malId)}`,
-        { headers: { Accept: 'application/json' } }
-      );
-      if (!res.ok) return empty;
+      if (!res || !res.ok) return empty;
       const info = await res.json();
       const kodikItems: Array<{ cleanName: string; player: string; embedUrl: string }> = [];
       if (info?.translations && typeof info.translations === 'object') {
@@ -982,12 +1069,16 @@ export async function resolveRuVoiceStreamVariants(
 
   try {
     const embedUrl = targetEmbedUrl.startsWith('//') ? `https:${targetEmbedUrl}` : targetEmbedUrl;
-    const htmlRes = await fetch(embedUrl, {
-      headers: {
-        Referer: 'https://old.yummyani.me/',
-        'User-Agent': ua,
+    const htmlRes = await fetchWithTimeout(
+      embedUrl,
+      {
+        headers: {
+          Referer: 'https://old.yummyani.me/',
+          'User-Agent': ua,
+        },
       },
-    });
+      6500
+    );
     if (!htmlRes.ok) return [];
     const html = await htmlRes.text();
 
@@ -1021,17 +1112,21 @@ export async function resolveRuVoiceStreamVariants(
       info: '{}',
     });
 
-    const ftorRes = await fetch(`${embedOrigin}/ftor`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        Referer: embedUrl,
-        Origin: embedOrigin,
-        'User-Agent': ua,
-        'X-Requested-With': 'XMLHttpRequest',
+    const ftorRes = await fetchWithTimeout(
+      `${embedOrigin}/ftor`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          Referer: embedUrl,
+          Origin: embedOrigin,
+          'User-Agent': ua,
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: body.toString(),
       },
-      body: body.toString(),
-    });
+      6500
+    );
     if (!ftorRes.ok) return [];
     const ftor = await ftorRes.json();
     const links = ftor?.links || {};

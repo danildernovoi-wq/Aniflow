@@ -13,7 +13,9 @@ import {
 } from 'react-native';
 import {
   AdvancedSearchFilters,
+  fetchAniListCoversByMalIds,
   fetchAnimeCatalog,
+  getActiveCatalogSourceLabel,
   resolveAnimePoster,
 } from '../api/catalog';
 import {
@@ -24,8 +26,10 @@ import { fetchRuVoiceOptions } from '../utils/ruVoiceResolver';
 import {
   addSearchHistoryEntry,
   clearSearchHistory,
+  loadCatalogCache,
   loadSearchHistory,
   removeSearchHistoryEntry,
+  saveCatalogCache,
 } from '../storage/appStorage';
 import { COLORS, formatTime } from '../theme/colors';
 import { AnimeItem, CatalogFilter, CoverQualityMode, WatchProgress } from '../types/anime';
@@ -86,6 +90,7 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
     [advancedFilters]
   );
   const [dubCheckStatus, setDubCheckStatus] = useState<string>('');
+  const [catalogSourceLabel, setCatalogSourceLabel] = useState<string>('');
   const [searchInput, setSearchInput] = useState<string>('');
   const [debouncedSearch, setDebouncedSearch] = useState<string>('');
   const [suggestions, setSuggestions] = useState<AnimeItem[]>([]);
@@ -149,15 +154,33 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
 
   const loadPage = useCallback(
     async (targetPage: number, replace: boolean) => {
+      const activeAdv = activeAdvancedCount > 0 ? advancedFilters : null;
+      const canUseCache = replace && targetPage === 1 && !debouncedSearch && !activeAdv;
+      let showedCache = false;
+
       try {
         if (replace) {
-          setLoading(true);
           setErrorMsg(null);
+          if (canUseCache) {
+            const cached = await loadCatalogCache(filter);
+            if (cached && cached.items.length > 0) {
+              setItems(cached.items);
+              setCatalogSourceLabel(
+                cached.sourceLabel ? `${cached.sourceLabel} · кэш` : 'кэш'
+              );
+              setHasMore(true);
+              setLoading(false);
+              showedCache = true;
+            } else {
+              setLoading(true);
+            }
+          } else {
+            setLoading(true);
+          }
         } else {
           setLoadingMore(true);
         }
 
-        const activeAdv = activeAdvancedCount > 0 ? advancedFilters : null;
         let data = await fetchAnimeCatalog({
           page: targetPage,
           limit: activeAdv?.hasRuDub || activeAdv?.hasEnDub ? 24 : 20,
@@ -215,7 +238,9 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
           setDubCheckStatus('');
         }
 
+        const srcLabel = getActiveCatalogSourceLabel();
         setHasMore(data.length >= (activeAdv?.hasRuDub || activeAdv?.hasEnDub ? 1 : 16));
+        setCatalogSourceLabel(srcLabel);
         setPage(targetPage);
         setItems((prev) => {
           if (replace) return data;
@@ -223,14 +248,70 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
           const uniqueNext = data.filter((a) => !seen.has(a.malId));
           return [...prev, ...uniqueNext];
         });
+
+        if (canUseCache && data.length > 0) {
+          saveCatalogCache(filter, data, srcLabel).catch(() => {});
+        }
+
+        // Non-blocking background AniList lookup for UHD covers (when selected) AND missing EN/Romaji titles (YummyAnime RF fallback)
+        const needAniCovers =
+          coverQualityMode === 'anilist_uhd' && data.some((a) => !a.posterAnilistUhd);
+        const needAniTitles = data.some((a) => !a.titleEn);
+        if (data.length > 0 && (needAniCovers || needAniTitles)) {
+          const ids = data.map((a) => a.malId);
+          fetchAniListCoversByMalIds(ids)
+            .then((aniCovers) => {
+              if (!aniCovers || Object.keys(aniCovers).length === 0) return;
+              setItems((prev) => {
+                let changed = false;
+                const next = prev.map((anime) => {
+                  const ani = aniCovers[anime.malId];
+                  if (!ani) return anime;
+                  const patchTitle = !anime.titleEn && Boolean(ani.titleEn || ani.titleRomaji);
+                  const patchCover =
+                    coverQualityMode === 'anilist_uhd' &&
+                    Boolean(ani.extraLarge) &&
+                    anime.posterAnilistUhd !== ani.extraLarge;
+                  if (!patchTitle && !patchCover) {
+                    return anime;
+                  }
+                  changed = true;
+                  return {
+                    ...anime,
+                    ...(patchTitle
+                      ? {
+                          titleEn: anime.titleEn || ani.titleEn || ani.titleRomaji || '',
+                          titleRomaji: anime.titleRomaji || ani.titleRomaji || '',
+                          titleJp: anime.titleJp || ani.titleJp || '',
+                        }
+                      : {}),
+                    ...(patchCover
+                      ? {
+                          posterAnilistUhd: ani.extraLarge,
+                          posterUrl: ani.extraLarge || anime.posterShikimoriHd || anime.posterUrl,
+                          bannerUrl: ani.bannerImage || anime.bannerUrl || anime.screenshots?.[0],
+                        }
+                      : {}),
+                  };
+                });
+                if (changed && canUseCache) {
+                  saveCatalogCache(filter, next, srcLabel).catch(() => {});
+                }
+                return changed ? next : prev;
+              });
+            })
+            .catch(() => {});
+        }
       } catch (err: any) {
-        setErrorMsg(err?.message || 'Не удалось загрузить каталог аниме.');
+        if (!showedCache) {
+          setErrorMsg(err?.message || 'Не удалось загрузить каталог аниме.');
+        }
       } finally {
         setLoading(false);
         setLoadingMore(false);
       }
     },
-    [debouncedSearch, filter, advancedFilters, activeAdvancedCount, serverUrl]
+    [debouncedSearch, filter, advancedFilters, activeAdvancedCount, serverUrl, coverQualityMode]
   );
 
   useEffect(() => {
@@ -401,6 +482,14 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
           );
         })}
       </ScrollView>
+
+      {catalogSourceLabel ? (
+        <View style={{ paddingHorizontal: 18, marginTop: -6, marginBottom: 8 }}>
+          <Text style={{ color: COLORS.textMuted, fontSize: 11, fontWeight: '600' }}>
+            Каталог: {catalogSourceLabel}
+          </Text>
+        </View>
+      ) : null}
 
       {/* Content */}
       {loading ? (

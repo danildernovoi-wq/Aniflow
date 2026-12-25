@@ -5,7 +5,16 @@ const crypto = require('crypto');
 const zlib = require('zlib');
 const { Readable } = require('stream');
 
-const ANIKOTO_DOMAIN = 'https://anikoto.cz';
+const ANIKOTO_DOMAINS = ['https://anikoto.cz', 'https://anikoto.tv'];
+let activeAnikotoDomain = ANIKOTO_DOMAINS[0];
+const ANIKOTO_DOMAIN = ANIKOTO_DOMAINS[0];
+const ANILIBRIA_BASES = [
+  'https://aniliberty.top/api/v1',
+  'https://anilibria.top/api/v1',
+  'https://api.anilibria.app/api/v1',
+];
+let activeAnilibriaBase = ANILIBRIA_BASES[0];
+const aniListTitleCacheNode = new Map();
 const MEGA_ENC_KEY = 'i?LMTAx0Q6,:}50U';
 const MEGA_ENC_IV = "W0;27ToaUpl_P%'c";
 const MEGA_CDN_SECRET = 'MpCdnT0k3n!9f2K#xQ7vL5mR8wN1pY4s';
@@ -325,7 +334,84 @@ function normalizeTitleNode(str) {
   return String(str).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-function parseAnikotoSearchHtmlNode(html) {
+function getOrderedAnikotoDomainsNode() {
+  return [
+    activeAnikotoDomain,
+    ...ANIKOTO_DOMAINS.filter((d) => d !== activeAnikotoDomain),
+  ];
+}
+
+function getOrderedAnilibriaBasesNode() {
+  return [
+    activeAnilibriaBase,
+    ...ANILIBRIA_BASES.filter((b) => b !== activeAnilibriaBase),
+  ];
+}
+
+function looksLikeSlugOnlyNode(str) {
+  const s = String(str || '').trim();
+  return Boolean(s && s.includes('-') && /^[a-z0-9-]+$/i.test(s));
+}
+
+function buildAnikotoSearchQueriesNode(rawList) {
+  const out = [];
+  const push = (val) => {
+    const clean = String(val || '').trim();
+    if (clean && !out.includes(clean)) out.push(clean);
+  };
+  for (const raw of rawList) {
+    const s = String(raw || '').trim();
+    if (!s) continue;
+    push(s);
+    const cleaned = s
+      .replace(/^\[([^\]]+)\]\s*/, '$1 ')
+      .replace(/\s*\((?:tv|movie|ova|ona|special)\)\s*$/i, '')
+      .replace(/\.+$/, '')
+      .trim();
+    if (cleaned && cleaned !== s) push(cleaned);
+    if (cleaned.includes(':')) {
+      const base = cleaned.split(':')[0].trim();
+      if (base.length >= 4) push(base);
+    }
+  }
+  return out;
+}
+
+async function fetchAniListTitlesByMalIdNode(malId) {
+  const key = String(malId || '').trim();
+  const num = Number(key);
+  if (!Number.isInteger(num) || num <= 0) return null;
+  if (aniListTitleCacheNode.has(key)) {
+    return aniListTitleCacheNode.get(key);
+  }
+  try {
+    const query = 'query($idMal: Int) { Media(idMal: $idMal, type: ANIME) { title { english romaji } } }';
+    const r = await fetch('https://graphql.anilist.co', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ query, variables: { idMal: num } }),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!r.ok) {
+      aniListTitleCacheNode.set(key, null);
+      return null;
+    }
+    const j = await r.json();
+    const t = j?.data?.Media?.title;
+    const out = t
+      ? {
+          english: typeof t.english === 'string' ? t.english.trim() : '',
+          romaji: typeof t.romaji === 'string' ? t.romaji.trim() : '',
+        }
+      : null;
+    aniListTitleCacheNode.set(key, out);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function parseAnikotoSearchHtmlNode(html, domain = activeAnikotoDomain) {
   const candidates = [];
   const regex = /<a\b([^>]*\bclass="[^"]*\bname\b[^"]*\bd-title\b[^"]*"[^>]*)>([\s\S]*?)<\/a>/gi;
   let match;
@@ -335,7 +421,7 @@ function parseAnikotoSearchHtmlNode(html) {
     const hrefMatch = attrs.match(/\bhref="([^"]+)"/i);
     if (!hrefMatch) continue;
     let rawHref = hrefMatch[1].trim();
-    if (rawHref.startsWith('/')) rawHref = `${ANIKOTO_DOMAIN}${rawHref}`;
+    if (rawHref.startsWith('/')) rawHref = `${domain}${rawHref}`;
     const baseMatch = rawHref.match(/(https?:\/\/[^/]+\/watch\/[a-z0-9._-]+)/i);
     if (!baseMatch) continue;
     const jpMatch = attrs.match(/\bdata-jp="([^"]*)"/i);
@@ -389,11 +475,12 @@ function buildProxyUrlNode(serverBaseUrl, targetUrl, referer) {
   return `${serverBaseUrl}/api/proxy?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
 }
 
-async function resolveAnikotoTrackNode(linkIds, type, epUrl, serverBaseUrl) {
+async function resolveAnikotoTrackNode(linkIds, type, epUrl, serverBaseUrl, originDomain = activeAnikotoDomain) {
   for (const linkId of linkIds) {
     try {
-      const srvRes = await fetch(`${ANIKOTO_DOMAIN}/ajax/server?get=${encodeURIComponent(linkId)}`, {
+      const srvRes = await fetch(`${originDomain}/ajax/server?get=${encodeURIComponent(linkId)}`, {
         headers: { Referer: epUrl, 'X-Requested-With': 'XMLHttpRequest' },
+        signal: AbortSignal.timeout(7000),
       });
       if (!srvRes.ok) continue;
       const srvJson = await srvRes.json();
@@ -401,7 +488,10 @@ async function resolveAnikotoTrackNode(linkIds, type, epUrl, serverBaseUrl) {
       if (!embedUrl || typeof embedUrl !== 'string') continue;
 
       const embedOrigin = new URL(embedUrl).origin;
-      const embedHtmlRes = await fetch(embedUrl, { headers: { Referer: `${ANIKOTO_DOMAIN}/` } });
+      const embedHtmlRes = await fetch(embedUrl, {
+        headers: { Referer: `${originDomain}/` },
+        signal: AbortSignal.timeout(7000),
+      });
       if (!embedHtmlRes.ok) continue;
       const embedHtml = await embedHtmlRes.text();
       const idMatch = embedHtml.match(/id="megaplay-player"[\s\S]{0,400}?data-id="(\d+)"/i) || embedHtml.match(/data-id="(\d+)"/i);
@@ -409,6 +499,7 @@ async function resolveAnikotoTrackNode(linkIds, type, epUrl, serverBaseUrl) {
 
       const gsRes = await fetch(`${embedOrigin}/stream/getSources?id=${encodeURIComponent(idMatch[1])}`, {
         headers: { Referer: embedUrl, 'X-Requested-With': 'XMLHttpRequest' },
+        signal: AbortSignal.timeout(7000),
       });
       if (!gsRes.ok) continue;
       const gs = await gsRes.json();
@@ -674,8 +765,8 @@ async function handleProxyRequest(req, res, parsedUrl, serverBaseUrl) {
 async function handleAnikotoResolve(res, parsedUrl, serverBaseUrl) {
   const malId = (parsedUrl.searchParams.get('malId') || '').trim();
   const episode = Math.max(1, Number(parsedUrl.searchParams.get('episode') || 1));
-  const titleEn = (parsedUrl.searchParams.get('titleEn') || '').trim();
-  const titleRomaji = (parsedUrl.searchParams.get('titleRomaji') || '').trim();
+  let titleEn = (parsedUrl.searchParams.get('titleEn') || '').trim();
+  let titleRomaji = (parsedUrl.searchParams.get('titleRomaji') || '').trim();
   const titleRu = (parsedUrl.searchParams.get('titleRu') || '').trim();
   const year = (parsedUrl.searchParams.get('year') || '').trim();
   let baseUrl = (parsedUrl.searchParams.get('baseUrl') || '').trim();
@@ -684,22 +775,61 @@ async function handleAnikotoResolve(res, parsedUrl, serverBaseUrl) {
     baseUrl = anikotoBaseCache.get(malId);
   }
 
-  if (!baseUrl) {
-    const targets = [normalizeTitleNode(titleEn), normalizeTitleNode(titleRomaji)].filter(Boolean);
-    const queries = [titleEn, titleRomaji, titleRu].filter((q, i, a) => q && a.indexOf(q) === i);
-    for (const q of queries) {
-      const sRes = await fetch(`${ANIKOTO_DOMAIN}/filter?keyword=${encodeURIComponent(q)}`, {
-        headers: { Referer: `${ANIKOTO_DOMAIN}/` },
-      });
-      if (!sRes.ok) continue;
-      const html = await sRes.text();
-      const candidates = parseAnikotoSearchHtmlNode(html);
-      const picked = pickBestCandidateNode(candidates, targets, year);
-      if (picked) {
-        baseUrl = picked;
-        if (malId) anikotoBaseCache.set(malId, baseUrl);
-        break;
+  let aniTitles = null;
+  if (!baseUrl && malId && (!titleEn || !titleRomaji || (looksLikeSlugOnlyNode(titleRomaji) && !titleEn))) {
+    aniTitles = await fetchAniListTitlesByMalIdNode(malId);
+    if (aniTitles) {
+      if (!titleEn && aniTitles.english) titleEn = aniTitles.english;
+      if ((!titleRomaji || looksLikeSlugOnlyNode(titleRomaji)) && aniTitles.romaji) {
+        titleRomaji = aniTitles.romaji;
       }
+    }
+  }
+
+  if (!baseUrl) {
+    const targets = [
+      normalizeTitleNode(titleEn),
+      normalizeTitleNode(titleRomaji),
+      normalizeTitleNode(aniTitles && aniTitles.english),
+      normalizeTitleNode(aniTitles && aniTitles.romaji),
+    ].filter((t, i, a) => Boolean(t) && a.indexOf(t) === i);
+    const primaryQueries = buildAnikotoSearchQueriesNode([
+      titleEn,
+      titleRomaji,
+      aniTitles && aniTitles.english,
+      aniTitles && aniTitles.romaji,
+    ]);
+    const ruQueries = buildAnikotoSearchQueriesNode([titleRu]).filter(
+      (q) => !primaryQueries.includes(q)
+    );
+    const queries = [...primaryQueries, ...ruQueries];
+
+    const domains = getOrderedAnikotoDomainsNode();
+    for (const domain of domains) {
+      let domainHadReachableResponse = false;
+      for (const q of queries) {
+        try {
+          const sRes = await fetch(`${domain}/filter?keyword=${encodeURIComponent(q)}`, {
+            headers: { Referer: `${domain}/` },
+            signal: AbortSignal.timeout(7000),
+          });
+          if (!sRes.ok) continue;
+          domainHadReachableResponse = true;
+          const html = await sRes.text();
+          const candidates = parseAnikotoSearchHtmlNode(html, domain);
+          const picked = pickBestCandidateNode(candidates, targets, year);
+          if (picked) {
+            baseUrl = picked;
+            activeAnikotoDomain = domain;
+            if (malId) anikotoBaseCache.set(malId, baseUrl);
+            break;
+          }
+        } catch {
+          // Try next query or mirror
+        }
+      }
+      if (baseUrl) break;
+      if (!domainHadReachableResponse) continue;
     }
   }
 
@@ -708,42 +838,93 @@ async function handleAnikotoResolve(res, parsedUrl, serverBaseUrl) {
     return;
   }
 
-  const epUrl = `${baseUrl.replace(/\/ep-\d+\/?$/i, '').replace(/\/+$/, '')}/ep-${episode}`;
-  const epRes = await fetch(epUrl, { headers: { Referer: `${ANIKOTO_DOMAIN}/` } });
-  if (!epRes.ok) {
-    sendJson(res, 502, { error: `Failed to fetch episode page (${epRes.status})` });
+  const cleanBase = baseUrl.replace(/\/ep-\d+\/?$/i, '').replace(/\/+$/, '');
+  const basePath = cleanBase.replace(/^https?:\/\/[^/]+/i, '');
+  let baseOrigin = activeAnikotoDomain;
+  try {
+    baseOrigin = new URL(cleanBase).origin;
+  } catch {}
+  const tryOrigins = [
+    baseOrigin,
+    ...getOrderedAnikotoDomainsNode().filter((d) => d !== baseOrigin),
+  ];
+
+  let epOrigin = baseOrigin;
+  let epUrl = '';
+  let epHtml = '';
+  let lastEpStatus = 0;
+
+  for (const origin of tryOrigins) {
+    const candidateBase = `${origin}${basePath}`;
+    const candidateUrls =
+      episode === 1
+        ? [`${candidateBase}/ep-1`, candidateBase]
+        : [`${candidateBase}/ep-${episode}`];
+    let hit = false;
+    for (const u of candidateUrls) {
+      try {
+        const epRes = await fetch(u, {
+          headers: { Referer: `${origin}/` },
+          signal: AbortSignal.timeout(7000),
+        });
+        lastEpStatus = epRes.status;
+        if (!epRes.ok) continue;
+        const html = await epRes.text();
+        if (html && (/id="watch-main"/i.test(html) || /watch-wrap[^>]*data-id=/i.test(html))) {
+          epOrigin = origin;
+          epUrl = u;
+          epHtml = html;
+          activeAnikotoDomain = origin;
+          hit = true;
+          break;
+        }
+      } catch {
+        // Try next candidate URL / mirror
+      }
+    }
+    if (hit) break;
+  }
+
+  if (!epHtml) {
+    sendJson(res, 502, { error: `Failed to fetch episode page (${lastEpStatus || 'network'})` });
     return;
   }
-  const epHtml = await epRes.text();
   const dataIdMatch = epHtml.match(/id="watch-main"[\s\S]{0,300}?data-id="(\d+)"/i) || epHtml.match(/watch-wrap[^>]*data-id="(\d+)"/i);
   if (!dataIdMatch) {
     sendJson(res, 404, { error: 'Anikoto watch-main data-id not found' });
     return;
   }
 
-  const listRes = await fetch(`${ANIKOTO_DOMAIN}/ajax/episode/list/${encodeURIComponent(dataIdMatch[1])}?vrf=`, {
+  const listRes = await fetch(`${epOrigin}/ajax/episode/list/${encodeURIComponent(dataIdMatch[1])}?vrf=`, {
     headers: { Referer: epUrl, 'X-Requested-With': 'XMLHttpRequest' },
+    signal: AbortSignal.timeout(7000),
   });
   const listJson = await listRes.json();
   const listHtml = String((listJson && listJson.result) || '');
-  const epAnchorMatch =
+  let epAnchorMatch =
     listHtml.match(new RegExp(`<a\\b[^>]*data-num="${episode}"[^>]*>`, 'i')) ||
     listHtml.match(new RegExp(`<a\\b[^>]*data-slug="${episode}"[^>]*>`, 'i'));
+  if (!epAnchorMatch && episode === 1) {
+    epAnchorMatch =
+      listHtml.match(/<a\b[^>]*data-num="(?:full|movie|0)"[^>]*>/i) ||
+      listHtml.match(/<a\b[^>]*data-ids="[^"]+"[^>]*>/i);
+  }
   const idsMatch = epAnchorMatch && epAnchorMatch[0].match(/data-ids="([^"]+)"/i);
   if (!idsMatch) {
     sendJson(res, 404, { error: `Episode ${episode} not found on Anikoto` });
     return;
   }
 
-  const srvListRes = await fetch(`${ANIKOTO_DOMAIN}/ajax/server/list?servers=${encodeURIComponent(idsMatch[1])}`, {
+  const srvListRes = await fetch(`${epOrigin}/ajax/server/list?servers=${encodeURIComponent(idsMatch[1])}`, {
     headers: { Referer: epUrl, 'X-Requested-With': 'XMLHttpRequest' },
+    signal: AbortSignal.timeout(7000),
   });
   const srvListJson = await srvListRes.json();
   const srvListHtml = String((srvListJson && srvListJson.result) || '');
 
   const [subRes, dubRes] = await Promise.all([
-    resolveAnikotoTrackNode(extractLinkIdsNode(srvListHtml, 'sub'), 'sub', epUrl, serverBaseUrl),
-    resolveAnikotoTrackNode(extractLinkIdsNode(srvListHtml, 'dub'), 'dub', epUrl, serverBaseUrl),
+    resolveAnikotoTrackNode(extractLinkIdsNode(srvListHtml, 'sub'), 'sub', epUrl, serverBaseUrl, epOrigin),
+    resolveAnikotoTrackNode(extractLinkIdsNode(srvListHtml, 'dub'), 'dub', epUrl, serverBaseUrl, epOrigin),
   ]);
 
   const tracks = {};
@@ -1370,7 +1551,7 @@ async function fetchIsOfficialRuLicenseNode(malId) {
     return officialRuLicenseCacheNode.get(key) === true;
   }
   try {
-    const res = await fetch(`https://shikimori.one/api/animes/${encodeURIComponent(key)}`, {
+    const res = await fetch(`https://shikimori.io/api/animes/${encodeURIComponent(key)}`, {
       headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' },
       signal: AbortSignal.timeout(2500),
     });
@@ -1587,7 +1768,7 @@ async function handleAnimeOnInfo(res, parsedUrl) {
   if (franchiseNodes.length === 0) {
     try {
       const shRes = await fetch(
-        `https://shikimori.one/api/animes/${encodeURIComponent(malId)}/franchise`,
+        `https://shikimori.io/api/animes/${encodeURIComponent(malId)}/franchise`,
         {
           headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' },
           signal: AbortSignal.timeout(7000),
@@ -1694,15 +1875,34 @@ function scoreAnilibriaCandidateNode(item, queries, targetYear) {
 
 async function fetchAnilibriaEpisodeOptionNode({ episode, titleRu, titleEn, titleRomaji, year }) {
   const queries = [titleRu, titleEn, titleRomaji].filter((q, i, a) => q && a.indexOf(q) === i);
+  const bases = getOrderedAnilibriaBasesNode();
   for (const q of queries) {
+    let searchBase = null;
+    let list = null;
+    for (const base of bases) {
+      try {
+        const sRes = await fetch(
+          `${base}/app/search/releases?query=${encodeURIComponent(q)}`,
+          { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(4500) }
+        );
+        if (!sRes.ok) {
+          if (sRes.status >= 500) continue;
+          break;
+        }
+        const parsed = await sRes.json();
+        if (Array.isArray(parsed)) {
+          searchBase = base;
+          activeAnilibriaBase = base;
+          list = parsed;
+          break;
+        }
+      } catch {
+        // Try next AniLibria mirror (e.g. aniliberty.top in RF)
+      }
+    }
+    if (!searchBase || !Array.isArray(list) || !list.length) continue;
+
     try {
-      const sRes = await fetch(
-        `https://api.anilibria.app/api/v1/app/search/releases?query=${encodeURIComponent(q)}`,
-        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(6000) }
-      );
-      if (!sRes.ok) continue;
-      const list = await sRes.json();
-      if (!Array.isArray(list) || !list.length) continue;
       let bestItem = null;
       let bestScore = -1;
       for (const item of list) {
@@ -1714,12 +1914,25 @@ async function fetchAnilibriaEpisodeOptionNode({ episode, titleRu, titleEn, titl
       }
       const relId = bestItem?.id;
       if (!relId) continue;
-      const dRes = await fetch(
-        `https://api.anilibria.app/api/v1/anime/releases/${encodeURIComponent(String(relId))}`,
-        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(6000) }
-      );
-      if (!dRes.ok) continue;
-      const detail = await dRes.json();
+      let detail = null;
+      for (const base of [searchBase, ...bases.filter((b) => b !== searchBase)]) {
+        try {
+          const dRes = await fetch(
+            `${base}/anime/releases/${encodeURIComponent(String(relId))}`,
+            { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(4500) }
+          );
+          if (!dRes.ok) {
+            if (dRes.status >= 500) continue;
+            break;
+          }
+          detail = await dRes.json();
+          activeAnilibriaBase = base;
+          break;
+        } catch {
+          // Try next AniLibria mirror
+        }
+      }
+      if (!detail) continue;
       const ep = (Array.isArray(detail?.episodes) ? detail.episodes : []).find(
         (e) => Number(e?.ordinal) === episode
       );
@@ -1805,9 +2018,9 @@ function buildCvhEpisodeOptionsNode(malId, episode, items, classifyCtx) {
   const epMatches = items.filter(
     (it) =>
       it &&
-      Number(it.episode) === episode &&
+      (Number(it.episode) === episode ||
+        (episode === 1 && (it.episode == null || Number(it.episode) === 0))) &&
       it.vkId &&
-      it.voiceStudio &&
       !/субтитр/i.test(String(it.voiceType || ''))
   );
   if (!epMatches.length) return [];
@@ -1815,10 +2028,13 @@ function buildCvhEpisodeOptionsNode(malId, episode, items, classifyCtx) {
   const chosen = season1.length > 0 ? season1 : epMatches;
 
   return chosen.map((it) => {
-    const rawStudio = String(it.voiceStudio || '').trim();
+    const vt = String(it.voiceType || '').trim();
+    const rawStudio =
+      String(it.voiceStudio || '').trim() ||
+      (vt && !/неизвест/i.test(vt) ? `Озвучка (${vt})` : 'Озвучка CVH');
     const cls = classifyAndScoreRuStudioNode(rawStudio, {
       ...classifyCtx,
-      cvhVoiceType: String(it.voiceType || ''),
+      cvhVoiceType: vt,
     });
     return {
       id: `cvh-${malId}-${it.vkId}`,
@@ -2370,20 +2586,42 @@ async function handleRuVoiceList(res, parsedUrl) {
 
   for (const opt of yaniOpts) upsert(opt);
 
-  // Attach AnimeOn 2.0 1080p metadata to studios without confirmed 1080p from AniLibria (rank 3).
-  // For CVH (rank 2), PlayerModal checks the resolved height first and only upgrades if CVH is < 1080p.
+  // Attach AnimeOn 2.0 1080p metadata to studios without confirmed 1080p from AniLibria (rank 3),
+  // AND include AnimeOn-only self-hosted studios (matching mobile ruVoiceResolver.ts).
   if (aoPageUrl && aoSelfHostedMap.size > 0) {
-    for (const [k, opt] of byStudio.entries()) {
-      if (getRank(opt) < 3 && aoSelfHostedMap.has(k)) {
-        opt.aoTrackName = aoSelfHostedMap.get(k);
-        opt.aoPageUrl = aoPageUrl;
-        opt.maxHeight = Math.max(opt.maxHeight || 0, 1080);
+    for (const [k, trackName] of aoSelfHostedMap.entries()) {
+      const existing = byStudio.get(k);
+      if (existing) {
+        if (getRank(existing) < 3) {
+          existing.aoTrackName = trackName;
+          existing.aoPageUrl = aoPageUrl;
+          existing.maxHeight = Math.max(existing.maxHeight || 0, 1080);
+        }
+      } else {
+        const cls = classifyAndScoreRuStudioNode(trackName, classifyCtx);
+        byStudio.set(k, {
+          id: `ao2-${malId}-${k}-${episode}`,
+          studio: cls.studio,
+          rawDubbing: trackName,
+          player: 'AnimeOn 2.0 (1080p)',
+          embedUrl: '',
+          isDub: cls.isDub,
+          priorityScore: cls.priorityScore,
+          maxHeight: 1080,
+          aoTrackName: trackName,
+          aoPageUrl,
+        });
       }
     }
   }
 
   const options = Array.from(byStudio.values())
-    .filter((opt) => Boolean(opt.embedUrl) || (Array.isArray(opt.directVariants) && opt.directVariants.length > 0))
+    .filter(
+      (opt) =>
+        Boolean(opt.embedUrl) ||
+        Boolean(opt.aoTrackName && opt.aoPageUrl) ||
+        (Array.isArray(opt.directVariants) && opt.directVariants.length > 0)
+    )
     .map(({ _cvhVoiceTypeKnown, ...rest }) => rest)
     .sort((a, b) => {
       if (a.isDub !== b.isDub) return a.isDub ? -1 : 1;

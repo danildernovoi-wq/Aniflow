@@ -25,6 +25,7 @@ const KEYS = {
   CUSTOM_COVERS: '@aniflow/custom_covers_v1',
   SUBTITLE_OFFSETS: '@aniflow/subtitle_offsets_v1',
   SEARCH_HISTORY: '@aniflow/search_history_v1',
+  CATALOG_CACHE_PREFIX: '@aniflow/catalog_cache_v1_',
 };
 
 export const DEFAULT_SERVER_CONFIG: ServerConfig = {
@@ -473,4 +474,48 @@ export async function saveUserRating(
   }
   await AsyncStorage.setItem(KEYS.USER_RATINGS, JSON.stringify(all));
   return all;
+}
+
+export interface CachedCatalogPage {
+  items: AnimeItem[];
+  sourceLabel: string;
+  updatedAt: number;
+}
+
+export async function loadCatalogCache(filterKey: string): Promise<CachedCatalogPage | null> {
+  try {
+    const raw = await AsyncStorage.getItem(`${KEYS.CATALOG_CACHE_PREFIX}${filterKey}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
+      return {
+        items: parsed.items as AnimeItem[],
+        sourceLabel: String(parsed.sourceLabel || ''),
+        updatedAt: Number(parsed.updatedAt || 0),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCatalogCache(
+  filterKey: string,
+  items: AnimeItem[],
+  sourceLabel: string
+): Promise<void> {
+  try {
+    const payload: CachedCatalogPage = {
+      items: items.slice(0, 24),
+      sourceLabel,
+      updatedAt: Date.now(),
+    };
+    await AsyncStorage.setItem(
+      `${KEYS.CATALOG_CACHE_PREFIX}${filterKey}`,
+      JSON.stringify(payload)
+    );
+  } catch {
+    // Non-fatal storage error
+  }
 }

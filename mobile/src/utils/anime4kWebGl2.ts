@@ -3,7 +3,6 @@ import {
   ANIME4K_RESTORE_PASSES,
   ANIME4K_UPSCALE_PASSES,
   ANIME4K_VERT_ES300,
-  ANIME4K_VERT_FLIP_Y_ES300,
 } from './anime4kShaders';
 
 export interface Anime4kWebStatus {
@@ -40,7 +39,6 @@ export class Anime4kWebGl2Upscaler {
   private videoTex: any = null;
   private restorePasses: CompiledPass[] = [];
   private upscalePasses: CompiledPass[] = [];
-  private upscalePass0NoFlip: CompiledPass | null = null;
   private targetA: FboTarget | null = null;
   private targetB: FboTarget | null = null;
   private targetRestored: FboTarget | null = null;
@@ -111,8 +109,7 @@ export class Anime4kWebGl2Upscaler {
     this.videoTex = this.createLinearTex(gl);
 
     for (let i = 0; i < ANIME4K_RESTORE_PASSES.length; i++) {
-      const vert = i === 0 ? ANIME4K_VERT_FLIP_Y_ES300 : ANIME4K_VERT_ES300;
-      const p = this.compilePass(vert, ANIME4K_RESTORE_PASSES[i], `restore_p${i}`);
+      const p = this.compilePass(ANIME4K_VERT_ES300, ANIME4K_RESTORE_PASSES[i], `restore_p${i}`);
       if (!p) {
         this.unavailable = true;
         this.onStatus?.({ active: false, outputHeight: null, fallbackReason: 'Ошибка шейдера' });
@@ -122,25 +119,13 @@ export class Anime4kWebGl2Upscaler {
     }
 
     for (let i = 0; i < ANIME4K_UPSCALE_PASSES.length; i++) {
-      const vert = i === 0 ? ANIME4K_VERT_FLIP_Y_ES300 : ANIME4K_VERT_ES300;
-      const p = this.compilePass(vert, ANIME4K_UPSCALE_PASSES[i], `upscale_p${i}`);
+      const p = this.compilePass(ANIME4K_VERT_ES300, ANIME4K_UPSCALE_PASSES[i], `upscale_p${i}`);
       if (!p) {
         this.unavailable = true;
         this.onStatus?.({ active: false, outputHeight: null, fallbackReason: 'Ошибка шейдера' });
         return false;
       }
       this.upscalePasses.push(p);
-    }
-
-    this.upscalePass0NoFlip = this.compilePass(
-      ANIME4K_VERT_ES300,
-      ANIME4K_UPSCALE_PASSES[0],
-      'upscale_p0_noflip'
-    );
-    if (!this.upscalePass0NoFlip) {
-      this.unavailable = true;
-      this.onStatus?.({ active: false, outputHeight: null, fallbackReason: 'Ошибка шейдера' });
-      return false;
     }
 
     return true;
@@ -286,6 +271,14 @@ export class Anime4kWebGl2Upscaler {
     if (srcW < 2 || srcH < 2) return;
     if (!this.initGl() || !this.gl) return;
 
+    if (srcH >= 900 && this.mode === 'eco') {
+      if (this.lastOutputHeight !== null) {
+        this.lastOutputHeight = null;
+        this.onStatus?.({ active: false, outputHeight: null });
+      }
+      return;
+    }
+
     const gl = this.gl;
     const outH = srcH < 900 ? Math.min(1080, srcH * 2) : srcH;
     const outW = srcH < 900 ? Math.max(2, Math.round((outH * srcW) / srcH)) : srcW;
@@ -297,6 +290,8 @@ export class Anime4kWebGl2Upscaler {
 
     try {
       gl.bindTexture(gl.TEXTURE_2D, this.videoTex);
+      // Flip once on upload so videoTex matches WebGL FBO / screen upright coordinates (v=1 top, v=0 bottom)
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.video);
     } catch (err: any) {
       const name = String(err?.name || '');
@@ -330,13 +325,11 @@ export class Anime4kWebGl2Upscaler {
 
     const runUpscale = (
       sourceTex: any,
-      fromFbo: boolean,
       destFbo: any,
       vpW: number,
       vpH: number
     ) => {
-      const p0 = fromFbo && this.upscalePass0NoFlip ? this.upscalePass0NoFlip : this.upscalePasses[0];
-      this.runPass(p0, sourceTex, srcW, srcH, null, 0, 0, a.fbo, srcW, srcH);
+      this.runPass(this.upscalePasses[0], sourceTex, srcW, srcH, null, 0, 0, a.fbo, srcW, srcH);
       this.runPass(this.upscalePasses[1], a.tex, srcW, srcH, null, 0, 0, b.fbo, srcW, srcH);
       this.runPass(this.upscalePasses[2], b.tex, srcW, srcH, null, 0, 0, a.fbo, srcW, srcH);
       this.runPass(this.upscalePasses[3], a.tex, srcW, srcH, null, 0, 0, b.fbo, srcW, srcH);
@@ -348,12 +341,12 @@ export class Anime4kWebGl2Upscaler {
         this.targetRestored = this.ensureTarget(this.targetRestored, srcW, srcH);
         if (this.targetRestored) {
           runRestore(this.targetRestored.fbo, srcW, srcH);
-          runUpscale(this.targetRestored.tex, true, null, outW, outH);
+          runUpscale(this.targetRestored.tex, null, outW, outH);
         } else {
-          runUpscale(this.videoTex, false, null, outW, outH);
+          runUpscale(this.videoTex, null, outW, outH);
         }
       } else {
-        runUpscale(this.videoTex, false, null, outW, outH);
+        runUpscale(this.videoTex, null, outW, outH);
       }
     } else {
       runRestore(null, outW, outH);
@@ -422,12 +415,10 @@ export class Anime4kWebGl2Upscaler {
         if (this.vao) gl.deleteVertexArray(this.vao);
         this.restorePasses.forEach((p) => gl.deleteProgram(p.program));
         this.upscalePasses.forEach((p) => gl.deleteProgram(p.program));
-        if (this.upscalePass0NoFlip) gl.deleteProgram(this.upscalePass0NoFlip.program);
       } catch {}
     }
     this.restorePasses = [];
     this.upscalePasses = [];
-    this.upscalePass0NoFlip = null;
     this.targetA = null;
     this.targetB = null;
     this.targetRestored = null;

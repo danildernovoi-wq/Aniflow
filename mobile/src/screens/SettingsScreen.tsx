@@ -10,7 +10,29 @@ import {
 import { ServerHealthResult } from '../api/sourceClient';
 import { AnimeOnLoginModal } from '../components/AnimeOnSession';
 import { COLORS } from '../theme/colors';
-import { ServerConfig, UpscaleMode } from '../types/anime';
+import { CoverQualityMode, ServerConfig, UpscaleMode } from '../types/anime';
+
+const COVER_QUALITY_OPTIONS: ReadonlyArray<{
+  mode: CoverQualityMode;
+  title: string;
+  desc: string;
+}> = [
+  {
+    mode: 'anilist_uhd',
+    title: 'Ultra HD (AniList)',
+    desc: 'Сначала родные обложки, затем фоновая подгрузка UHD',
+  },
+  {
+    mode: 'shikimori_hd',
+    title: 'Full HD (Shikimori)',
+    desc: 'Чёткие родные обложки без запросов к AniList',
+  },
+  {
+    mode: 'compact',
+    title: 'Эконом (LQ)',
+    desc: 'Лёгкие обложки всегда — быстрее грузится в РФ и на мобильном',
+  },
+];
 
 const UPSCALE_OPTIONS: ReadonlyArray<{
   mode: UpscaleMode;
@@ -38,11 +60,15 @@ interface SettingsScreenProps {
   config: ServerConfig;
   health: ServerHealthResult | null;
   checking: boolean;
+  coverQualityMode: CoverQualityMode;
+  onChangeCoverQualityMode: (mode: CoverQualityMode) => void;
   onSaveAndTest: (nextConfig: ServerConfig) => void;
 }
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   config,
+  coverQualityMode,
+  onChangeCoverQualityMode,
   onSaveAndTest,
 }) => {
   const [aoLoginOpen, setAoLoginOpen] = useState<boolean>(false);
@@ -161,6 +187,49 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 key={`settings-upscale-${opt.mode}`}
                 style={[styles.upscaleItem, active && styles.upscaleItemActive]}
                 onPress={() => handleSelectUpscale(opt.mode)}
+              >
+                {active && <View style={styles.upscaleItemBar} />}
+                <View style={styles.upscaleItemBody}>
+                  <Text style={[styles.upscaleItemTitle, active && styles.upscaleItemTitleActive]}>
+                    {opt.title}
+                  </Text>
+                  <Text style={styles.upscaleItemDesc}>{opt.desc}</Text>
+                </View>
+                {active && <Text style={styles.upscaleItemCheck}>✓</Text>}
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      </View>
+
+      <View style={[styles.card, styles.cardGap]}>
+        <View style={styles.cardHeader}>
+          <Text style={styles.cardTitle}>Качество обложек</Text>
+          <Text style={styles.statusAccent}>
+            {coverQualityMode === 'anilist_uhd'
+              ? 'Ultra HD'
+              : coverQualityMode === 'shikimori_hd'
+              ? 'Full HD'
+              : 'Эконом'}
+          </Text>
+        </View>
+
+        <Text style={styles.description}>
+          Сохраняется и применяется во всём приложении. В режимах Full HD и Эконом запросы к AniList не отправляются.
+        </Text>
+
+        <View style={styles.upscaleList}>
+          {COVER_QUALITY_OPTIONS.map((opt) => {
+            const active = coverQualityMode === opt.mode;
+            return (
+              <TouchableOpacity
+                key={`settings-cover-${opt.mode}`}
+                style={[styles.upscaleItem, active && styles.upscaleItemActive]}
+                onPress={() => {
+                  if (coverQualityMode !== opt.mode) {
+                    onChangeCoverQualityMode(opt.mode);
+                  }
+                }}
               >
                 {active && <View style={styles.upscaleItemBar} />}
                 <View style={styles.upscaleItemBody}>

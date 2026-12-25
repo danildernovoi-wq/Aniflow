@@ -14,6 +14,23 @@ export interface AnimeOnMeta {
 const metaCache = new Map<string, { ts: number; meta: AnimeOnMeta }>();
 const META_CACHE_TTL_MS = 30 * 60 * 1000;
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs: number = 5000
+): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetch(url, init);
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ac.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function fetchAnimeOnMeta(malId: string): Promise<AnimeOnMeta> {
   const empty: AnimeOnMeta = {
     pageUrl: null,
@@ -30,9 +47,10 @@ export async function fetchAnimeOnMeta(malId: string): Promise<AnimeOnMeta> {
   }
 
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `https://animeon.cc/api/anime/${encodeURIComponent(cleanId)}`,
-      { headers: { Accept: 'application/json' } }
+      { headers: { Accept: 'application/json' } },
+      5000
     );
     if (!res.ok) {
       metaCache.set(cleanId, { ts: Date.now(), meta: empty });
@@ -162,11 +180,12 @@ export async function fetchAnimeFranchise(
     return [];
   }
 
-  // Native direct: animeon.cc first (has crisp posters & scores), then shikimori.one
+  // Native direct: animeon.cc first (has crisp posters & scores), then shikimori.io
   try {
-    const aoRes = await fetch(
+    const aoRes = await fetchWithTimeout(
       `https://animeon.cc/api/anime/${encodeURIComponent(cleanId)}`,
-      { headers: { Accept: 'application/json' } }
+      { headers: { Accept: 'application/json' } },
+      5000
     );
     if (aoRes.ok) {
       const ao = await aoRes.json();
@@ -181,9 +200,10 @@ export async function fetchAnimeFranchise(
   }
 
   try {
-    const shRes = await fetch(
-      `https://shikimori.one/api/animes/${encodeURIComponent(cleanId)}/franchise`,
-      { headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' } }
+    const shRes = await fetchWithTimeout(
+      `https://shikimori.io/api/animes/${encodeURIComponent(cleanId)}/franchise`,
+      { headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' } },
+      5000
     );
     if (shRes.ok) {
       const sh = await shRes.json();

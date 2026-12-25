@@ -532,6 +532,8 @@ export default function App() {
             config={serverConfig}
             health={serverHealth}
             checking={checkingServer}
+            coverQualityMode={coverQualityMode}
+            onChangeCoverQualityMode={handleChangeCoverQualityMode}
             onSaveAndTest={handleSaveAndTestServer}
           />
         )}

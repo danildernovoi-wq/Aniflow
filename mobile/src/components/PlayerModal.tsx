@@ -142,6 +142,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
   const videoRef = useRef<VideoSurfaceHandle | null>(null);
   const lastSavedSecRef = useRef<number>(0);
+  const autoEndedKeyRef = useRef<string>('');
 
   const [activeSource, setActiveSource] = useState<EpisodeSource | null>(initialSource);
   const [selectedAudio, setSelectedAudio] = useState<string>('JP');
@@ -191,10 +192,16 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
   // Russian voiceover & dubbing state (direct HLS without touching subtitles)
   const [ruVoiceOptions, setRuVoiceOptions] = useState<RuVoiceOption[]>([]);
+  const ruVoiceOptionsRef = useRef<RuVoiceOption[]>([]);
+  ruVoiceOptionsRef.current = ruVoiceOptions;
   const [ruVoiceLoading, setRuVoiceLoading] = useState<boolean>(false);
+  const ruVoiceLoadingRef = useRef<boolean>(false);
+  ruVoiceLoadingRef.current = ruVoiceLoading;
   const [selectedRuVoiceId, setSelectedRuVoiceId] = useState<string | null>(null);
   const [resolvingRuStreamId, setResolvingRuStreamId] = useState<string | null>(null);
   const ruAutoAppliedEpRef = useRef<string>('');
+  const anikotoFailedRef = useRef<boolean>(false);
+  const anikotoFailMsgRef = useRef<string | null>(null);
 
   const selectedAudioRef = useRef<string>(selectedAudio);
   selectedAudioRef.current = selectedAudio;
@@ -514,11 +521,43 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     [anime, episode, openSubtitlesApiKey, aiTranslateApiKey, serverUrl, streamHeaders]
   );
 
+  const tryAutoFallbackToRuAfterAnikotoFail = useCallback(
+    (reason: string) => {
+      anikotoFailedRef.current = true;
+      anikotoFailMsgRef.current = reason;
+      if (
+        selectedAudioRef.current === 'RU' ||
+        selectedAudioRef.current === 'AO' ||
+        preferredAudioRef.current === 'RU' ||
+        preferredAudioRef.current === 'AO' ||
+        ruAutoResolvingRef.current
+      ) {
+        return;
+      }
+      const opts = ruVoiceOptionsRef.current;
+      if (opts.length > 0) {
+        const bestRu = opts.find((o) => o.isDub) || opts[0];
+        ruAutoAppliedEpRef.current = activeEpTagRef.current;
+        clearPlayerErrorNow();
+        handleSelectRuVoiceRef.current?.(bestRu, false, false);
+        return;
+      }
+      if (ruVoiceLoadingRef.current) {
+        // Wait for fetchRuVoiceOptions to finish before deciding whether to show an error
+        return;
+      }
+      setPlayerError(reason);
+    },
+    [clearPlayerErrorNow]
+  );
+
   const startAnikotoAutoSniff = useCallback(async () => {
     if (!anime) return;
     seenMaster.current = null;
     seenVtt.current.clear();
     pendingRef.current = { vtts: [] };
+    anikotoFailedRef.current = false;
+    anikotoFailMsgRef.current = null;
     setSnifferHeaders(undefined);
     setActiveDrawer('none');
     setSnifferExpanded(false);
@@ -595,7 +634,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         ensureAutoRussianSubtitles(mergedResolved);
       } catch (err: any) {
         setSnifferOpen(false);
-        setPlayerError(
+        tryAutoFallbackToRuAfterAnikotoFail(
           `Не удалось получить поток с локального сервера (${apiBase}): ${err?.message || 'запустите node server/index.js'}`
         );
       }
@@ -666,7 +705,21 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       setSnifferStatus(`Ищем «${anime.titleEn || anime.titleRomaji || anime.titleRu}»…`);
       setSnifferUri(buildAnikotoSearchPageUrl(anime));
     }
-  }, [anime, episode, serverUrl, ensureAutoRussianSubtitles]);
+  }, [anime, episode, serverUrl, ensureAutoRussianSubtitles, tryAutoFallbackToRuAfterAnikotoFail]);
+
+  // Native Android: if fallback Anikoto WebView hangs (e.g. ISP-blocked in RF without VPN), fall back to RU automatically
+  useEffect(() => {
+    if (!visible || Platform.OS === 'web' || !snifferOpen || !snifferUri) return;
+    const timer = setTimeout(() => {
+      if (!snifferOpenRef.current) return;
+      const curTracks = currentSourceRef.current?.tracks || {};
+      if (curTracks.EN?.length || curTracks.JP?.length) return;
+      setSnifferOpen(false);
+      setSnifferUri('');
+      tryAutoFallbackToRuAfterAnikotoFail('Anikoto недоступен без VPN');
+    }, 8000);
+    return () => clearTimeout(timer);
+  }, [visible, snifferOpen, snifferUri, tryAutoFallbackToRuAfterAnikotoFail]);
 
   useEffect(() => {
     if (!visible) {
@@ -698,6 +751,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     ruAutoAppliedEpRef.current = '';
     userExplicitAudioEpRef.current = '';
     ruAutoResolvingRef.current = false;
+    anikotoFailedRef.current = false;
+    anikotoFailMsgRef.current = null;
     triedFallbacksRef.current.clear();
     activeRuStageRef.current = 'ru_direct';
     lastAoFallbackOptRef.current = null;
@@ -1347,19 +1402,41 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const persistCurrentProgress = useCallback(
     (posSec: number, durSec: number, audioKey: string, offsetSec: number) => {
       if (!anime) return;
+      const cleanPos = Math.max(0, Math.floor(posSec));
+      const cleanDur = Math.max(0, Math.floor(durSec));
+      // If less than 2 minutes remain (and episode is longer than 3 min) and there is a next episode,
+      // save the NEXT episode at 00:00 so "Продолжить просмотр", Library, and the anime page advance automatically.
+      const shouldAdvanceToNext =
+        episode < totalEpisodes &&
+        cleanDur > 180 &&
+        cleanDur - cleanPos <= 120;
+      if (shouldAdvanceToNext) {
+        onSaveProgress({
+          malId: anime.malId,
+          animeTitle: anime.titleRu,
+          posterUrl: anime.posterUrl,
+          episode: episode + 1,
+          positionSec: 0,
+          durationSec: 0,
+          preferredAudio: audioKey,
+          subtitleOffsetSec: Number(offsetSec.toFixed(1)),
+          updatedAt: Date.now(),
+        });
+        return;
+      }
       onSaveProgress({
         malId: anime.malId,
         animeTitle: anime.titleRu,
         posterUrl: anime.posterUrl,
         episode,
-        positionSec: Math.max(0, Math.floor(posSec)),
-        durationSec: Math.max(0, Math.floor(durSec)),
+        positionSec: cleanPos,
+        durationSec: cleanDur,
         preferredAudio: audioKey,
         subtitleOffsetSec: Number(offsetSec.toFixed(1)),
         updatedAt: Date.now(),
       });
     },
-    [anime, episode, onSaveProgress]
+    [anime, episode, totalEpisodes, onSaveProgress]
   );
 
   const handleProgress = useCallback(
@@ -1909,15 +1986,46 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
         if (opts.length === 0) {
           ruAutoResolvingRef.current = false;
+          const curTracks = currentSourceRef.current?.tracks || {};
           if (normPref === 'RU') {
-            const curTracks = currentSourceRef.current?.tracks || {};
             if (curTracks.EN?.length) setSelectedAudio('EN');
             else if (curTracks.JP?.length) setSelectedAudio('JP');
+          }
+          if (
+            anikotoFailedRef.current &&
+            !curTracks.EN?.length &&
+            !curTracks.JP?.length &&
+            !curTracks.RU?.length &&
+            !curTracks.AO?.length
+          ) {
+            setPlayerError(anikotoFailMsgRef.current || 'Потоки не найдены');
           }
           return;
         }
 
         if (ruAutoAppliedEpRef.current !== epTag && userExplicitAudioEpRef.current !== epTag) {
+          const curTracks = currentSourceRef.current?.tracks || {};
+          const noAnikotoTracks = !curTracks.EN?.length && !curTracks.JP?.length;
+
+          if (anikotoFailedRef.current && noAnikotoTracks) {
+            ruAutoAppliedEpRef.current = epTag;
+            ruAutoResolvingRef.current = true;
+            const cleanStudio = (prefStudio || '').replace(/^AO:/i, '').trim();
+            const wantedKey = normalizeStudioKey(cleanStudio);
+            const chosen =
+              (wantedKey &&
+                opts.find((o) => normalizeStudioKey(o.studio) === wantedKey)) ||
+              opts.find((o) => o.isDub) ||
+              opts[0];
+            clearPlayerErrorNow();
+            if (chosen && handleSelectRuVoiceRef.current) {
+              await handleSelectRuVoiceRef.current(chosen, false, false);
+            } else {
+              ruAutoResolvingRef.current = false;
+            }
+            return;
+          }
+
           if (normPref === 'EN' || normPref === 'JP') {
             ruAutoResolvingRef.current = false;
             return;
@@ -1940,10 +2048,11 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             }
           } else if (!normPref) {
             // New anime default is EN -> JP. Only fall back to RU if neither EN nor JP exists and Anikoto finished.
-            const curTracks = currentSourceRef.current?.tracks || {};
-            if (!snifferOpenRef.current && !curTracks.EN?.length && !curTracks.JP?.length) {
+            if (!snifferOpenRef.current && noAnikotoTracks) {
               ruAutoAppliedEpRef.current = epTag;
-              await handleSelectRuVoiceRef.current?.(opts[0], false, false);
+              const bestRu = opts.find((o) => o.isDub) || opts[0];
+              clearPlayerErrorNow();
+              await handleSelectRuVoiceRef.current?.(bestRu, false, false);
             }
           }
         }
@@ -1952,6 +2061,16 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         if (!cancelled) {
           setRuVoiceOptions([]);
           ruAutoResolvingRef.current = false;
+          const curTracks = currentSourceRef.current?.tracks || {};
+          if (
+            anikotoFailedRef.current &&
+            !curTracks.EN?.length &&
+            !curTracks.JP?.length &&
+            !curTracks.RU?.length &&
+            !curTracks.AO?.length
+          ) {
+            setPlayerError(anikotoFailMsgRef.current || 'Потоки не найдены');
+          }
         }
       })
       .finally(() => {
@@ -2964,7 +3083,27 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 }}
                 onBufferingChange={setBuffering}
                 onPlaybackStuck={() => setIsSpeed2x(false)}
-                onEnded={() => setPlaying(false)}
+                onEnded={() => {
+                  if (anime && episode < totalEpisodes) {
+                    const endKey = `${anime.malId}:${episode}`;
+                    if (autoEndedKeyRef.current === endKey) return;
+                    autoEndedKeyRef.current = endKey;
+                    const effDur = durationSec > 0 ? durationSec : currentTimeSec;
+                    persistCurrentProgress(
+                      effDur,
+                      effDur > 180 ? effDur : 181,
+                      selectedAudioRef.current,
+                      subtitleOffsetSec
+                    );
+                    setResumePositionSec(0);
+                    setCurrentTimeSec(0);
+                    lastSavedSecRef.current = 0;
+                    setPlaying(true);
+                    onChangeEpisode(episode + 1);
+                    return;
+                  }
+                  setPlaying(false);
+                }}
                 onError={(msg) => {
                   if (
                     (selectedAudio === 'AO' || selectedAudio === 'RU') &&
