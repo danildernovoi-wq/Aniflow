@@ -10,7 +10,29 @@ import {
 import { ServerHealthResult } from '../api/sourceClient';
 import { AnimeOnLoginModal } from '../components/AnimeOnSession';
 import { COLORS } from '../theme/colors';
-import { ServerConfig } from '../types/anime';
+import { ServerConfig, UpscaleMode } from '../types/anime';
+
+const UPSCALE_OPTIONS: ReadonlyArray<{
+  mode: UpscaleMode;
+  title: string;
+  desc: string;
+}> = [
+  {
+    mode: 'off',
+    title: 'Выкл',
+    desc: 'Оригинальный поток без обработки',
+  },
+  {
+    mode: 'eco',
+    title: 'Экономный',
+    desc: 'Anime4K CNN (720p→1080p / 1080p Ultra, не греет телефон)',
+  },
+  {
+    mode: 'max',
+    title: 'Максимум',
+    desc: 'Реставрация + Anime4K CNN (убирает мыло и сжатие)',
+  },
+];
 
 interface SettingsScreenProps {
   config: ServerConfig;
@@ -45,6 +67,19 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     });
     setNotice('Вы вышли из аккаунта AnimeOn.');
     setTimeout(() => setNotice(''), 3000);
+  };
+
+  const currentUpscale: UpscaleMode =
+    config.upscaleMode === 'off' || config.upscaleMode === 'max' || config.upscaleMode === 'eco'
+      ? config.upscaleMode
+      : 'eco';
+
+  const handleSelectUpscale = (mode: UpscaleMode) => {
+    if (mode === currentUpscale) return;
+    onSaveAndTest({
+      ...config,
+      upscaleMode: mode,
+    });
   };
 
   return (
@@ -100,6 +135,45 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         )}
 
         {notice ? <Text style={styles.noticeText}>{notice}</Text> : null}
+      </View>
+
+      <View style={[styles.card, styles.cardGap]}>
+        <View style={styles.cardHeader}>
+          <Text style={styles.cardTitle}>Апскейл видео (Anime4K v4)</Text>
+          <Text style={currentUpscale === 'off' ? styles.statusMuted : styles.statusAccent}>
+            {currentUpscale === 'off'
+              ? 'Выкл'
+              : currentUpscale === 'max'
+              ? 'Максимум'
+              : 'Экономный'}
+          </Text>
+        </View>
+
+        <Text style={styles.description}>
+          Применяется ко всем аниме по умолчанию (можно переключить и в плеере). Работает для всех источников через официальные шейдеры Anime4K CNN.
+        </Text>
+
+        <View style={styles.upscaleList}>
+          {UPSCALE_OPTIONS.map((opt) => {
+            const active = currentUpscale === opt.mode;
+            return (
+              <TouchableOpacity
+                key={`settings-upscale-${opt.mode}`}
+                style={[styles.upscaleItem, active && styles.upscaleItemActive]}
+                onPress={() => handleSelectUpscale(opt.mode)}
+              >
+                {active && <View style={styles.upscaleItemBar} />}
+                <View style={styles.upscaleItemBody}>
+                  <Text style={[styles.upscaleItemTitle, active && styles.upscaleItemTitleActive]}>
+                    {opt.title}
+                  </Text>
+                  <Text style={styles.upscaleItemDesc}>{opt.desc}</Text>
+                </View>
+                {active && <Text style={styles.upscaleItemCheck}>✓</Text>}
+              </TouchableOpacity>
+            );
+          })}
+        </View>
       </View>
 
       <AnimeOnLoginModal
@@ -217,5 +291,65 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
     marginTop: 12,
+  },
+  cardGap: {
+    marginTop: 14,
+  },
+  statusAccent: {
+    color: COLORS.accent,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  upscaleList: {
+    gap: 8,
+  },
+  upscaleItem: {
+    position: 'relative',
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 8,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    overflow: 'hidden',
+    gap: 10,
+  },
+  upscaleItemActive: {
+    borderColor: COLORS.accent,
+    backgroundColor: COLORS.accentSoft,
+  },
+  upscaleItemBar: {
+    position: 'absolute',
+    left: 0,
+    top: 8,
+    bottom: 8,
+    width: 3,
+    borderRadius: 2,
+    backgroundColor: COLORS.accent,
+  },
+  upscaleItemBody: {
+    flex: 1,
+    gap: 2,
+  },
+  upscaleItemTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  upscaleItemTitleActive: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+  },
+  upscaleItemDesc: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  upscaleItemCheck: {
+    color: COLORS.accent,
+    fontSize: 15,
+    fontWeight: '700',
   },
 });

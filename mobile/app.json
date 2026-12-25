@@ -31,6 +31,7 @@
     },
     "plugins": [
       "expo-video",
+      "./plugins/withAnime4kUpscaler",
       [
         "expo-build-properties",
         {

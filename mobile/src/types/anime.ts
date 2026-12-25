@@ -1,4 +1,5 @@
 export type CoverQualityMode = 'anilist_uhd' | 'shikimori_hd' | 'compact';
+export type UpscaleMode = 'off' | 'eco' | 'max';
 
 export interface CoverOption {
   id: string;
@@ -104,6 +105,7 @@ export interface ServerConfig {
   animeonAccessToken?: string;
   animeonLoggedIn?: boolean;
   animeonUserLabel?: string;
+  upscaleMode?: UpscaleMode;
 }
 
 export interface AnimeOnAudioTrack {

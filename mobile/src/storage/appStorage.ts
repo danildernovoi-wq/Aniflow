@@ -5,6 +5,7 @@ import {
   EpisodeSource,
   ServerConfig,
   SubtitleTrack,
+  UpscaleMode,
   WatchProgress,
 } from '../types/anime';
 import { ParsedPlaylistEpisode } from '../utils/playlistParser';
@@ -35,19 +36,29 @@ export const DEFAULT_SERVER_CONFIG: ServerConfig = {
   animeonAccessToken: '',
   animeonLoggedIn: false,
   animeonUserLabel: '',
+  upscaleMode: 'eco',
 };
 
 export async function loadServerConfig(): Promise<ServerConfig> {
   try {
     const raw = await AsyncStorage.getItem(KEYS.SERVER_CONFIG);
     if (!raw) return DEFAULT_SERVER_CONFIG;
-    return { ...DEFAULT_SERVER_CONFIG, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw) || {};
+    const mode: UpscaleMode =
+      parsed.upscaleMode === 'off' || parsed.upscaleMode === 'max' || parsed.upscaleMode === 'eco'
+        ? parsed.upscaleMode
+        : 'eco';
+    return { ...DEFAULT_SERVER_CONFIG, ...parsed, upscaleMode: mode };
   } catch {
     return DEFAULT_SERVER_CONFIG;
   }
 }
 
 export async function saveServerConfig(config: ServerConfig): Promise<void> {
+  const mode: UpscaleMode =
+    config.upscaleMode === 'off' || config.upscaleMode === 'max' || config.upscaleMode === 'eco'
+      ? config.upscaleMode
+      : 'eco';
   const cleaned: ServerConfig = {
     mode: config.mode,
     serverUrl: config.serverUrl.trim().replace(/\/+$/, ''),
@@ -57,6 +68,7 @@ export async function saveServerConfig(config: ServerConfig): Promise<void> {
     animeonAccessToken: (config.animeonAccessToken || '').trim(),
     animeonLoggedIn: Boolean(config.animeonLoggedIn),
     animeonUserLabel: String(config.animeonUserLabel || ''),
+    upscaleMode: mode,
   };
   await AsyncStorage.setItem(KEYS.SERVER_CONFIG, JSON.stringify(cleaned));
 }

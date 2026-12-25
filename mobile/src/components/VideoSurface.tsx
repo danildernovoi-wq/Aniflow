@@ -6,6 +6,7 @@ import {
   VideoSurfaceHandle,
   VideoSurfaceProps,
 } from './VideoSurface.types';
+import { applyNativeAnime4kNow, setNativeAnime4kMode } from '../utils/anime4kNative';
 
 function normalizeAudioTrackText(raw: string): string {
   return String(raw || '')
@@ -54,6 +55,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
       preferredQuality = 'auto',
       preferredAudioTrackName,
       initialPositionSec = 0,
+      upscaleMode = 'eco',
       onProgress,
       onReady,
       onBufferingChange,
@@ -202,6 +204,12 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
     }, [player, playbackRate, preferredQuality]);
 
     useEffect(() => {
+      if (Platform.OS === 'android') {
+        setNativeAnime4kMode(upscaleMode);
+      }
+    }, [upscaleMode]);
+
+    useEffect(() => {
       if (playing) {
         player.play();
       } else {
@@ -246,6 +254,9 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
       });
 
       const subLoad = player.addListener('sourceLoad', (payload) => {
+        if (Platform.OS === 'android') {
+          applyNativeAnime4kNow();
+        }
         if (pendingInitialSeekRef.current > 0.5) {
           player.currentTime = pendingInitialSeekRef.current;
           pendingInitialSeekRef.current = 0;

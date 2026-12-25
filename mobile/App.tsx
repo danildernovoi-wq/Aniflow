@@ -593,6 +593,10 @@ export default function App() {
         animeonAccessToken={serverConfig.animeonAccessToken || ''}
         animeonLoggedIn={Boolean(serverConfig.animeonLoggedIn)}
         serverUrl={serverConfig.serverUrl || ''}
+        upscaleMode={serverConfig.upscaleMode || 'eco'}
+        onChangeUpscaleMode={(mode) => {
+          handleSaveAndTestServer({ ...serverConfig, upscaleMode: mode });
+        }}
         onClose={() => setPlayerVisible(false)}
         onChangeEpisode={handleChangeEpisodeInsidePlayer}
         onSaveProgress={handleSaveProgress}

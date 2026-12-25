@@ -55,6 +55,7 @@ import {
   RuVoiceOption,
   SubtitleCue,
   SubtitleTrack,
+  UpscaleMode,
   VideoStreamVariant,
   WatchProgress,
 } from '../types/anime';
@@ -97,6 +98,8 @@ interface PlayerModalProps {
   animeonAccessToken?: string;
   animeonLoggedIn?: boolean;
   serverUrl?: string;
+  upscaleMode?: UpscaleMode;
+  onChangeUpscaleMode?: (mode: UpscaleMode) => void;
   onClose: () => void;
   onChangeEpisode: (nextEpisode: number) => void;
   onSaveProgress: (progress: WatchProgress) => void;
@@ -122,6 +125,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   animeonAccessToken = '',
   animeonLoggedIn = false,
   serverUrl = '',
+  upscaleMode = 'eco',
+  onChangeUpscaleMode,
   onClose,
   onChangeEpisode,
   onSaveProgress,
@@ -140,6 +145,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const [hlsStreamHeights, setHlsStreamHeights] = useState<number[]>([]);
   const [activeStreamHeight, setActiveStreamHeight] = useState<number | null>(null);
   const [qualityMenuOpen, setQualityMenuOpen] = useState<boolean>(false);
+  const [upscaleMenuOpen, setUpscaleMenuOpen] = useState<boolean>(false);
+  const [upscaleFallbackReason, setUpscaleFallbackReason] = useState<string | null>(null);
   const [playing, setPlaying] = useState<boolean>(true);
   const [buffering, setBuffering] = useState<boolean>(false);
   const [currentTimeSec, setCurrentTimeSec] = useState<number>(0);
@@ -209,6 +216,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   } | null>(null);
   const [aoResolved, setAoResolved] = useState<AnimeOnResolved | null>(null);
   const aoResolvedEpTagRef = useRef<string>('');
+  const lastAoUrlByMalRef = useRef<Map<string, { episode: number; hlsUrl: string }>>(new Map());
+  const aoDupRetryEpRef = useRef<string>('');
   const [aoMasterParsed, setAoMasterParsed] = useState<ParsedHlsMaster | null>(null);
   const [aoFilteredUri, setAoFilteredUri] = useState<string | null>(null);
   const aoFilteredKeyRef = useRef<string>('');
@@ -1611,6 +1620,16 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       const reqEpTag = `${anime.malId}:${episode}`;
       if (activeEpTagRef.current && activeEpTagRef.current !== reqEpTag) return;
 
+      const prevForMal = lastAoUrlByMalRef.current.get(anime.malId);
+      if (prevForMal && prevForMal.episode !== episode && prevForMal.hlsUrl === resolved.hlsUrl) {
+        if (aoDupRetryEpRef.current !== reqEpTag) {
+          aoDupRetryEpRef.current = reqEpTag;
+          setAoStatusText(`Повторный запрос серии ${episode}…`);
+          setAoSnifferReq((prev) => (prev ? { ...prev, requestKey: Date.now() } : null));
+          return;
+        }
+      }
+
       // Commit tracks.AO & activeSource IMMEDIATELY before any await and BEFORE clearing aoSnifferReq!
       // This prevents availableAudioKeys effect from kicking selectedAudio back to EN/JP or flashing empty state.
       const prevSrc = currentSourceRef.current;
@@ -1639,6 +1658,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       currentSourceRef.current = merged;
       setActiveSource(merged);
       aoResolvedEpTagRef.current = reqEpTag;
+      lastAoUrlByMalRef.current.set(anime.malId, { episode, hlsUrl: resolved.hlsUrl });
       setAoResolved(resolved);
       setAoStatusText('1080p поток готов');
       clearPlayerErrorNow();
@@ -2479,6 +2499,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               style={[styles.gearBtn, qualityMenuOpen && styles.gearBtnActive]}
               onPress={(e) => {
                 e.stopPropagation?.();
+                setUpscaleMenuOpen(false);
                 setQualityMenuOpen((v) => !v);
               }}
             >
@@ -2550,6 +2571,87 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                     {activeStreamHeight ? ` (${activeStreamHeight}p)` : ''}
                   </Text>
                 </TouchableOpacity>
+              </View>
+            )}
+          </View>
+        )}
+
+        {!isEmbedMode && Boolean(effectiveVideoUri) && (
+          <View style={styles.qualityAnchor}>
+            <TouchableOpacity
+              style={[
+                styles.gearBtn,
+                (upscaleMenuOpen || upscaleMode !== 'off') && styles.gearBtnActive,
+              ]}
+              onPress={(e) => {
+                e.stopPropagation?.();
+                setQualityMenuOpen(false);
+                setUpscaleMenuOpen((v) => !v);
+              }}
+            >
+              <Text style={styles.gearBtnText}>
+                {upscaleMode === 'eco'
+                  ? 'AI · Эконом'
+                  : upscaleMode === 'max'
+                  ? 'AI · Макс'
+                  : 'AI'}
+              </Text>
+            </TouchableOpacity>
+
+            {upscaleMenuOpen && (
+              <View style={styles.upscalePopover}>
+                <Text style={styles.upscaleHeader}>Апскейл (Anime4K v4)</Text>
+                {(
+                  [
+                    {
+                      mode: 'off' as UpscaleMode,
+                      title: 'Выкл',
+                      desc: 'Оригинальный поток без обработки',
+                    },
+                    {
+                      mode: 'eco' as UpscaleMode,
+                      title: 'Экономный',
+                      desc: 'Anime4K CNN (720p→1080p / 1080p Ultra)',
+                    },
+                    {
+                      mode: 'max' as UpscaleMode,
+                      title: 'Максимум',
+                      desc: 'Реставрация + Anime4K CNN',
+                    },
+                  ] as const
+                ).map((item) => {
+                  const active = upscaleMode === item.mode;
+                  return (
+                    <TouchableOpacity
+                      key={`up-${item.mode}`}
+                      style={[styles.upscaleOption, active && styles.upscaleOptionActive]}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        onChangeUpscaleMode?.(item.mode);
+                        setUpscaleMenuOpen(false);
+                      }}
+                    >
+                      {active && <View style={styles.upscaleOptionBar} />}
+                      <View style={styles.upscaleOptionBody}>
+                        <Text
+                          style={[
+                            styles.upscaleOptionTitle,
+                            active && styles.upscaleOptionTitleActive,
+                          ]}
+                        >
+                          {item.title}
+                        </Text>
+                        <Text style={styles.upscaleOptionDesc}>{item.desc}</Text>
+                      </View>
+                      {active && <Text style={styles.upscaleCheck}>✓</Text>}
+                    </TouchableOpacity>
+                  );
+                })}
+                {Platform.OS === 'web' && upscaleFallbackReason && upscaleMode !== 'off' && (
+                  <Text style={styles.upscaleFallbackText}>
+                    Недоступно ({upscaleFallbackReason}) — показан оригинал
+                  </Text>
+                )}
               </View>
             )}
           </View>
@@ -2676,6 +2778,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               singleTapTimerRef.current = setTimeout(() => {
                 singleTapTimerRef.current = null;
                 setQualityMenuOpen(false);
+                setUpscaleMenuOpen(false);
                 setControlsVisible((v) => !v);
               }, 240);
             }}
@@ -2696,6 +2799,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 playing={playing}
                 playbackRate={isSpeed2x ? 2 : 1}
                 preferredQuality={qualityTarget}
+                upscaleMode={upscaleMode}
+                onUpscaleStatusChange={({ fallbackReason }) => {
+                  setUpscaleFallbackReason(fallbackReason || null);
+                }}
                 preferredAudioTrackName={
                   selectedAudio === 'AO' ? aoTrackName || undefined : undefined
                 }
@@ -4373,6 +4480,86 @@ const styles = StyleSheet.create({
   qualityOptionTextActive: {
     color: '#FFFFFF',
     fontWeight: '700',
+  },
+  upscalePopover: {
+    position: 'absolute',
+    top: 40,
+    right: 0,
+    width: 260,
+    backgroundColor: '#11111A',
+    borderWidth: 1,
+    borderColor: '#222232',
+    borderRadius: 12,
+    padding: 6,
+    gap: 4,
+    zIndex: 60,
+  },
+  upscaleHeader: {
+    color: '#94A3B8',
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: '#1E1E2E',
+    marginBottom: 2,
+  },
+  upscaleOption: {
+    position: 'relative',
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 9,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    overflow: 'hidden',
+    gap: 8,
+  },
+  upscaleOptionActive: {
+    backgroundColor: 'rgba(139, 92, 246, 0.16)',
+  },
+  upscaleOptionBar: {
+    position: 'absolute',
+    left: 0,
+    top: 6,
+    bottom: 6,
+    width: 3,
+    borderRadius: 2,
+    backgroundColor: COLORS.accent,
+  },
+  upscaleOptionBody: {
+    flex: 1,
+    paddingLeft: 4,
+    gap: 2,
+  },
+  upscaleOptionTitle: {
+    color: '#E2E8F0',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  upscaleOptionTitleActive: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+  },
+  upscaleOptionDesc: {
+    color: '#94A3B8',
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  upscaleCheck: {
+    color: COLORS.accent,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  upscaleFallbackText: {
+    color: '#FBBF24',
+    fontSize: 11,
+    lineHeight: 15,
+    paddingHorizontal: 10,
+    paddingTop: 6,
+    paddingBottom: 4,
+    borderTopWidth: 1,
+    borderTopColor: '#1E1E2E',
   },
   epNavBtn: {
     backgroundColor: 'rgba(15, 18, 26, 0.65)',

@@ -1,10 +1,11 @@
-import React, { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
+import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import {
   EmbeddedAudioTrack,
   VideoSurfaceHandle,
   VideoSurfaceProps,
 } from './VideoSurface.types';
+import { Anime4kWebGl2Upscaler } from '../utils/anime4kWebGl2';
 
 const HLS_CDN_URLS = [
   'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js',
@@ -151,6 +152,8 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
       playbackRate,
       preferredQuality = 1080,
       initialPositionSec = 0,
+      upscaleMode = 'eco',
+      onUpscaleStatusChange,
       onProgress,
       onReady,
       onBufferingChange,
@@ -161,6 +164,12 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
     ref
   ) => {
     const videoRef = useRef<any>(null);
+    const canvasRef = useRef<any>(null);
+    const upscalerRef = useRef<Anime4kWebGl2Upscaler | null>(null);
+    const lastUpscalerUriRef = useRef<string>('');
+    const [upscaleCanvasActive, setUpscaleCanvasActive] = useState<boolean>(false);
+    const onUpscaleStatusChangeRef = useRef(onUpscaleStatusChange);
+    onUpscaleStatusChangeRef.current = onUpscaleStatusChange;
     const hlsInstanceRef = useRef<any>(null);
     const preferredQualityRef = useRef<'auto' | number>(preferredQuality);
     preferredQualityRef.current = preferredQuality;
@@ -326,16 +335,52 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
       }
     }, [playing, uri]);
 
+    useEffect(() => {
+      const videoEl = videoRef.current;
+      const canvasEl = canvasRef.current;
+      if (upscaleMode === 'off' || !videoEl || !canvasEl || !uri) {
+        upscalerRef.current?.setMode('off');
+        setUpscaleCanvasActive(false);
+        onUpscaleStatusChangeRef.current?.({ active: false, outputHeight: null });
+        return;
+      }
+      if (!upscalerRef.current) {
+        upscalerRef.current = new Anime4kWebGl2Upscaler(videoEl, canvasEl, (info) => {
+          setUpscaleCanvasActive(info.active);
+          onUpscaleStatusChangeRef.current?.(info);
+        });
+      }
+      if (lastUpscalerUriRef.current !== uri) {
+        lastUpscalerUriRef.current = uri;
+        upscalerRef.current.resetForNewSource();
+      }
+      upscalerRef.current.setMode(upscaleMode);
+      if (Number(videoEl.readyState || 0) >= 2) {
+        upscalerRef.current.renderOnce();
+      }
+    }, [upscaleMode, uri]);
+
+    useEffect(() => {
+      return () => {
+        if (upscalerRef.current) {
+          upscalerRef.current.destroy();
+          upscalerRef.current = null;
+        }
+      };
+    }, []);
+
     return (
       <View style={styles.container}>
         {React.createElement('video', {
           ref: videoRef,
           playsInline: true,
+          crossOrigin: 'anonymous',
           style: {
             width: '100%',
             height: '100%',
             objectFit: 'contain',
             backgroundColor: '#000000',
+            opacity: upscaleCanvasActive ? 0 : 1,
           },
           onLoadedMetadata: (e: any) => {
             const el = e.currentTarget;
@@ -359,6 +404,13 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
               const p = el.play?.();
               if (p && typeof p.catch === 'function') p.catch(() => {});
             }
+            upscalerRef.current?.renderOnce();
+          },
+          onLoadedData: () => {
+            upscalerRef.current?.renderOnce();
+          },
+          onSeeked: () => {
+            upscalerRef.current?.renderOnce();
           },
           onResize: (e: any) => {
             const vh = Number(e?.currentTarget?.videoHeight || 0);
@@ -366,6 +418,7 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
               knownHeightsRef.current = [vh];
               onQualitiesChangedRef.current?.({ heights: [vh], activeHeight: vh });
             }
+            upscalerRef.current?.renderOnce();
           },
           onTimeUpdate: (e: any) => {
             const el = e.currentTarget;
@@ -379,6 +432,20 @@ export const VideoSurface = forwardRef<VideoSurfaceHandle, VideoSurfaceProps>(
             if (usingHlsJsRef.current) return;
             onBufferingChange?.(false);
             onError('Не удалось воспроизвести видеопоток. Проверьте URL или формат (.mp4 / .m3u8).');
+          },
+        })}
+        {React.createElement('canvas', {
+          ref: canvasRef,
+          style: {
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            pointerEvents: 'none',
+            backgroundColor: '#000000',
+            display: upscaleCanvasActive ? 'block' : 'none',
           },
         })}
       </View>

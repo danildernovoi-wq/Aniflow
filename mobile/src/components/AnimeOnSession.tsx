@@ -45,6 +45,7 @@ const SNIFFER_BEFORE_LOAD_JS = `
   if (window.__aniflowAoHooked) return;
   window.__aniflowAoHooked = true;
   window.__aniflowAoResolvedEp = 0;
+  window.__aniflowEpConfirmedFor = 0;
 
   function post(payload) {
     try {
@@ -52,11 +53,37 @@ const SNIFFER_BEFORE_LOAD_JS = `
     } catch (e) {}
   }
 
-  function extractReqEpisode(rawBody) {
+  function extractReqEpisode(rawBody, url) {
     try {
       if (typeof rawBody === 'string' && rawBody) {
-        var parsed = JSON.parse(rawBody);
-        return Number(parsed && parsed.episode) || 0;
+        var trimmed = rawBody.trim();
+        if (trimmed.charAt(0) === '{') {
+          var parsed = JSON.parse(trimmed);
+          var jsonEp = Number(
+            parsed && (
+              parsed.episode ||
+              parsed.episode_number ||
+              parsed.episodeNumber ||
+              parsed.ep ||
+              parsed.number
+            )
+          );
+          if (jsonEp > 0) return jsonEp;
+        }
+        var formMatch = rawBody.match(/(?:^|&)(?:episode|episode_number|ep)=(\\d+)/i);
+        if (formMatch) return Number(formMatch[1]) || 0;
+      } else if (rawBody && typeof URLSearchParams === 'function' && rawBody instanceof URLSearchParams) {
+        var spEp = Number(rawBody.get('episode') || rawBody.get('episode_number') || rawBody.get('ep'));
+        if (spEp > 0) return spEp;
+      } else if (rawBody && typeof FormData === 'function' && rawBody instanceof FormData && typeof rawBody.get === 'function') {
+        var fdEp = Number(rawBody.get('episode') || rawBody.get('episode_number') || rawBody.get('ep'));
+        if (fdEp > 0) return fdEp;
+      }
+    } catch (e) {}
+    try {
+      if (typeof url === 'string' && url) {
+        var urlMatch = url.match(/[?&](?:episode|ep)=(\\d+)/i);
+        if (urlMatch) return Number(urlMatch[1]) || 0;
       }
     } catch (e) {}
     return 0;
@@ -112,11 +139,31 @@ const SNIFFER_BEFORE_LOAD_JS = `
 
   function handleResolvePayload(status, json, reqEp) {
     if (status >= 200 && status < 300 && json && typeof json.hls_url === 'string' && json.hls_url) {
-      var epNum = Number(reqEp) || Number(json.episode) || 0;
-      window.__aniflowAoResolvedEp = epNum || window.__aniflowTargetEp || 0;
+      var epNum =
+        Number(reqEp) ||
+        Number(json.episode || json.episode_number || json.episodeNumber || json.ep) ||
+        0;
+      var targetEp = Number(window.__aniflowTargetEp) || 0;
+      if (epNum > 0 && targetEp > 0 && epNum !== targetEp) {
+        if (!window.__aniflowExpanded) {
+          silenceAndReleaseVideos();
+        }
+        return;
+      }
+      if (
+        epNum === 0 &&
+        targetEp > 0 &&
+        !window.__aniflowExpanded &&
+        window.__aniflowEpConfirmedFor !== targetEp
+      ) {
+        silenceAndReleaseVideos();
+        return;
+      }
+      var finalEp = epNum || targetEp || 0;
+      window.__aniflowAoResolvedEp = finalEp;
       post({
         type: 'animeon-resolve',
-        episode: epNum,
+        episode: finalEp,
         status: status,
         data: {
           hls_url: json.hls_url,
@@ -147,7 +194,7 @@ const SNIFFER_BEFORE_LOAD_JS = `
         return Promise.resolve(new Response('', { status: 204 }));
       }
       var isResolve = url.indexOf('/api/playback/resolve') !== -1;
-      var reqEp = isResolve ? extractReqEpisode(init && init.body) : 0;
+      var reqEp = isResolve ? extractReqEpisode(init && init.body, url) : 0;
       if (isResolve) {
         post({ type: 'animeon-status', text: 'Запрос 1080p потока AnimeOn 2.0…' });
       }
@@ -182,7 +229,7 @@ const SNIFFER_BEFORE_LOAD_JS = `
       return;
     }
     if (xhr.__aniflowAoUrl && xhr.__aniflowAoUrl.indexOf('/api/playback/resolve') !== -1) {
-      var reqEp = extractReqEpisode(body);
+      var reqEp = extractReqEpisode(body, xhr.__aniflowAoUrl);
       post({ type: 'animeon-status', text: 'Запрос 1080p потока AnimeOn 2.0…' });
       xhr.addEventListener('load', function() {
         try {
@@ -208,9 +255,11 @@ function buildSnifferDriverBootJs(episode: number, isExpanded: boolean): string 
   window.__aniflowExpanded = ${isExpanded ? 'true' : 'false'};
 
   if (typeof window.__aniflowSetTarget !== 'function') {
+    window.__aniflowEpConfirmedFor = 0;
     window.__aniflowState = {
       startedAt: Date.now(),
       clickedEpFor: 0,
+      clickedEpAt: 0,
       navigatedEp: 0,
       lastPlayClickAt: 0,
       sentLoginReq: false,
@@ -222,8 +271,10 @@ function buildSnifferDriverBootJs(episode: number, isExpanded: boolean): string 
       window.__aniflowExpanded = Boolean(nextExpanded);
       if (changed) {
         window.__aniflowAoResolvedEp = 0;
+        window.__aniflowEpConfirmedFor = 0;
         window.__aniflowState.startedAt = Date.now();
         window.__aniflowState.clickedEpFor = 0;
+        window.__aniflowState.clickedEpAt = 0;
         window.__aniflowState.navigatedEp = 0;
         window.__aniflowState.lastPlayClickAt = 0;
         window.__aniflowState.sentLoginReq = false;
@@ -272,6 +323,14 @@ function buildSnifferDriverBootJs(episode: number, isExpanded: boolean): string 
     var ariaPrefix = document.querySelector('button[aria-label^="Серия ' + targetEp + ' "]');
     if (ariaPrefix) return ariaPrefix;
     return null;
+  }
+
+  function isEpisodeButtonActive(btn) {
+    if (!btn) return false;
+    if (btn.getAttribute('aria-pressed') === 'true') return true;
+    if (btn.getAttribute('aria-current') === 'true') return true;
+    if (btn.getAttribute('data-active') === 'true') return true;
+    return /(?:^|\\s)bg-primary(?:\\s|$|\\/)/.test(String(btn.className || ''));
   }
 
   function findPosterOverlay() {
@@ -334,29 +393,53 @@ function buildSnifferDriverBootJs(episode: number, isExpanded: boolean): string 
         }
       }
 
-      // Step B: Select exact episode via data-episode
+      // Step B: Select and confirm exact episode via data-episode before allowing overlay click
       var epBtn = findEpisodeButton(targetEp);
       var overlay = findPosterOverlay();
       var overlayEp = parseOverlayEpisode(overlay);
 
-      if (epBtn && st.clickedEpFor !== targetEp && overlayEp !== targetEp) {
-        st.clickedEpFor = targetEp;
-        post({ type: 'animeon-status', text: 'Выбираем серию ' + targetEp + '…' });
-        realClick(epBtn);
-        return;
-      }
-
-      if (!epBtn && document.querySelector('button[data-episode]') && st.navigatedEp !== targetEp) {
-        st.navigatedEp = targetEp;
-        post({ type: 'animeon-status', text: 'Переходим к серии ' + targetEp + '…' });
-        window.location.assign(window.location.pathname + '?episode=' + targetEp + '&source=animeon');
-        return;
-      }
-
-      // Step C: Click poster overlay div (REAL play trigger setting nL=true in 83968.js!)
-      if (overlay) {
-        if (overlayEp > 0 && overlayEp !== targetEp && epBtn) {
+      if (epBtn) {
+        if (
+          overlayEp === targetEp ||
+          (st.clickedEpFor === targetEp &&
+            (isEpisodeButtonActive(epBtn) ||
+              (Date.now() - st.clickedEpAt >= 450 && (overlayEp === 0 || overlayEp === targetEp))))
+        ) {
+          window.__aniflowEpConfirmedFor = targetEp;
+        } else if (
+          st.clickedEpFor !== targetEp ||
+          (Date.now() - st.clickedEpAt >= 1800 && overlayEp !== targetEp && !isEpisodeButtonActive(epBtn))
+        ) {
           st.clickedEpFor = targetEp;
+          st.clickedEpAt = Date.now();
+          window.__aniflowEpConfirmedFor = 0;
+          post({ type: 'animeon-status', text: 'Выбираем серию ' + targetEp + '…' });
+          realClick(epBtn);
+          return;
+        } else {
+          return;
+        }
+      } else {
+        if (document.querySelector('button[data-episode]') && st.navigatedEp !== targetEp) {
+          st.navigatedEp = targetEp;
+          window.__aniflowEpConfirmedFor = 0;
+          post({ type: 'animeon-status', text: 'Переходим к серии ' + targetEp + '…' });
+          window.location.assign(window.location.pathname + '?episode=' + targetEp + '&source=animeon');
+          return;
+        }
+        if (overlayEp === targetEp) {
+          window.__aniflowEpConfirmedFor = targetEp;
+        } else if (overlayEp === 0 && !document.querySelector('button[data-episode]') && elapsed >= 1500) {
+          window.__aniflowEpConfirmedFor = targetEp;
+        }
+      }
+
+      // Step C: Click poster overlay div only after target episode is confirmed
+      if (overlay && window.__aniflowEpConfirmedFor === targetEp) {
+        if (overlayEp > 0 && overlayEp !== targetEp && epBtn) {
+          window.__aniflowEpConfirmedFor = 0;
+          st.clickedEpFor = targetEp;
+          st.clickedEpAt = Date.now();
           realClick(epBtn);
           return;
         }

@@ -693,6 +693,8 @@ const styles = StyleSheet.create({
   },
   filterScroll: {
     flexGrow: 0,
+    flexShrink: 0,
+    minHeight: 46,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.border,
     marginTop: 6,
@@ -700,11 +702,12 @@ const styles = StyleSheet.create({
   },
   filterRow: {
     flexDirection: 'row',
+    alignItems: 'center',
     paddingHorizontal: 18,
     gap: 22,
   },
   filterTab: {
-    paddingVertical: 11,
+    paddingVertical: 12,
     borderBottomWidth: 2,
     borderBottomColor: 'transparent',
   },
@@ -714,6 +717,7 @@ const styles = StyleSheet.create({
   filterTabText: {
     color: COLORS.textSecondary,
     fontSize: 14,
+    lineHeight: 20,
     fontWeight: '500',
   },
   filterTabTextActive: {

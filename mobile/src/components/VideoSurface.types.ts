@@ -1,3 +1,5 @@
+import type { UpscaleMode } from '../types/anime';
+
 export interface EmbeddedAudioTrack {
   id: string;
   label: string;
@@ -19,6 +21,12 @@ export interface VideoSurfaceProps {
   preferredQuality?: 'auto' | number;
   preferredAudioTrackName?: string;
   initialPositionSec?: number;
+  upscaleMode?: UpscaleMode;
+  onUpscaleStatusChange?: (info: {
+    active: boolean;
+    outputHeight: number | null;
+    fallbackReason?: string;
+  }) => void;
   onProgress: (currentTimeSec: number, durationSec: number) => void;
   onReady: (durationSec: number, embeddedAudioTracks: EmbeddedAudioTrack[]) => void;
   onBufferingChange?: (buffering: boolean) => void;
