@@ -1,9 +1,9 @@
 #version 300 es
-precision highp float;
-in vec2 v_uv;
+precision mediump float;
+in highp vec2 v_uv;
 out vec4 fragColor;
 uniform sampler2D u_tex0;
-uniform vec2 u_pt0;
+uniform highp vec2 u_pt0;
 #define __TEXOFF0(o) texture(u_tex0, v_uv + (o) * u_pt0)
 
 #define go_0(x_off, y_off) (__TEXOFF0(vec2(x_off, y_off)))

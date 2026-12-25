@@ -1,12 +1,12 @@
 #version 300 es
-precision highp float;
-in vec2 v_uv;
+precision mediump float;
+in highp vec2 v_uv;
 out vec4 fragColor;
 uniform sampler2D u_tex0;
-uniform vec2 u_pt0;
+uniform highp vec2 u_pt0;
 uniform sampler2D u_tex1;
-uniform vec2 u_pt1;
-uniform vec2 u_size1;
+uniform highp vec2 u_pt1;
+uniform highp vec2 u_size1;
 
 vec4 hook() {
     vec2 f0 = fract(v_uv * u_size1);

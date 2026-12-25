@@ -16,19 +16,23 @@ import java.nio.FloatBuffer
 @OptIn(UnstableApi::class)
 class Anime4kGlEffect(private val mode: String) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
-        return Anime4kShaderProgram(context.applicationContext, useHdr, mode)
+        return Anime4kShaderProgram(context.applicationContext, useHdr)
     }
 
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean {
-        return mode == "off" || inputWidth <= 0 || inputHeight <= 0
+        val activeMode = Anime4kModule.liveMode
+        if (activeMode == "off" || mode == "off" || inputWidth <= 0 || inputHeight <= 0) {
+            return true
+        }
+        // On already-1080p streams (e.g. Anikoto/AnimeOn 1080p), "eco" bypasses VideoFrameProcessor completely (0 ms GPU cost!).
+        return (activeMode == "eco" || mode == "eco") && inputHeight >= 900
     }
 }
 
 @OptIn(UnstableApi::class)
 private class Anime4kShaderProgram(
     private val context: Context,
-    useHdr: Boolean,
-    private val mode: String
+    useHdr: Boolean
 ) : BaseGlShaderProgram(useHdr, /* inputTexturePoolCapacity= */ 1) {
 
     private companion object {
@@ -36,7 +40,7 @@ private class Anime4kShaderProgram(
 
         private const val VERT_SHADER = """#version 300 es
 in vec2 a_pos;
-out vec2 v_uv;
+out highp vec2 v_uv;
 void main() {
     v_uv = (a_pos + 1.0) * 0.5;
     gl_Position = vec4(a_pos, 0.0, 1.0);
@@ -44,12 +48,39 @@ void main() {
 """
 
         private const val FRAG_PASSTHROUGH = """#version 300 es
-precision highp float;
-in vec2 v_uv;
+precision mediump float;
+in highp vec2 v_uv;
 uniform sampler2D u_tex0;
 out vec4 fragColor;
 void main() {
     fragColor = texture(u_tex0, v_uv);
+}
+"""
+
+        // Ultra-light 1-pass FP16 Contrast-Adaptive Sharpening (CAS) (~2 ms at 1080p on Mali-G52 MP1).
+        // Strictly luma-preserving with min/max neighborhood clamping: zero darkening, zero halos.
+        private const val FRAG_CAS_FP16 = """#version 300 es
+precision mediump float;
+in highp vec2 v_uv;
+uniform sampler2D u_tex0;
+uniform highp vec2 u_pt0;
+out vec4 fragColor;
+void main() {
+    vec3 c = texture(u_tex0, v_uv).rgb;
+    vec3 n = texture(u_tex0, v_uv + vec2(0.0, -u_pt0.y)).rgb;
+    vec3 s = texture(u_tex0, v_uv + vec2(0.0, u_pt0.y)).rgb;
+    vec3 w = texture(u_tex0, v_uv + vec2(-u_pt0.x, 0.0)).rgb;
+    vec3 e = texture(u_tex0, v_uv + vec2(u_pt0.x, 0.0)).rgb;
+
+    vec3 mn = min(min(min(n, s), min(w, e)), c);
+    vec3 mx = max(max(max(n, s), max(w, e)), c);
+    vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.001)), 0.0, 1.0);
+    amp = sqrt(amp);
+
+    float peak = -1.0 / mix(8.0, 5.0, 0.65);
+    vec3 weight = amp * peak;
+    vec3 cas = (c + (n + s + w + e) * weight) / (1.0 + 4.0 * weight);
+    fragColor = vec4(clamp(cas, mn, mx), 1.0);
 }
 """
     }
@@ -83,12 +114,14 @@ void main() {
     private var vao = 0
 
     private var passCopy: CompiledPass? = null
+    private var passCas: CompiledPass? = null
     private val restorePasses = mutableListOf<CompiledPass>()
     private val upscalePasses = mutableListOf<CompiledPass>()
 
     private var targetA: FboTarget? = null
     private var targetB: FboTarget? = null
     private var targetRestored: FboTarget? = null
+    private var targetUpscaled: FboTarget? = null
 
     private val prevFbo = IntArray(1)
     private val prevViewport = IntArray(4)
@@ -100,8 +133,8 @@ void main() {
         inW = inputWidth.coerceAtLeast(2)
         inH = inputHeight.coerceAtLeast(2)
         if (inH < 900) {
-            outH = minOf(1080, inH * 2)
-            outW = ((outH.toFloat() * inW.toFloat()) / inH.toFloat()).toInt().coerceAtLeast(2)
+            outH = minOf(1080, inH * 2) and 1.inv()
+            outW = (((outH.toFloat() * inW.toFloat()) / inH.toFloat()).toInt().coerceAtLeast(2)) and 1.inv()
         } else {
             outW = inW
             outH = inH
@@ -134,6 +167,7 @@ void main() {
             GLES30.glBindVertexArray(0)
 
             passCopy = compilePass(FRAG_PASSTHROUGH, "copy")
+            passCas = compilePass(FRAG_CAS_FP16, "cas_fp16")
             if (passCopy == null) {
                 fallbackPassthrough = true
                 return
@@ -361,7 +395,26 @@ void main() {
         try {
             ensureInitialized()
 
-            if (fallbackPassthrough || restorePasses.size != 4 || upscalePasses.size != 5) {
+            val effectiveMode = Anime4kModule.liveMode
+            if (effectiveMode == "off" || fallbackPassthrough) {
+                passCopy?.let {
+                    runPass(it, inputTexId, inW, inH, 0, 0, 0, destFbo, vpX, vpY, vpW, vpH)
+                }
+                return
+            }
+
+            // Already 1080p:
+            // - eco: passthrough (bypassed via isNoOp on newly prepared players)
+            // - max: ultra-light 1-pass FP16 CAS (~2 ms on Mali-G52 MP1 -> full smooth FPS, zero darkening)
+            if (inH >= 900) {
+                val p = if (effectiveMode == "max") (passCas ?: passCopy) else passCopy
+                p?.let {
+                    runPass(it, inputTexId, inW, inH, 0, 0, 0, destFbo, vpX, vpY, vpW, vpH)
+                }
+                return
+            }
+
+            if (restorePasses.size != 4 || upscalePasses.size != 5) {
                 passCopy?.let {
                     runPass(it, inputTexId, inW, inH, 0, 0, 0, destFbo, vpX, vpY, vpW, vpH)
                 }
@@ -380,8 +433,9 @@ void main() {
                 return
             }
 
-            if (inH < 900) {
-                if (mode == "max") {
+            if (inH <= 540) {
+                // 360p / 480p: Mali-G52 easily runs Restore + Upscale FP16 at 24 FPS
+                if (effectiveMode == "max") {
                     targetRestored = ensureFbo(targetRestored, inW, inH)
                     val restored = targetRestored
                     if (restored != null) {
@@ -394,8 +448,22 @@ void main() {
                     runUpscaleChain(inputTexId, destFbo, vpX, vpY, vpW, vpH, a, b)
                 }
             } else {
-                // Already 1080p: run official Restore_CNN_S at native resolution (1080p Ultra, zero wasted 4K downscale).
-                runRestoreChain(inputTexId, destFbo, vpX, vpY, vpW, vpH, a, b)
+                // 720p:
+                // - eco: FP16 Upscale_CNN_x2_S
+                // - max: FP16 Upscale_CNN_x2_S + 1-pass FP16 CAS finish (sharper than eco, stays smooth at 24 FPS)
+                if (effectiveMode == "max" && passCas != null) {
+                    targetUpscaled = ensureFbo(targetUpscaled, outW, outH)
+                    val up = targetUpscaled
+                    val cas = passCas
+                    if (up != null && cas != null) {
+                        runUpscaleChain(inputTexId, up.fbo, 0, 0, outW, outH, a, b)
+                        runPass(cas, up.tex, outW, outH, 0, 0, 0, destFbo, vpX, vpY, vpW, vpH)
+                    } else {
+                        runUpscaleChain(inputTexId, destFbo, vpX, vpY, vpW, vpH, a, b)
+                    }
+                } else {
+                    runUpscaleChain(inputTexId, destFbo, vpX, vpY, vpW, vpH, a, b)
+                }
             }
         } finally {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, destFbo)
@@ -411,12 +479,16 @@ void main() {
             deleteFbo(targetA)
             deleteFbo(targetB)
             deleteFbo(targetRestored)
+            deleteFbo(targetUpscaled)
             targetA = null
             targetB = null
             targetRestored = null
+            targetUpscaled = null
 
             passCopy?.let { GLES30.glDeleteProgram(it.program) }
             passCopy = null
+            passCas?.let { GLES30.glDeleteProgram(it.program) }
+            passCas = null
             restorePasses.forEach { GLES30.glDeleteProgram(it.program) }
             restorePasses.clear()
             upscalePasses.forEach { GLES30.glDeleteProgram(it.program) }

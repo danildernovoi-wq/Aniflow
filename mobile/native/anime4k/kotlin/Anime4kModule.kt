@@ -23,14 +23,14 @@ class Anime4kModule(reactContext: ReactApplicationContext) :
 
     companion object {
         private const val TAG = "Anime4kModule"
-    }
 
-    @Volatile
-    private var currentMode: String = "eco"
+        @Volatile
+        var liveMode: String = "eco"
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val trackedViews = WeakHashMap<VideoView, Boolean>()
-    private val lastAppliedByPlayerHash = WeakHashMap<Player, String>()
+    private val lastAppliedByPlayer = WeakHashMap<Player, String>()
 
     override fun getName(): String = "Anime4kUpscaler"
 
@@ -51,7 +51,7 @@ class Anime4kModule(reactContext: ReactApplicationContext) :
                 VideoManager.unregisterListener(this)
             } catch (_: Throwable) {}
             trackedViews.clear()
-            lastAppliedByPlayerHash.clear()
+            lastAppliedByPlayer.clear()
         }
         super.invalidate()
     }
@@ -60,10 +60,10 @@ class Anime4kModule(reactContext: ReactApplicationContext) :
         mainHandler.post {
             trackedViews[videoView] = true
             allVideoViews.forEach { trackedViews[it] = true }
-            applyModeToView(videoView, forceRefresh = false)
+            applyModeToViewIfIdle(videoView)
             // videoPlayer attaches asynchronously right after VideoView registration
-            mainHandler.postDelayed({ applyModeToView(videoView, forceRefresh = false) }, 250L)
-            mainHandler.postDelayed({ applyModeToView(videoView, forceRefresh = false) }, 750L)
+            mainHandler.postDelayed({ applyModeToViewIfIdle(videoView) }, 120L)
+            mainHandler.postDelayed({ applyModeToViewIfIdle(videoView) }, 350L)
         }
     }
 
@@ -81,12 +81,20 @@ class Anime4kModule(reactContext: ReactApplicationContext) :
         }
     }
 
-    private fun applyModeToView(view: VideoView, forceRefresh: Boolean) {
+    /**
+     * Media3 requires ExoPlayer.setVideoEffects() to be called BEFORE prepare() (STATE_IDLE).
+     * Calling it mid-playback is unsupported and can freeze or ignore mode switches.
+     * For already-prepared players, liveMode updates the shader per frame immediately,
+     * and JS remounts VideoSurface cleanly when the user switches modes.
+     */
+    private fun applyModeToViewIfIdle(view: VideoView) {
         try {
             val exo: ExoPlayer = view.videoPlayer?.player ?: return
-            val mode = currentMode
-            val prev = lastAppliedByPlayerHash[exo]
-            if (!forceRefresh && prev == mode) {
+            val mode = liveMode
+            if (exo.playbackState != Player.STATE_IDLE) {
+                return
+            }
+            if (lastAppliedByPlayer[exo] == mode) {
                 return
             }
             val effects: List<Effect> = if (mode == "off") {
@@ -95,26 +103,18 @@ class Anime4kModule(reactContext: ReactApplicationContext) :
                 listOf(Anime4kGlEffect(mode))
             }
             exo.setVideoEffects(effects)
-            lastAppliedByPlayerHash[exo] = mode
-
-            if (forceRefresh && exo.playbackState != Player.STATE_IDLE && exo.playbackState != Player.STATE_ENDED) {
-                val pos = exo.currentPosition
-                if (pos >= 0L) {
-                    exo.seekTo(pos)
-                }
-            }
+            lastAppliedByPlayer[exo] = mode
         } catch (t: Throwable) {
-            Log.w(TAG, "Failed to apply Anime4K mode '$currentMode'", t)
+            Log.w(TAG, "Failed to apply Anime4K mode '$liveMode'", t)
         }
     }
 
     @ReactMethod
     fun setMode(mode: String, promise: Promise) {
-        val next = normalizeMode(mode)
-        currentMode = next
+        liveMode = normalizeMode(mode)
         mainHandler.post {
             trackedViews.keys.toList().forEach { view ->
-                applyModeToView(view, forceRefresh = true)
+                applyModeToViewIfIdle(view)
             }
             promise.resolve(true)
         }
@@ -124,7 +124,7 @@ class Anime4kModule(reactContext: ReactApplicationContext) :
     fun applyNow(promise: Promise) {
         mainHandler.post {
             trackedViews.keys.toList().forEach { view ->
-                applyModeToView(view, forceRefresh = false)
+                applyModeToViewIfIdle(view)
             }
             promise.resolve(true)
         }

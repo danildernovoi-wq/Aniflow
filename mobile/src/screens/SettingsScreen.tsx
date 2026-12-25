@@ -25,12 +25,12 @@ const UPSCALE_OPTIONS: ReadonlyArray<{
   {
     mode: 'eco',
     title: 'Экономный',
-    desc: 'Anime4K CNN (720p→1080p / 1080p Ultra, не греет телефон)',
+    desc: 'Anime4K 720p→1080p (на 1080p не нагружает GPU)',
   },
   {
     mode: 'max',
     title: 'Максимум',
-    desc: 'Реставрация + Anime4K CNN (убирает мыло и сжатие)',
+    desc: '720p→1080p + чёткость, на 1080p лёгкий Ultra-шейдер',
   },
 ];
 

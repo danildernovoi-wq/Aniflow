@@ -1,5 +1,6 @@
 import { Platform } from 'react-native';
 import { Directory, File as ExpoFile, Paths } from 'expo-file-system';
+import { decodeSubtitleBuffer, repairCyrillicMojibake } from '../utils/subtitles';
 
 const OPENSUBTITLES_API_BASE = 'https://api.opensubtitles.com/api/v1';
 const OPENSUBTITLES_REST_ORG = 'https://rest.opensubtitles.org/search';
@@ -586,7 +587,7 @@ export async function downloadOpenSubtitleFile(params: {
         if (cachedText.trim()) {
           return {
             fileName: safeName,
-            rawContent: cachedText.replace(/^\uFEFF/, ''),
+            rawContent: repairCyrillicMojibake(cachedText.replace(/^\uFEFF/, '')),
             cachedUri: cachedFile.uri,
           };
         }
@@ -625,7 +626,13 @@ export async function downloadOpenSubtitleFile(params: {
   if (!fileRes.ok) {
     throw new Error(`Ошибка загрузки файла субтитров (HTTP ${fileRes.status})`);
   }
-  const rawContent = (await fileRes.text()).replace(/^\uFEFF/, '');
+  let rawContent = '';
+  try {
+    const buf = await fileRes.arrayBuffer();
+    rawContent = decodeSubtitleBuffer(buf);
+  } catch {
+    rawContent = repairCyrillicMojibake((await fileRes.text()).replace(/^\uFEFF/, ''));
+  }
 
   // Save into device cache directory on Android/iOS
   let cachedUri: string | undefined;

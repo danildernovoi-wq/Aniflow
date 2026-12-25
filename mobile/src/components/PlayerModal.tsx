@@ -69,7 +69,13 @@ import {
   extractYouTubeId,
   normalizeEmbedUrl,
 } from '../utils/streamUrl';
-import { detectSubtitleFormat, findActiveCues, parseSubtitles } from '../utils/subtitles';
+import {
+  decodeSubtitleBuffer,
+  detectSubtitleFormat,
+  findActiveCues,
+  parseSubtitles,
+} from '../utils/subtitles';
+import { setNativeAnime4kMode } from '../utils/anime4kNative';
 import {
   buildFilteredMasterPlaylist,
   ParsedHlsMaster,
@@ -1048,7 +1054,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   useEffect(() => {
     let cancelled = false;
     const refUrl =
-      activeSource?.referenceVttUrlByAudio?.[selectedAudio] || activeSource?.referenceVttUrl;
+      activeSource?.referenceVttUrlByAudio?.[selectedAudio] ||
+      activeSource?.referenceVttUrl ||
+      activeSource?.referenceVttUrlByAudio?.['JP'] ||
+      activeSource?.referenceVttUrlByAudio?.['EN'];
     if (!refUrl) {
       setReferenceCues([]);
       return;
@@ -1131,7 +1140,12 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             Object.keys(subHeaders).length > 0 ? { headers: subHeaders } : undefined
           );
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          rawText = await res.text();
+          try {
+            const buf = await res.arrayBuffer();
+            rawText = decodeSubtitleBuffer(buf);
+          } catch {
+            rawText = await res.text();
+          }
         }
         if (cancelled) return;
         const rawCues = parseSubtitles(rawText);
@@ -1176,6 +1190,121 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     activeSource?.headers,
     currentVariant?.headers,
     streamHeaders,
+  ]);
+
+  const handleAutoTranslateEnToRu = useCallback(async () => {
+    if (!anime || translatingSubs) return;
+    try {
+      setTranslatingSubs(true);
+      let sourceCues: SubtitleCue[] = referenceCues;
+
+      // 1) If no stream-native EN cues, try any loaded English track in subtitleTracks
+      if (sourceCues.length === 0) {
+        const enTrack = subtitleTracks.find(
+          (t) =>
+            t.lang?.toLowerCase() === 'en' ||
+            /english|англ/i.test(t.label || '')
+        );
+        if (enTrack) {
+          if (enTrack.alignedCues && enTrack.alignedCues.length > 0) {
+            sourceCues = enTrack.alignedCues;
+          } else if (enTrack.rawContent) {
+            sourceCues = parseSubtitles(enTrack.rawContent);
+          } else if (enTrack.url) {
+            setSubLoadStatus('Загружаем английские субтитры для перевода...');
+            const res = await fetch(enTrack.url, enTrack.headers ? { headers: enTrack.headers } : undefined);
+            if (res.ok) {
+              let raw = '';
+              try {
+                raw = decodeSubtitleBuffer(await res.arrayBuffer());
+              } catch {
+                raw = await res.text();
+              }
+              sourceCues = parseSubtitles(raw);
+            }
+          }
+        }
+      }
+
+      // 2) Fallback: automatically fetch English subtitles from the waterfall sources
+      if (sourceCues.length === 0) {
+        setSubLoadStatus('Ищем английские субтитры для автоперевода...');
+        const q = anime.titleEn || anime.titleRomaji || anime.titleRu;
+        const found = await searchSubtitlesWaterfall({
+          apiKey: openSubtitlesApiKey,
+          malId: anime.malId,
+          query: q,
+          titleEn: anime.titleEn,
+          titleRomaji: anime.titleRomaji,
+          titleRu: anime.titleRu,
+          episode,
+          serverUrl,
+          language: 'en',
+        });
+        if (found.results.length > 0) {
+          const topEn = found.results[0];
+          setSubLoadStatus(`Скачиваем EN сабы (${topEn.release}) для перевода...`);
+          const dl = await downloadOpenSubtitleFile({
+            apiKey: openSubtitlesApiKey,
+            fileId: topEn.fileId,
+            fileName: topEn.fileName,
+            directDownloadUrl: topEn.directDownloadUrl,
+          });
+          sourceCues = parseSubtitles(dl.rawContent);
+        }
+      }
+
+      if (sourceCues.length === 0) {
+        setSubLoadStatus('Не удалось найти EN субтитры для автоперевода этой серии.');
+        return;
+      }
+
+      setSubLoadStatus(`Переводим ${sourceCues.length} фраз EN→RU...`);
+      const trId = `auto-tr-en-ru-${episode}`;
+      const applyTr = (cues: SubtitleCue[]) => {
+        const trTrack: SubtitleTrack = {
+          id: trId,
+          lang: 'ru',
+          label: 'Русские (автоперевод EN→RU)',
+          format: 'vtt',
+          alignedCues: cues,
+        };
+        setSubtitleTracks((prev) => [
+          trTrack,
+          ...prev.filter((p) => p.id !== trId),
+        ]);
+        setSelectedSubId(trId);
+        subsEnabledPrefRef.current = true;
+        setSubtitlesEnabled(true);
+        savePreferredSubtitlesEnabledForAnime(anime.malId, true).catch(() => {});
+        setSubtitleOffsetSec(0);
+      };
+
+      const full = await translateCuesEnToRu(sourceCues, serverUrl, applyTr, {
+        animeTitle: anime.titleRu,
+        descriptionRu: anime.descriptionRu,
+        aiApiKey: aiTranslateApiKey,
+      });
+      if (full.length > 0) {
+        applyTr(full);
+        setSubLoadStatus(`Переведено фраз EN→RU: ${full.length}`);
+      } else {
+        setSubLoadStatus('Не удалось перевести EN субтитры.');
+      }
+    } catch (err: any) {
+      setSubLoadStatus(err?.message || 'Не удалось перевести EN субтитры');
+    } finally {
+      setTranslatingSubs(false);
+    }
+  }, [
+    anime,
+    episode,
+    translatingSubs,
+    referenceCues,
+    subtitleTracks,
+    openSubtitlesApiKey,
+    serverUrl,
+    aiTranslateApiKey,
   ]);
 
   const activeSubtitleText = useMemo(() => {
@@ -2611,12 +2740,12 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                     {
                       mode: 'eco' as UpscaleMode,
                       title: 'Экономный',
-                      desc: 'Anime4K CNN (720p→1080p / 1080p Ultra)',
+                      desc: 'Anime4K 720p→1080p (на 1080p не нагружает GPU)',
                     },
                     {
                       mode: 'max' as UpscaleMode,
                       title: 'Максимум',
-                      desc: 'Реставрация + Anime4K CNN',
+                      desc: '720p→1080p + чёткость, на 1080p лёгкий Ultra-шейдер',
                     },
                   ] as const
                 ).map((item) => {
@@ -2627,7 +2756,19 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                       style={[styles.upscaleOption, active && styles.upscaleOptionActive]}
                       onPress={(e) => {
                         e.stopPropagation?.();
-                        onChangeUpscaleMode?.(item.mode);
+                        if (item.mode !== upscaleMode) {
+                          onChangeUpscaleMode?.(item.mode);
+                          if (Platform.OS === 'android') {
+                            const nowPos = videoRef.current?.getCurrentTime() ?? currentTimeSec;
+                            if (nowPos > 0.5) {
+                              setResumePositionSec(nowPos);
+                            }
+                            setNativeAnime4kMode(item.mode);
+                            setTimeout(() => {
+                              setPlayerResetKey((k) => k + 1);
+                            }, 40);
+                          }
+                        }
                         setUpscaleMenuOpen(false);
                       }}
                     >
@@ -3294,6 +3435,20 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
               {subLoadStatus ? <Text style={styles.subStatusText}>{subLoadStatus}</Text> : null}
 
+              <TouchableOpacity
+                style={[styles.uploadFileBtn, { marginTop: 8, borderColor: COLORS.accent }]}
+                disabled={translatingSubs}
+                onPress={handleAutoTranslateEnToRu}
+              >
+                <Text style={styles.uploadFileBtnText}>
+                  {translatingSubs
+                    ? '⏳ Переводим EN→RU...'
+                    : referenceCues.length > 0
+                    ? `🌐 Перевести EN → RU (${referenceCues.length} фраз)`
+                    : '🌐 Перевести EN → RU (автопоиск EN сабов)'}
+                </Text>
+              </TouchableOpacity>
+
               <Text style={styles.sectionLabel}>
                 Сдвиг тайминга: {subtitleOffsetSec > 0 ? `+${subtitleOffsetSec}` : subtitleOffsetSec}{' '}
                 сек{' '}
@@ -3467,64 +3622,6 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                   <Text style={styles.inlineAddBtnText}>Загрузить</Text>
                 </TouchableOpacity>
               </View>
-
-              {referenceCues.length > 0 && (
-                <TouchableOpacity
-                  style={styles.uploadFileBtn}
-                  disabled={translatingSubs}
-                  onPress={async () => {
-                    try {
-                      setTranslatingSubs(true);
-                      setSubLoadStatus(
-                        `Переводим ${referenceCues.length} фраз EN→RU (тайминг 1:1)...`
-                      );
-                      const trId = `auto-tr-en-ru-${episode}`;
-                      const applyTr = (cues: SubtitleCue[]) => {
-                        const trTrack: SubtitleTrack = {
-                          id: trId,
-                          lang: 'ru',
-                          label: 'Русские (автоперевод EN→RU)',
-                          format: 'vtt',
-                          alignedCues: cues,
-                        };
-                        setSubtitleTracks((prev) => [
-                          trTrack,
-                          ...prev.filter((p) => p.id !== trId),
-                        ]);
-                        setSelectedSubId(trId);
-                        setSubtitlesEnabled(true);
-                        setSubtitleOffsetSec(0);
-                      };
-                      const full = await translateCuesEnToRu(
-                        referenceCues,
-                        serverUrl,
-                        applyTr,
-                        {
-                          animeTitle: anime?.titleRu,
-                          descriptionRu: anime?.descriptionRu,
-                          aiApiKey: aiTranslateApiKey,
-                        }
-                      );
-                      if (full.length > 0) {
-                        applyTr(full);
-                        setSubLoadStatus(
-                          `Переведено фраз EN→RU: ${full.length} (синхронно 1:1)`
-                        );
-                      }
-                    } catch {
-                      setSubLoadStatus('Не удалось перевести EN субтитры');
-                    } finally {
-                      setTranslatingSubs(false);
-                    }
-                  }}
-                >
-                  <Text style={styles.uploadFileBtnText}>
-                    {translatingSubs
-                      ? '⏳ Переводим EN→RU...'
-                      : `🌐 Перевести встроенные EN сабы на русский (${referenceCues.length} фраз)`}
-                  </Text>
-                </TouchableOpacity>
-              )}
 
               <Text style={styles.sectionLabel}>
                 Резерв: YummyAnime (плеер со встроенными RU субтитрами)

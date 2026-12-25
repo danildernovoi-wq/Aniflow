@@ -51,6 +51,7 @@ import {
   WatchProgress,
 } from './src/types/anime';
 import { ParsedPlaylistEpisode } from './src/utils/playlistParser';
+import { setNativeAnime4kMode } from './src/utils/anime4kNative';
 
 type TabKey = 'catalog' | 'library' | 'settings';
 
@@ -178,6 +179,7 @@ export default function App() {
           loadUserRatings(),
         ]);
       setServerConfig(cfg);
+      setNativeAnime4kMode(cfg.upscaleMode || 'eco');
       setFavorites(favs);
       setWatchHistory(hist);
       setCustomLinks(links);
@@ -392,10 +394,19 @@ export default function App() {
         animeonAccessToken: (nextConfig.animeonAccessToken || '').trim(),
         animeonLoggedIn: Boolean(nextConfig.animeonLoggedIn),
         animeonUserLabel: String(nextConfig.animeonUserLabel || ''),
+        upscaleMode:
+          nextConfig.upscaleMode === 'off' ||
+          nextConfig.upscaleMode === 'max' ||
+          nextConfig.upscaleMode === 'eco'
+            ? nextConfig.upscaleMode
+            : 'eco',
       };
       setServerConfig(clean);
+      setNativeAnime4kMode(clean.upscaleMode || 'eco');
       await saveServerConfig(clean);
-      await refreshServerHealth(clean);
+      if (clean.serverUrl) {
+        await refreshServerHealth(clean);
+      }
     },
     [refreshServerHealth]
   );
