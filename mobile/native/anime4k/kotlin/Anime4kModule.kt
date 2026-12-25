@@ -7,6 +7,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.Effect
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
@@ -82,7 +83,7 @@ class Anime4kModule(reactContext: ReactApplicationContext) :
 
     private fun applyModeToView(view: VideoView, forceRefresh: Boolean) {
         try {
-            val exo = view.videoPlayer?.player ?: return
+            val exo: ExoPlayer = view.videoPlayer?.player ?: return
             val mode = currentMode
             val prev = lastAppliedByPlayerHash[exo]
             if (!forceRefresh && prev == mode) {

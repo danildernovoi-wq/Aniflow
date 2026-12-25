@@ -6,20 +6,26 @@ const {
   withDangerousMod,
 } = require('@expo/config-plugins');
 
-const MEDIA3_EFFECT_DEP = 'implementation("androidx.media3:media3-effect:1.9.1")';
+const MEDIA3_VERSION = '1.9.1';
+const MEDIA3_DEPS = [
+  { key: 'androidx.media3:media3-effect:', line: `implementation("androidx.media3:media3-effect:${MEDIA3_VERSION}")` },
+  { key: 'androidx.media3:media3-exoplayer:', line: `implementation("androidx.media3:media3-exoplayer:${MEDIA3_VERSION}")` },
+];
 const PACKAGE_IMPORT = 'import com.aniflow.player.upscaler.Anime4kPackage';
 const PACKAGE_ADD = 'add(Anime4kPackage())';
 
 function addGradleDependency(contents) {
-  if (contents.includes('androidx.media3:media3-effect:')) {
+  const missing = MEDIA3_DEPS.filter((d) => !contents.includes(d.key)).map((d) => `    ${d.line}`);
+  if (missing.length === 0) {
     return contents;
   }
+  const block = missing.join('\n');
   const match = contents.match(/dependencies\s*\{/);
   if (!match) {
-    return `${contents}\ndependencies {\n    ${MEDIA3_EFFECT_DEP}\n}\n`;
+    return `${contents}\ndependencies {\n${block}\n}\n`;
   }
   const idx = match.index + match[0].length;
-  return `${contents.slice(0, idx)}\n    ${MEDIA3_EFFECT_DEP}${contents.slice(idx)}`;
+  return `${contents.slice(0, idx)}\n${block}${contents.slice(idx)}`;
 }
 
 function registerPackageInMainApplication(contents) {
