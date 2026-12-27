@@ -710,6 +710,29 @@ export async function fetchAnimeByMalId(malId: string): Promise<AnimeItem | null
             .replace(/<[^>]+>/g, '')
             .trim();
           const uhd = item.coverImage?.extraLarge || item.coverImage?.large || '';
+          const GENRE_RU_MAP: Record<string, string> = {
+            Action: 'Экшен',
+            Adventure: 'Приключения',
+            Comedy: 'Комедия',
+            Drama: 'Драма',
+            Ecchi: 'Этти',
+            Fantasy: 'Фэнтези',
+            Horror: 'Ужасы',
+            'Mahou Shoujo': 'Махо-сёдзё',
+            Mecha: 'Меха',
+            Music: 'Музыка',
+            Mystery: 'Тайна',
+            Psychological: 'Психологическое',
+            Romance: 'Романтика',
+            'Sci-Fi': 'Фантастика',
+            'Slice of Life': 'Повседневность',
+            Sports: 'Спорт',
+            Supernatural: 'Сверхъестественное',
+            Thriller: 'Триллер',
+          };
+          const mappedGenres = Array.isArray(item.genres)
+            ? item.genres.map((g: string) => GENRE_RU_MAP[g] || g)
+            : [];
           return {
             id: String(item.id),
             malId: String(item.idMal || malId),
@@ -729,7 +752,7 @@ export async function fetchAnimeByMalId(malId: string): Promise<AnimeItem | null
             episodesTotal: total,
             episodesAired: aired,
             descriptionRu: rawDesc || 'Описание отсутствует.',
-            genres: Array.isArray(item.genres) ? item.genres : [],
+            genres: mappedGenres,
           };
         }
       }

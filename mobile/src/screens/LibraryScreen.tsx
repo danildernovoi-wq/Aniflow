@@ -9,7 +9,8 @@ import {
   View,
 } from 'react-native';
 import { resolveAnimePoster } from '../api/catalog';
-import { COLORS, formatTime } from '../theme/colors';
+import { COLORS, formatTime, getRatingColor } from '../theme/colors';
+import { dedupeWatchHistoryByFranchise } from '../utils/franchiseSeasons';
 import { AnimeItem, CoverQualityMode, WatchProgress } from '../types/anime';
 
 interface LibraryScreenProps {
@@ -67,15 +68,17 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const [editingRatingMalId, setEditingRatingMalId] = useState<string | null>(null);
 
   const activeHistory = useMemo(() => {
-    return Object.values(watchHistory)
-      .filter((item) => !watchedIds.has(item.malId))
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const active = Object.values(watchHistory).filter(
+      (item) => !watchedIds.has(item.malId)
+    );
+    return dedupeWatchHistoryByFranchise(active);
   }, [watchHistory, watchedIds]);
 
   const watchedHistory = useMemo(() => {
-    return Object.values(watchHistory)
-      .filter((item) => watchedIds.has(item.malId))
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const watched = Object.values(watchHistory).filter((item) =>
+      watchedIds.has(item.malId)
+    );
+    return dedupeWatchHistoryByFranchise(watched);
   }, [watchHistory, watchedIds]);
 
   const ratingTabs = useMemo(() => {
@@ -129,6 +132,10 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     const myRating = userRatings[item.malId];
     const isEditingRating = isWatchedTab && editingRatingMalId === item.malId;
 
+    const displayTitle = item.franchiseTitle || item.animeTitle;
+    const seasonPrefix =
+      item.seasonNumber && item.seasonNumber > 0 ? `${item.seasonNumber} сезон • ` : '';
+
     return (
       <View style={styles.rowCardWrap}>
         <TouchableOpacity style={styles.rowCard} onPress={() => onOpenHistoryDetail(item)}>
@@ -136,12 +143,12 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           <View style={styles.rowBody}>
             <Text style={styles.historyDateText}>{formatHistoryDate(item.updatedAt)}</Text>
             <Text numberOfLines={2} style={styles.rowTitle}>
-              {item.animeTitle}
+              {displayTitle}
             </Text>
             <Text style={styles.rowSub}>
               {item.positionSec <= 0 && item.durationSec <= 0
-                ? `Серия ${item.episode} • 00:00 • ${item.preferredAudio}`
-                : `Последняя: Серия ${item.episode} • ${formatTime(item.positionSec)}${
+                ? `${seasonPrefix}Серия ${item.episode} • 00:00 • ${item.preferredAudio}`
+                : `${seasonPrefix}Серия ${item.episode} • ${formatTime(item.positionSec)}${
                     item.durationSec > 0 ? ` / ${formatTime(item.durationSec)}` : ''
                   } • ${item.preferredAudio}`}
             </Text>
@@ -373,8 +380,10 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                     </Text>
                   ) : null}
                   <Text style={styles.favMeta}>
-                    ★ {item.score > 0 ? item.score.toFixed(1) : '—'} •{' '}
-                    {item.episodesTotal || item.episodesAired || 1} эп.
+                    <Text style={{ color: getRatingColor(item.score), fontWeight: '700' }}>
+                      ★ {item.score > 0 ? item.score.toFixed(1) : '—'}
+                    </Text>{' '}
+                    • {item.episodesTotal || item.episodesAired || 1} эп.
                   </Text>
                 </View>
                 <TouchableOpacity

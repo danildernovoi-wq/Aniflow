@@ -39,19 +39,33 @@ import {
 } from '../api/subtitlesClient';
 import {
   getPreferredAudioForAnime,
+  getPreferredJpSourceForAnime,
   getPreferredRuStudioForAnime,
   getPreferredSubtitlesEnabledForAnime,
   getSubtitleOffsetForAudio,
   savePreferredAudioForAnime,
+  savePreferredJpSourceForAnime,
   savePreferredRuStudioForAnime,
   savePreferredSubtitlesEnabledForAnime,
   saveSubtitleOffsetForAudio,
 } from '../storage/appStorage';
+import {
+  fetchAnimeEpisodeMeta,
+  getNextNonFillerEpisode,
+} from '../api/episodeMetaClient';
+import { fetchAnimeFranchise } from '../api/franchiseClient';
+import {
+  FranchiseSeasonInfo,
+  getFranchiseSeasonInfo,
+  getMainSeasonNodes,
+} from '../utils/franchiseSeasons';
 import { COLORS, formatTime } from '../theme/colors';
 import {
+  AnimeEpisodeMeta,
   AnimeItem,
   AnimeOnResolved,
   EpisodeSource,
+  FranchiseNode,
   RuVoiceOption,
   SubtitleCue,
   SubtitleTrack,
@@ -83,6 +97,10 @@ import {
   writeLocalFilteredMaster,
 } from '../utils/hlsMasterFilter';
 import { fetchSkipTimes, SkipInterval } from '../utils/skipTimesClient';
+import {
+  detectRepeatedSubtitleIntervals,
+  mergeSkipIntervals,
+} from '../utils/recapSubtitleDetector';
 import { alignSubtitlesToReference } from '../utils/subtitleAutoSync';
 import { translateCuesEnToRu } from '../utils/subtitleTranslator';
 import { findThumbnailCue, parseThumbnailVtt, ThumbnailCue } from '../utils/thumbnails';
@@ -105,9 +123,16 @@ interface PlayerModalProps {
   animeonLoggedIn?: boolean;
   serverUrl?: string;
   upscaleMode?: UpscaleMode;
+  skipFillers?: boolean;
   onChangeUpscaleMode?: (mode: UpscaleMode) => void;
   onClose: () => void;
   onChangeEpisode: (nextEpisode: number) => void;
+  onAdvanceToNextSeason?: (
+    nextSeasonMalId: string,
+    nextSeasonNumber: number,
+    franchiseInfo: FranchiseSeasonInfo,
+    fallbackNode?: FranchiseNode
+  ) => void;
   onSaveProgress: (progress: WatchProgress) => void;
   onSaveCustomSource: (source: EpisodeSource) => void;
 }
@@ -132,9 +157,11 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   animeonLoggedIn = false,
   serverUrl = '',
   upscaleMode = 'eco',
+  skipFillers = false,
   onChangeUpscaleMode,
   onClose,
   onChangeEpisode,
+  onAdvanceToNextSeason,
   onSaveProgress,
   onSaveCustomSource,
 }) => {
@@ -162,6 +189,44 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [playerResetKey, setPlayerResetKey] = useState<number>(0);
   const [controlsVisible, setControlsVisible] = useState<boolean>(true);
+  const [showRemainingTime, setShowRemainingTime] = useState<boolean>(false);
+  const [screenLocked, setScreenLocked] = useState<boolean>(false);
+  const [unlockHintVisible, setUnlockHintVisible] = useState<boolean>(false);
+  const unlockHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flashUnlockHint = useCallback(() => {
+    setUnlockHintVisible(true);
+    if (unlockHintTimerRef.current) clearTimeout(unlockHintTimerRef.current);
+    unlockHintTimerRef.current = setTimeout(() => {
+      unlockHintTimerRef.current = null;
+      setUnlockHintVisible(false);
+    }, 1800);
+  }, []);
+
+  const toggleUnlockHint = useCallback(() => {
+    if (unlockHintTimerRef.current) {
+      clearTimeout(unlockHintTimerRef.current);
+      unlockHintTimerRef.current = null;
+    }
+    setUnlockHintVisible((prev) => {
+      if (prev) return false;
+      unlockHintTimerRef.current = setTimeout(() => {
+        unlockHintTimerRef.current = null;
+        setUnlockHintVisible(false);
+      }, 1800);
+      return true;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!visible) {
+      setScreenLocked(false);
+      setUnlockHintVisible(false);
+      if (unlockHintTimerRef.current) {
+        clearTimeout(unlockHintTimerRef.current);
+        unlockHintTimerRef.current = null;
+      }
+    }
+  }, [visible]);
   const [isSpeed2x, setIsSpeed2x] = useState<boolean>(false);
   const skipToggleAfterLongPressRef = useRef<boolean>(false);
   const [seekStreakBadge, setSeekStreakBadge] = useState<{
@@ -236,7 +301,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const aoFilteredKeyRef = useRef<string>('');
   const [aoTrackName, setAoTrackName] = useState<string | null>(null);
   const [aoStatusText, setAoStatusText] = useState<string>('');
+  const [episodeMeta, setEpisodeMeta] = useState<AnimeEpisodeMeta | null>(null);
   const [skipIntervals, setSkipIntervals] = useState<SkipInterval[]>([]);
+  const [subRecapIntervals, setSubRecapIntervals] = useState<SkipInterval[]>([]);
+  const cuesHistoryCacheRef = useRef<Map<string, SubtitleCue[]>>(new Map());
   const [skipAutoVisible, setSkipAutoVisible] = useState<boolean>(false);
   const skipAutoKeyRef = useRef<string>('');
   const skipAutoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1367,14 +1435,42 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     return findActiveCues(parsedCues, currentTimeSec, subtitleOffsetSec);
   }, [subtitlesEnabled, parsedCues, currentTimeSec, subtitleOffsetSec]);
 
+  // Cache loaded subtitle cues & detect repeated dialogue/flashbacks from episode N-1 (0 ms, works offline/in RF)
+  useEffect(() => {
+    if (!visible || !anime?.malId || parsedCues.length < 15) {
+      setSubRecapIntervals([]);
+      return;
+    }
+    const cache = cuesHistoryCacheRef.current;
+    const key = `${anime.malId}:${episode}`;
+    cache.set(key, parsedCues);
+    if (cache.size > 8) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey) cache.delete(oldestKey);
+    }
+    if (episode >= 2) {
+      const prevCues = cache.get(`${anime.malId}:${episode - 1}`);
+      if (prevCues && prevCues.length >= 15) {
+        const detected = detectRepeatedSubtitleIntervals(parsedCues, prevCues);
+        setSubRecapIntervals(detected);
+        return;
+      }
+    }
+    setSubRecapIntervals([]);
+  }, [visible, anime?.malId, episode, parsedCues]);
+
+  const allSkipIntervals = useMemo(() => {
+    return mergeSkipIntervals(skipIntervals, subRecapIntervals);
+  }, [skipIntervals, subRecapIntervals]);
+
   const activeSkipInterval = useMemo(() => {
-    if (!currentStreamUri || isEmbedMode || skipIntervals.length === 0) return null;
+    if (!currentStreamUri || isEmbedMode || allSkipIntervals.length === 0) return null;
     return (
-      skipIntervals.find(
+      allSkipIntervals.find(
         (it) => currentTimeSec >= it.startTime && currentTimeSec < it.endTime - 1.5
       ) || null
     );
-  }, [currentStreamUri, isEmbedMode, skipIntervals, currentTimeSec]);
+  }, [currentStreamUri, isEmbedMode, allSkipIntervals, currentTimeSec]);
 
   useEffect(() => {
     if (!activeSkipInterval || !anime) {
@@ -1399,28 +1495,94 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     }
   }, [activeSkipInterval, anime?.malId, episode]);
 
+  const fillerSet = useMemo(() => {
+    return new Set<number>(episodeMeta?.fillerEpisodes || []);
+  }, [episodeMeta]);
+
+  const [seasonInfo, setSeasonInfo] = useState<FranchiseSeasonInfo | null>(null);
+  const [seasonList, setSeasonList] = useState<FranchiseNode[]>([]);
+
+  useEffect(() => {
+    if (!visible || !anime?.malId) {
+      setSeasonInfo(null);
+      setSeasonList([]);
+      return;
+    }
+    let cancelled = false;
+    fetchAnimeFranchise(anime.malId, serverUrl)
+      .then((nodes) => {
+        if (cancelled) return;
+        setSeasonList(getMainSeasonNodes(nodes, anime.malId));
+        setSeasonInfo(getFranchiseSeasonInfo(nodes, anime.malId, anime.titleRu));
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSeasonInfo(null);
+          setSeasonList([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, anime?.malId, anime?.titleRu, serverUrl]);
+
+  const currentEpMeta = useMemo(() => {
+    return episodeMeta?.episodes?.find((e) => e.episode === episode) || null;
+  }, [episodeMeta, episode]);
+
+  const nextPlayableEp = useMemo(() => {
+    return getNextNonFillerEpisode(episode, totalEpisodes, fillerSet, Boolean(skipFillers));
+  }, [episode, totalEpisodes, fillerSet, skipFillers]);
+
+  const canAdvanceToNextSeason =
+    nextPlayableEp === null &&
+    Boolean(seasonInfo?.nextNode && onAdvanceToNextSeason);
+
   const persistCurrentProgress = useCallback(
     (posSec: number, durSec: number, audioKey: string, offsetSec: number) => {
       if (!anime) return;
       const cleanPos = Math.max(0, Math.floor(posSec));
       const cleanDur = Math.max(0, Math.floor(durSec));
-      // If less than 2 minutes remain (and episode is longer than 3 min) and there is a next episode,
-      // save the NEXT episode at 00:00 so "Продолжить просмотр", Library, and the anime page advance automatically.
-      const shouldAdvanceToNext =
-        episode < totalEpisodes &&
-        cleanDur > 180 &&
-        cleanDur - cleanPos <= 120;
-      if (shouldAdvanceToNext) {
+      const franchiseFields = seasonInfo
+        ? {
+            franchiseKey: seasonInfo.franchiseKey,
+            franchiseTitle: seasonInfo.franchiseTitle,
+            seasonNumber: seasonInfo.currentSeasonNumber,
+          }
+        : {};
+      // If less than 2 minutes remain (and episode is longer than 3 min):
+      // - if there is a next episode in this season, advance to it at 00:00
+      // - else if there is a next main TV season, advance directly to Season N+1 Episode 1 at 00:00
+      const isNearEnd = cleanDur > 180 && cleanDur - cleanPos <= 120;
+      if (isNearEnd && nextPlayableEp !== null) {
         onSaveProgress({
           malId: anime.malId,
           animeTitle: anime.titleRu,
           posterUrl: anime.posterUrl,
-          episode: episode + 1,
+          episode: nextPlayableEp,
           positionSec: 0,
           durationSec: 0,
           preferredAudio: audioKey,
           subtitleOffsetSec: Number(offsetSec.toFixed(1)),
           updatedAt: Date.now(),
+          ...franchiseFields,
+        });
+        return;
+      }
+      if (isNearEnd && nextPlayableEp === null && seasonInfo?.nextNode) {
+        onSaveProgress({
+          malId: seasonInfo.nextNode.malId,
+          animeTitle: seasonInfo.nextNode.titleRu || anime.titleRu,
+          posterUrl: seasonInfo.nextNode.posterUrl || anime.posterUrl,
+          episode: 1,
+          positionSec: 0,
+          durationSec: 0,
+          preferredAudio: audioKey,
+          subtitleOffsetSec: Number(offsetSec.toFixed(1)),
+          updatedAt: Date.now(),
+          franchiseKey: seasonInfo.franchiseKey,
+          franchiseTitle: seasonInfo.franchiseTitle,
+          seasonNumber: seasonInfo.nextSeasonNumber || seasonInfo.currentSeasonNumber + 1,
         });
         return;
       }
@@ -1434,9 +1596,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         preferredAudio: audioKey,
         subtitleOffsetSec: Number(offsetSec.toFixed(1)),
         updatedAt: Date.now(),
+        ...franchiseFields,
       });
     },
-    [anime, episode, totalEpisodes, onSaveProgress]
+    [anime, episode, nextPlayableEp, onSaveProgress, seasonInfo]
   );
 
   const handleProgress = useCallback(
@@ -1976,13 +2139,18 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       .then(async (opts) => {
         if (cancelled) return;
         setRuVoiceOptions(opts);
-        const [prefAudio, prefStudio] = await Promise.all([
+        const [prefAudio, prefStudio, prefJpSrc] = await Promise.all([
           getPreferredAudioForAnime(anime.malId),
           getPreferredRuStudioForAnime(anime.malId),
+          getPreferredJpSourceForAnime(anime.malId),
         ]);
         if (cancelled) return;
         const normPref = prefAudio === 'AO' ? 'RU' : prefAudio;
         preferredAudioRef.current = normPref;
+
+        const ruOnlyOpts = opts.filter((o) => !o.isOriginalJp);
+        const jpCvhOpt = opts.find((o) => o.isOriginalJp && o.jpSourceKind === 'cvh');
+        const jpAoOpt = opts.find((o) => o.isOriginalJp && o.jpSourceKind === 'animeon');
 
         if (opts.length === 0) {
           ruAutoResolvingRef.current = false;
@@ -2007,16 +2175,59 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           const curTracks = currentSourceRef.current?.tracks || {};
           const noAnikotoTracks = !curTracks.EN?.length && !curTracks.JP?.length;
 
+          // Respect explicit per-title Japanese source preference (CVH 1080p / AnimeOn 1080p)
+          if (normPref === 'JP') {
+            if (prefJpSrc === 'cvh' && jpCvhOpt) {
+              ruAutoAppliedEpRef.current = epTag;
+              ruAutoResolvingRef.current = true;
+              clearPlayerErrorNow();
+              await handleSelectRuVoiceRef.current?.(jpCvhOpt, false, false);
+              return;
+            }
+            if (
+              prefJpSrc === 'animeon' &&
+              jpAoOpt &&
+              Platform.OS !== 'web' &&
+              animeonLoggedIn
+            ) {
+              ruAutoAppliedEpRef.current = epTag;
+              ruAutoResolvingRef.current = true;
+              clearPlayerErrorNow();
+              await handleSelectRuVoiceRef.current?.(jpAoOpt, false, false);
+              return;
+            }
+            if ((anikotoFailedRef.current || noAnikotoTracks) && jpCvhOpt) {
+              ruAutoAppliedEpRef.current = epTag;
+              ruAutoResolvingRef.current = true;
+              clearPlayerErrorNow();
+              await handleSelectRuVoiceRef.current?.(jpCvhOpt, false, false);
+              return;
+            }
+            if (
+              (anikotoFailedRef.current || noAnikotoTracks) &&
+              jpAoOpt &&
+              Platform.OS !== 'web' &&
+              animeonLoggedIn
+            ) {
+              ruAutoAppliedEpRef.current = epTag;
+              ruAutoResolvingRef.current = true;
+              clearPlayerErrorNow();
+              await handleSelectRuVoiceRef.current?.(jpAoOpt, false, false);
+              return;
+            }
+          }
+
           if (anikotoFailedRef.current && noAnikotoTracks) {
+            const fallbackPool = ruOnlyOpts.length > 0 ? ruOnlyOpts : opts;
             ruAutoAppliedEpRef.current = epTag;
             ruAutoResolvingRef.current = true;
             const cleanStudio = (prefStudio || '').replace(/^AO:/i, '').trim();
             const wantedKey = normalizeStudioKey(cleanStudio);
             const chosen =
               (wantedKey &&
-                opts.find((o) => normalizeStudioKey(o.studio) === wantedKey)) ||
-              opts.find((o) => o.isDub) ||
-              opts[0];
+                fallbackPool.find((o) => normalizeStudioKey(o.studio) === wantedKey)) ||
+              fallbackPool.find((o) => o.isDub) ||
+              fallbackPool[0];
             clearPlayerErrorNow();
             if (chosen && handleSelectRuVoiceRef.current) {
               await handleSelectRuVoiceRef.current(chosen, false, false);
@@ -2032,15 +2243,16 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           }
 
           if (normPref === 'RU') {
+            const pool = ruOnlyOpts.length > 0 ? ruOnlyOpts : opts;
             ruAutoAppliedEpRef.current = epTag;
             ruAutoResolvingRef.current = true;
             const cleanStudio = (prefStudio || '').replace(/^AO:/i, '').trim();
             const wantedKey = normalizeStudioKey(cleanStudio);
             const chosen =
               (wantedKey &&
-                opts.find((o) => normalizeStudioKey(o.studio) === wantedKey)) ||
-              opts.find((o) => o.isDub) ||
-              opts[0];
+                pool.find((o) => normalizeStudioKey(o.studio) === wantedKey)) ||
+              pool.find((o) => o.isDub) ||
+              pool[0];
             if (chosen && handleSelectRuVoiceRef.current) {
               await handleSelectRuVoiceRef.current(chosen, false, false);
             } else {
@@ -2049,8 +2261,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           } else if (!normPref) {
             // New anime default is EN -> JP. Only fall back to RU if neither EN nor JP exists and Anikoto finished.
             if (!snifferOpenRef.current && noAnikotoTracks) {
+              const pool = ruOnlyOpts.length > 0 ? ruOnlyOpts : opts;
               ruAutoAppliedEpRef.current = epTag;
-              const bestRu = opts.find((o) => o.isDub) || opts[0];
+              const bestRu = pool.find((o) => o.isDub) || pool[0];
               clearPlayerErrorNow();
               await handleSelectRuVoiceRef.current?.(bestRu, false, false);
             }
@@ -2080,6 +2293,26 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       cancelled = true;
     };
   }, [visible, anime?.malId, episode, serverUrl]);
+
+  // Fetch episode titles (RU/EN), official release schedule & filler flags (cached per malId)
+  useEffect(() => {
+    if (!visible || !anime?.malId) return;
+    let cancelled = false;
+    fetchAnimeEpisodeMeta({
+      malId: anime.malId,
+      titleEn: anime.titleEn,
+      titleRomaji: anime.titleRomaji,
+      totalEpisodes,
+      serverUrl,
+    })
+      .then((meta) => {
+        if (!cancelled) setEpisodeMeta(meta);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, anime?.malId, anime?.titleEn, anime?.titleRomaji, totalEpisodes, serverUrl]);
 
   // Fetch real Opening / Ending / Recap skip timestamps (YummyAnime primary + AniSkip recaps/fallback)
   useEffect(() => {
@@ -2625,9 +2858,11 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                   Boolean(activeRuOpt.directVariants?.some((v) => (v.height || 0) >= 1080))))
             ? ' • 1080p'
             : '';
-      activeVoiceLabel = activeRuOpt.isDub
-        ? `🎙 ${activeRuOpt.studio} (Дубляж)${qualitySuffix}`
-        : `🎙 ${activeRuOpt.studio}${qualitySuffix}`;
+      activeVoiceLabel = activeRuOpt.isOriginalJp
+        ? `🇯🇵 Оригинал (${activeRuOpt.jpSourceKind === 'animeon' ? 'AnimeOn 2.0' : 'CVH'})${qualitySuffix}`
+        : activeRuOpt.isDub
+          ? `🎙 ${activeRuOpt.studio} (Дубляж)${qualitySuffix}`
+          : `🎙 ${activeRuOpt.studio}${qualitySuffix}`;
     } else if (selectedAudio === 'RU' && (ruVoiceLoading || resolvingRuStreamId)) {
       activeVoiceLabel = '🎙 RU загрузка…';
     } else if (selectedAudio === 'EN') {
@@ -2716,9 +2951,14 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         </Text>
         <View style={styles.epMetaRow}>
           <Text style={styles.epSubtitle}>Серия {episode}</Text>
-          {activeSource?.sourceLabel ? (
-            <View style={styles.sourceBadge}>
-              <Text style={styles.sourceBadgeText}>{activeSource.sourceLabel}</Text>
+          {currentEpMeta?.titleRu || currentEpMeta?.titleEn ? (
+            <Text numberOfLines={1} style={styles.epTitleInline}>
+              {currentEpMeta.titleRu || currentEpMeta.titleEn}
+            </Text>
+          ) : null}
+          {fillerSet.has(episode) ? (
+            <View style={styles.epFillerMiniBadge}>
+              <Text style={styles.epFillerMiniBadgeText}>F</Text>
             </View>
           ) : null}
         </View>
@@ -2917,11 +3157,26 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           </View>
         )}
 
-        {Platform.OS !== 'web' && (
-          <TouchableOpacity style={styles.epNavBtn} onPress={toggleOrientation}>
-            <Text style={styles.epNavBtnText}>⛶</Text>
-          </TouchableOpacity>
-        )}
+        <TouchableOpacity
+          style={styles.epNavBtn}
+          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+          onPress={(e) => {
+            e.stopPropagation?.();
+            setQualityMenuOpen(false);
+            setUpscaleMenuOpen(false);
+            setActiveDrawer('none');
+            setControlsVisible(false);
+            setScreenLocked(true);
+            flashUnlockHint();
+          }}
+        >
+          <View style={styles.lockGlyphWrap}>
+            <View style={styles.lockGlyphShackle} />
+            <View style={styles.lockGlyphBody}>
+              <View style={styles.lockGlyphDot} />
+            </View>
+          </View>
+        </TouchableOpacity>
       </View>
     </View>
   );
@@ -3084,7 +3339,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 onBufferingChange={setBuffering}
                 onPlaybackStuck={() => setIsSpeed2x(false)}
                 onEnded={() => {
-                  if (anime && episode < totalEpisodes) {
+                  if (anime && (nextPlayableEp !== null || canAdvanceToNextSeason)) {
                     const endKey = `${anime.malId}:${episode}`;
                     if (autoEndedKeyRef.current === endKey) return;
                     autoEndedKeyRef.current = endKey;
@@ -3099,7 +3354,16 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                     setCurrentTimeSec(0);
                     lastSavedSecRef.current = 0;
                     setPlaying(true);
-                    onChangeEpisode(episode + 1);
+                    if (nextPlayableEp !== null) {
+                      onChangeEpisode(nextPlayableEp);
+                    } else if (seasonInfo?.nextNode && onAdvanceToNextSeason) {
+                      onAdvanceToNextSeason(
+                        seasonInfo.nextNode.malId,
+                        seasonInfo.nextSeasonNumber || seasonInfo.currentSeasonNumber + 1,
+                        seasonInfo,
+                        seasonInfo.nextNode
+                      );
+                    }
                     return;
                   }
                   setPlaying(false);
@@ -3190,9 +3454,18 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                     activeSkipInterval.type === 'ed' &&
                     durationSec > 0 &&
                     activeSkipInterval.endTime >= durationSec - 12 &&
-                    episode < totalEpisodes;
+                    (nextPlayableEp !== null || canAdvanceToNextSeason);
                   if (isEndNextEp) {
-                    onChangeEpisode(episode + 1);
+                    if (nextPlayableEp !== null) {
+                      onChangeEpisode(nextPlayableEp);
+                    } else if (seasonInfo?.nextNode && onAdvanceToNextSeason) {
+                      onAdvanceToNextSeason(
+                        seasonInfo.nextNode.malId,
+                        seasonInfo.nextSeasonNumber || seasonInfo.currentSeasonNumber + 1,
+                        seasonInfo,
+                        seasonInfo.nextNode
+                      );
+                    }
                     return;
                   }
                   const target = Math.max(
@@ -3211,8 +3484,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                   {activeSkipInterval.type === 'ed' &&
                   durationSec > 0 &&
                   activeSkipInterval.endTime >= durationSec - 12 &&
-                  episode < totalEpisodes
-                    ? '⏭ Следующая серия'
+                  (nextPlayableEp !== null || canAdvanceToNextSeason)
+                    ? canAdvanceToNextSeason && seasonInfo?.nextSeasonNumber
+                      ? `⏭ Сезон ${seasonInfo.nextSeasonNumber}, Серия 1`
+                      : '⏭ Следующая серия'
                     : `⏭ ${activeSkipInterval.label}`}
                 </Text>
               </TouchableOpacity>
@@ -3299,14 +3574,25 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                     </TouchableOpacity>
 
                     <TouchableOpacity
-                      disabled={episode >= totalEpisodes}
+                      disabled={nextPlayableEp === null && !canAdvanceToNextSeason}
                       style={[
                         styles.skipCircle,
-                        episode >= totalEpisodes && styles.skipCircleDisabled,
+                        nextPlayableEp === null &&
+                          !canAdvanceToNextSeason &&
+                          styles.skipCircleDisabled,
                       ]}
                       onPress={(e) => {
                         e.stopPropagation?.();
-                        if (episode < totalEpisodes) onChangeEpisode(episode + 1);
+                        if (nextPlayableEp !== null) {
+                          onChangeEpisode(nextPlayableEp);
+                        } else if (seasonInfo?.nextNode && onAdvanceToNextSeason) {
+                          onAdvanceToNextSeason(
+                            seasonInfo.nextNode.malId,
+                            seasonInfo.nextSeasonNumber || seasonInfo.currentSeasonNumber + 1,
+                            seasonInfo,
+                            seasonInfo.nextNode
+                          );
+                        }
                       }}
                     >
                       <View style={styles.epIconRow}>
@@ -3499,13 +3785,64 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                           />
                         </View>
                       </View>
-                      <Text style={styles.timeLabel}>{formatTime(durationSec)}</Text>
+                      <TouchableOpacity
+                        activeOpacity={0.7}
+                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                        onPress={(e) => {
+                          e.stopPropagation?.();
+                          setShowRemainingTime((v) => !v);
+                        }}
+                      >
+                        <Text style={styles.timeLabel}>
+                          {showRemainingTime
+                            ? `-${formatTime(Math.max(0, durationSec - currentTimeSec))}`
+                            : formatTime(durationSec)}
+                        </Text>
+                      </TouchableOpacity>
                     </View>
                   ) : null}
 
                   {renderActionPills()}
                 </View>
               </View>
+            )}
+          </Pressable>
+        )}
+
+        {/* Screen Lock Overlay (blocks accidental taps, unlock pill slightly below center) */}
+        {screenLocked && (
+          <Pressable
+            style={styles.lockScreenOverlay}
+            onPress={toggleUnlockHint}
+          >
+            {unlockHintVisible && (
+              <TouchableOpacity
+                style={[
+                  styles.unlockBtn,
+                  { bottom: activeSubtitleText && subtitlesEnabled ? 108 : 44 },
+                ]}
+                activeOpacity={0.85}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  if (unlockHintTimerRef.current) {
+                    clearTimeout(unlockHintTimerRef.current);
+                    unlockHintTimerRef.current = null;
+                  }
+                  setScreenLocked(false);
+                  setUnlockHintVisible(false);
+                  setControlsVisible(true);
+                }}
+              >
+                <View style={styles.lockOpenWrap}>
+                  <View style={styles.lockOpenShackle}>
+                    <View style={styles.lockOpenCutout} />
+                  </View>
+                  <View style={[styles.lockGlyphBody, styles.lockGlyphBodyUnlock]}>
+                    <View style={[styles.lockGlyphDot, styles.lockGlyphDotUnlock]} />
+                  </View>
+                </View>
+                <Text style={styles.unlockBtnText}>Разблокировать</Text>
+              </TouchableOpacity>
             )}
           </Pressable>
         )}
@@ -3849,33 +4186,86 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           <View style={styles.drawer}>
             <View style={styles.drawerHeader}>
               <Text style={styles.drawerTitle}>
-                Выбор серии ({totalEpisodes})
+                {seasonList.length >= 2 && seasonInfo
+                  ? `Сезон ${seasonInfo.currentSeasonNumber} · Выбор серии (${totalEpisodes})`
+                  : `Выбор серии (${totalEpisodes})`}
               </Text>
               <TouchableOpacity onPress={() => setActiveDrawer('none')}>
                 <Text style={styles.drawerClose}>Закрыть ✕</Text>
               </TouchableOpacity>
             </View>
+            {seasonList.length >= 2 && onAdvanceToNextSeason && seasonInfo && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.seasonDrawerRow}
+                style={styles.seasonDrawerScroll}
+              >
+                {seasonList.map((node, idx) => {
+                  const isCurrentSeason = node.malId === anime?.malId;
+                  return (
+                    <TouchableOpacity
+                      key={`player-season-${node.malId}`}
+                      style={[
+                        styles.seasonDrawerChip,
+                        isCurrentSeason && styles.seasonDrawerChipActive,
+                      ]}
+                      disabled={isCurrentSeason}
+                      onPress={() => {
+                        setActiveDrawer('none');
+                        setResumePositionSec(0);
+                        setCurrentTimeSec(0);
+                        lastSavedSecRef.current = 0;
+                        setPlaying(true);
+                        onAdvanceToNextSeason(node.malId, idx + 1, seasonInfo, node);
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.seasonDrawerChipText,
+                          isCurrentSeason && styles.seasonDrawerChipTextActive,
+                        ]}
+                      >
+                        Сезон {idx + 1}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            )}
             <ScrollView style={styles.drawerScroll}>
               <View style={styles.epDrawerGrid}>
                 {Array.from({ length: totalEpisodes }, (_, i) => i + 1).map((epNum) => {
                   const active = epNum === episode;
+                  const isFiller = fillerSet.has(epNum);
                   return (
                     <TouchableOpacity
                       key={epNum}
-                      style={[styles.epDrawerItem, active && styles.epDrawerItemActive]}
+                      style={[
+                        styles.epDrawerItem,
+                        isFiller && styles.epDrawerItemFiller,
+                        active && styles.epDrawerItemActive,
+                      ]}
                       onPress={() => {
                         setActiveDrawer('none');
                         if (epNum !== episode) onChangeEpisode(epNum);
                       }}
                     >
-                      <Text
-                        style={[
-                          styles.epDrawerItemText,
-                          active && styles.epDrawerItemTextActive,
-                        ]}
-                      >
-                        Серия {epNum}
-                      </Text>
+                      <View style={styles.epDrawerItemRow}>
+                        <Text
+                          style={[
+                            styles.epDrawerItemText,
+                            active && styles.epDrawerItemTextActive,
+                          ]}
+                        >
+                          Серия {epNum}
+                        </Text>
+                        {isFiller && (
+                          <View style={styles.epFillerMiniBadge}>
+                            <Text style={styles.epFillerMiniBadgeText}>F</Text>
+                          </View>
+                        )}
+                      </View>
                     </TouchableOpacity>
                   );
                 })}
@@ -3886,8 +4276,10 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
         {/* Unified Voiceover & Audio Drawer: RU Dub -> EN Dub -> JP Orig -> Other RU Voices */}
         {activeDrawer === 'ru_voice' && (() => {
-          const ruDubOptions = ruVoiceOptions.filter((o) => o.isDub);
-          const ruOtherOptions = ruVoiceOptions.filter((o) => !o.isDub);
+          const ruDubOptions = ruVoiceOptions.filter((o) => !o.isOriginalJp && o.isDub);
+          const ruOtherOptions = ruVoiceOptions.filter((o) => !o.isOriginalJp && !o.isDub);
+          const jpCvhOpt = ruVoiceOptions.find((o) => o.isOriginalJp && o.jpSourceKind === 'cvh');
+          const jpAoOpt = ruVoiceOptions.find((o) => o.isOriginalJp && o.jpSourceKind === 'animeon');
           const hasEn = availableAudioKeys.includes('EN');
           const hasJp = availableAudioKeys.includes('JP');
           const aoFallbackOpt =
@@ -4026,23 +4418,105 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                   </View>
                 )}
 
-                {/* 3. ЯПОНСКИЙ ОРИГИНАЛ */}
-                {hasJp && (
+                {/* 3. ЯПОНСКИЙ ОРИГИНАЛ (Anikoto + CVH 1080p + AnimeOn 2.0 1080p) */}
+                {(hasJp || Boolean(jpCvhOpt) || Boolean(jpAoOpt)) && (
                   <View style={styles.voiceSection}>
                     <Text style={styles.voiceSectionTitle}>🇯🇵 ОРИГИНАЛ</Text>
-                    <TouchableOpacity
-                      style={[styles.ruVoiceRow, selectedAudio === 'JP' && styles.ruVoiceRowActive]}
-                      onPress={() => {
-                        handleSwitchAudio('JP');
-                        setActiveDrawer('none');
-                      }}
-                    >
-                      <View style={styles.ruVoiceRowMeta}>
-                        <Text style={styles.ruVoiceStudioText}>Японский оригинал</Text>
-                        <Text style={styles.ruVoicePlayerText}>Anikoto Direct</Text>
-                      </View>
-                      {selectedAudio === 'JP' && <Text style={styles.ruVoiceActiveMark}>✓</Text>}
-                    </TouchableOpacity>
+                    <View style={styles.ruVoiceList}>
+                      {hasJp && (
+                        <TouchableOpacity
+                          style={[styles.ruVoiceRow, selectedAudio === 'JP' && styles.ruVoiceRowActive]}
+                          onPress={() => {
+                            if (anime) {
+                              savePreferredJpSourceForAnime(anime.malId, 'anikoto').catch(() => {});
+                            }
+                            handleSwitchAudio('JP');
+                            setActiveDrawer('none');
+                          }}
+                        >
+                          <View style={styles.ruVoiceRowMeta}>
+                            <Text style={styles.ruVoiceStudioText}>Японский оригинал</Text>
+                            <Text style={styles.ruVoicePlayerText}>Anikoto Direct</Text>
+                          </View>
+                          <View style={styles.ruVoiceBadges}>
+                            <View style={styles.hdBadge}>
+                              <Text style={styles.hdBadgeText}>1080p</Text>
+                            </View>
+                            {selectedAudio === 'JP' && <Text style={styles.ruVoiceActiveMark}>✓</Text>}
+                          </View>
+                        </TouchableOpacity>
+                      )}
+                      {jpCvhOpt && (
+                        <TouchableOpacity
+                          style={[
+                            styles.ruVoiceRow,
+                            selectedAudio === 'RU' && selectedRuVoiceId === jpCvhOpt.id && styles.ruVoiceRowActive,
+                          ]}
+                          disabled={Boolean(resolvingRuStreamId)}
+                          onPress={async () => {
+                            if (anime) {
+                              userExplicitAudioEpRef.current = `${anime.malId}:${episode}`;
+                              preferredAudioRef.current = 'JP';
+                              savePreferredAudioForAnime(anime.malId, 'JP').catch(() => {});
+                              savePreferredJpSourceForAnime(anime.malId, 'cvh').catch(() => {});
+                            }
+                            await handleSelectRuVoice(jpCvhOpt, true, false);
+                          }}
+                        >
+                          <View style={styles.ruVoiceRowMeta}>
+                            <Text style={styles.ruVoiceStudioText}>Японский оригинал</Text>
+                            <Text style={styles.ruVoicePlayerText}>CVH 1080p (доступно в РФ)</Text>
+                          </View>
+                          <View style={styles.ruVoiceBadges}>
+                            <View style={styles.hdBadge}>
+                              <Text style={styles.hdBadgeText}>1080p</Text>
+                            </View>
+                            {resolvingRuStreamId === jpCvhOpt.id ? (
+                              <ActivityIndicator size="small" color="#FFFFFF" />
+                            ) : selectedAudio === 'RU' && selectedRuVoiceId === jpCvhOpt.id ? (
+                              <Text style={styles.ruVoiceActiveMark}>✓</Text>
+                            ) : null}
+                          </View>
+                        </TouchableOpacity>
+                      )}
+                      {jpAoOpt && (
+                        <TouchableOpacity
+                          style={[
+                            styles.ruVoiceRow,
+                            selectedAudio === 'AO' && selectedRuVoiceId === jpAoOpt.id && styles.ruVoiceRowActive,
+                          ]}
+                          disabled={Boolean(resolvingRuStreamId) || Platform.OS === 'web' || !animeonLoggedIn}
+                          onPress={async () => {
+                            if (anime) {
+                              userExplicitAudioEpRef.current = `${anime.malId}:${episode}`;
+                              preferredAudioRef.current = 'JP';
+                              savePreferredAudioForAnime(anime.malId, 'JP').catch(() => {});
+                              savePreferredJpSourceForAnime(anime.malId, 'animeon').catch(() => {});
+                            }
+                            await handleSelectRuVoice(jpAoOpt, true, false);
+                          }}
+                        >
+                          <View style={styles.ruVoiceRowMeta}>
+                            <Text style={styles.ruVoiceStudioText}>Японский оригинал</Text>
+                            <Text style={styles.ruVoicePlayerText}>
+                              {Platform.OS === 'web'
+                                ? 'AnimeOn 2.0 (1080p) • только на Android'
+                                : animeonLoggedIn
+                                  ? 'AnimeOn 2.0 (1080p)'
+                                  : 'AnimeOn 2.0 (1080p) • войдите в аккаунт'}
+                            </Text>
+                          </View>
+                          <View style={styles.ruVoiceBadges}>
+                            <View style={styles.hdBadge}>
+                              <Text style={styles.hdBadgeText}>1080p</Text>
+                            </View>
+                            {selectedAudio === 'AO' && selectedRuVoiceId === jpAoOpt.id ? (
+                              <Text style={styles.ruVoiceActiveMark}>✓</Text>
+                            ) : null}
+                          </View>
+                        </TouchableOpacity>
+                      )}
+                    </View>
                   </View>
                 )}
 
@@ -4445,11 +4919,12 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   epSubtitle: {
-    color: '#E2E8F0',
+    color: '#F1F5F9',
     fontSize: 12,
-    textShadowColor: 'rgba(0, 0, 0, 0.85)',
+    fontWeight: '600',
+    textShadowColor: 'rgba(0, 0, 0, 0.92)',
     textShadowOffset: { width: 0, height: 1 },
-    textShadowRadius: 3,
+    textShadowRadius: 4,
   },
   sourceBadge: {
     backgroundColor: COLORS.accentSoft,
@@ -4480,6 +4955,37 @@ const styles = StyleSheet.create({
   epListBtnText: {
     color: '#FFFFFF',
     fontSize: 13,
+    fontWeight: '700',
+  },
+  seasonDrawerScroll: {
+    flexGrow: 0,
+    marginBottom: 10,
+  },
+  seasonDrawerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingBottom: 2,
+  },
+  seasonDrawerChip: {
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+    borderRadius: 9,
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  seasonDrawerChipActive: {
+    backgroundColor: COLORS.accent,
+    borderColor: COLORS.accent,
+  },
+  seasonDrawerChipText: {
+    color: COLORS.textSecondary,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  seasonDrawerChipTextActive: {
+    color: '#FFFFFF',
     fontWeight: '700',
   },
   epDrawerGrid: {
@@ -5274,6 +5780,133 @@ const styles = StyleSheet.create({
   snifferToastBtnText: {
     color: '#FFFFFF',
     fontSize: 12,
+    fontWeight: '700',
+  },
+  epTitleInline: {
+    flexShrink: 1,
+    color: '#F1F5F9',
+    fontSize: 11.5,
+    fontWeight: '600',
+    backgroundColor: 'rgba(15, 18, 26, 0.72)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 10,
+    overflow: 'hidden',
+  },
+  epDrawerItemRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+  },
+  epDrawerItemFiller: {
+    borderColor: 'rgba(234, 179, 8, 0.55)',
+    backgroundColor: 'rgba(234, 179, 8, 0.08)',
+  },
+  epFillerMiniBadge: {
+    backgroundColor: 'rgba(234, 179, 8, 0.2)',
+    borderWidth: 1,
+    borderColor: 'rgba(234, 179, 8, 0.65)',
+    borderRadius: 4,
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+    marginLeft: 4,
+  },
+  epFillerMiniBadgeText: {
+    color: '#FACC15',
+    fontSize: 9.5,
+    fontWeight: '800',
+    lineHeight: 11,
+  },
+  lockScreenOverlay: {
+    ...StyleSheet.absoluteFill,
+    zIndex: 90,
+    alignItems: 'center',
+  },
+  unlockBtn: {
+    position: 'absolute',
+    bottom: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 24,
+    backgroundColor: 'rgba(15, 18, 26, 0.92)',
+    borderWidth: 1,
+    borderColor: COLORS.accent,
+  },
+  unlockBtnIcon: {
+    fontSize: 16,
+  },
+  lockGlyphWrap: {
+    width: 16,
+    height: 18,
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+  },
+  lockGlyphShackle: {
+    width: 10,
+    height: 8,
+    borderTopLeftRadius: 5,
+    borderTopRightRadius: 5,
+    borderWidth: 2,
+    borderBottomWidth: 0,
+    borderColor: '#E2E8F0',
+    marginBottom: -1,
+  },
+  lockOpenWrap: {
+    width: 20,
+    height: 19,
+    alignItems: 'flex-start',
+    justifyContent: 'flex-end',
+  },
+  lockOpenShackle: {
+    position: 'relative',
+    width: 10,
+    height: 9,
+    marginLeft: 8,
+    borderTopLeftRadius: 5,
+    borderTopRightRadius: 5,
+    borderWidth: 2,
+    borderBottomWidth: 0,
+    borderColor: '#C4B5FD',
+    marginBottom: -1,
+  },
+  lockOpenCutout: {
+    position: 'absolute',
+    right: -2,
+    bottom: 0,
+    width: 3,
+    height: 4,
+    backgroundColor: 'rgba(15, 18, 26, 0.92)',
+  },
+  lockGlyphBody: {
+    width: 14,
+    height: 10,
+    borderRadius: 3,
+    borderWidth: 2,
+    borderColor: '#E2E8F0',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lockGlyphBodyUnlock: {
+    borderColor: '#C4B5FD',
+  },
+  lockGlyphDot: {
+    width: 2,
+    height: 4,
+    borderRadius: 1,
+    backgroundColor: '#E2E8F0',
+  },
+  lockGlyphDotUnlock: {
+    backgroundColor: '#C4B5FD',
+  },
+  unlockBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13.5,
     fontWeight: '700',
   },
 });

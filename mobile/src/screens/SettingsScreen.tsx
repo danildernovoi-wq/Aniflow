@@ -245,6 +245,58 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         </View>
       </View>
 
+      <View style={[styles.card, styles.cardGap]}>
+        <View style={styles.cardHeader}>
+          <Text style={styles.cardTitle}>Пропускать филлеры</Text>
+          <Text style={config.skipFillers ? styles.statusAccent : styles.statusMuted}>
+            {config.skipFillers ? 'Вкл' : 'Выкл'}
+          </Text>
+        </View>
+
+        <Text style={styles.description}>
+          При включении кнопки «След. серия», автопереход и «Продолжить просмотр» перепрыгивают филлерные серии. Вручную открыть любую серию с меткой F можно всегда.
+        </Text>
+
+        <View style={styles.upscaleList}>
+          {(
+            [
+              {
+                val: false,
+                title: 'Выкл',
+                desc: 'Показывать все серии по порядку (филлеры отмечены буквой F)',
+              },
+              {
+                val: true,
+                title: 'Вкл',
+                desc: 'Автоматически пропускать филлерные серии при переходе вперёд',
+              },
+            ] as const
+          ).map((opt) => {
+            const active = Boolean(config.skipFillers) === opt.val;
+            return (
+              <TouchableOpacity
+                key={`settings-filler-${String(opt.val)}`}
+                style={[styles.upscaleItem, active && styles.upscaleItemActive]}
+                onPress={() => {
+                  if (Boolean(config.skipFillers) !== opt.val) {
+                    onSaveAndTest({ ...config, skipFillers: opt.val });
+                  }
+                }}
+              >
+                {active && <View style={styles.upscaleItemBar} />}
+                <View style={styles.upscaleItemBody}>
+                  <Text style={[styles.upscaleItemTitle, active && styles.upscaleItemTitleActive]}>
+                    {opt.title}
+                  </Text>
+                  <Text style={styles.upscaleItemDesc}>{opt.desc}</Text>
+                </View>
+                {active && <Text style={styles.upscaleItemCheck}>✓</Text>}
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      </View>
+
       <AnimeOnLoginModal
         visible={aoLoginOpen}
         onClose={() => setAoLoginOpen(false)}

@@ -16,12 +16,19 @@ import * as DocumentPicker from 'expo-document-picker';
 import { File as ExpoFile } from 'expo-file-system';
 import {
   ExternalRatings,
+  fetchAnimeByMalId,
   fetchCoverOptionsForAnime,
   fetchExternalRatings,
   resolveAnimePoster,
 } from '../api/catalog';
+import {
+  fetchAnimeEpisodeMeta,
+  formatRussianDate,
+  resolveResumeEpisodeSkippingFillers,
+} from '../api/episodeMetaClient';
 import { fetchServerEpisodes } from '../api/sourceClient';
 import { fetchAnimeFranchise } from '../api/franchiseClient';
+import { isMainSeasonNode } from '../utils/franchiseSeasons';
 import {
   getPreferredAudioForAnime,
   getPreferredRuStudioForAnime,
@@ -30,9 +37,14 @@ import {
   savePreferredAudioForAnime,
   savePreferredRuStudioForAnime,
 } from '../storage/appStorage';
-import { fetchRuVoiceOptions, normalizeStudioKey } from '../utils/ruVoiceResolver';
-import { COLORS, formatTime } from '../theme/colors';
 import {
+  fetchRuVoiceOptions,
+  getCachedRuVoiceOptions,
+  normalizeStudioKey,
+} from '../utils/ruVoiceResolver';
+import { COLORS, formatTime, getRatingColor } from '../theme/colors';
+import {
+  AnimeEpisodeMeta,
   AnimeItem,
   CoverOption,
   CoverQualityMode,
@@ -60,6 +72,7 @@ interface AnimeDetailModalProps {
   customLinks: Record<string, EpisodeSource>;
   coverQualityMode: CoverQualityMode;
   customCovers: Record<string, string>;
+  skipFillers?: boolean;
   onClose: () => void;
   onToggleFavorite: (anime: AnimeItem) => void;
   onToggleWatched?: (anime: AnimeItem) => void;
@@ -87,6 +100,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
   customLinks,
   coverQualityMode,
   customCovers,
+  skipFillers = false,
   onClose,
   onToggleFavorite,
   onToggleWatched,
@@ -108,11 +122,31 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     kpRating: null,
     imdbRating: null,
   });
+  const [episodeMeta, setEpisodeMeta] = useState<AnimeEpisodeMeta | null>(null);
+  const [scheduleModalOpen, setScheduleModalOpen] = useState<boolean>(false);
+  const [posterModalOpen, setPosterModalOpen] = useState<boolean>(false);
+  const [hdPosterLoaded, setHdPosterLoaded] = useState<boolean>(false);
   const [prefAudio, setPrefAudio] = useState<string>('EN');
   const [prefRuStudio, setPrefRuStudio] = useState<string>('');
   const [prefSubsOn, setPrefSubsOn] = useState<boolean | null>(null);
+  const [switchingSeasonId, setSwitchingSeasonId] = useState<string | null>(null);
+  const [loadingVoices, setLoadingVoices] = useState<boolean>(false);
+  const [rootSeasonAnime, setRootSeasonAnime] = useState<AnimeItem | null>(null);
+  const rootSeasonCacheRef = useRef<Record<string, AnimeItem>>({});
+  const lastSelectedStudioRef = useRef<string>('');
+  const franchiseNodesRef = useRef<FranchiseNode[]>([]);
   const timelineScrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
   const timelineScrollXRef = useRef<number>(0);
+
+  useEffect(() => {
+    franchiseNodesRef.current = franchiseNodes;
+  }, [franchiseNodes]);
+
+  useEffect(() => {
+    setSwitchingSeasonId(null);
+    setPosterModalOpen(false);
+    setHdPosterLoaded(false);
+  }, [visible, anime?.malId]);
 
   const scrollTimelineBy = (delta: number) => {
     const nextX = Math.max(0, timelineScrollXRef.current + delta);
@@ -191,15 +225,20 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
         setShowAllFranchise(false);
         return;
       }
-      setLoadingFranchise(true);
-      setShowAllFranchise(false);
+      const alreadyInCurrent = franchiseNodesRef.current.some(
+        (n) => n.malId === anime.malId
+      );
+      if (!alreadyInCurrent) {
+        setLoadingFranchise(true);
+        setShowAllFranchise(false);
+      }
       try {
         const nodes = await fetchAnimeFranchise(anime.malId, serverConfig.serverUrl);
-        if (!cancelled) {
+        if (!cancelled && (nodes.length > 0 || !alreadyInCurrent)) {
           setFranchiseNodes(nodes);
         }
       } catch {
-        if (!cancelled) {
+        if (!cancelled && !alreadyInCurrent) {
           setFranchiseNodes([]);
         }
       } finally {
@@ -236,7 +275,9 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
   const totalEpisodes = useMemo(() => {
     if (!anime) return 1;
     const baseCount =
-      anime.episodesAired > 0
+      anime.episodesTotal > 0 && anime.status !== 'ongoing'
+        ? anime.episodesTotal
+        : anime.episodesAired > 0
         ? Math.max(anime.episodesAired, anime.episodesTotal)
         : anime.episodesTotal > 0
         ? anime.episodesTotal
@@ -247,8 +288,12 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
       (max, k) => Math.max(max, Number(k)),
       0
     );
-    return Math.min(1000, Math.max(1, baseCount, maxServerEp, maxCustomEpisodeNum));
-  }, [anime, serverEpisodes, maxCustomEpisodeNum]);
+    const metaEpCount =
+      anime.kind !== 'movie' && Array.isArray(episodeMeta?.episodes)
+        ? episodeMeta.episodes.length
+        : 0;
+    return Math.min(1000, Math.max(1, baseCount, maxServerEp, maxCustomEpisodeNum, metaEpCount));
+  }, [anime, serverEpisodes, maxCustomEpisodeNum, episodeMeta]);
 
   const episodeNumbers = useMemo(() => {
     return Array.from({ length: totalEpisodes }, (_, i) => i + 1);
@@ -279,6 +324,64 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     return franchiseNodes.findIndex((n) => n.malId === anime.malId);
   }, [franchiseNodes, anime]);
 
+  const seasonNodes = useMemo(() => {
+    return franchiseNodes.filter((n) => isMainSeasonNode(n, anime?.malId));
+  }, [franchiseNodes, anime?.malId]);
+
+  const currentSeasonIdx = useMemo(() => {
+    if (!anime) return -1;
+    return seasonNodes.findIndex((n) => n.malId === anime.malId);
+  }, [seasonNodes, anime?.malId]);
+
+  const hasMultiSeasons = seasonNodes.length >= 2 && currentSeasonIdx >= 0;
+  const currentSeasonNumber = currentSeasonIdx >= 0 ? currentSeasonIdx + 1 : 1;
+  const rootSeasonMalId = hasMultiSeasons ? seasonNodes[0].malId : null;
+
+  useEffect(() => {
+    if (!visible || !anime || !rootSeasonMalId) {
+      setRootSeasonAnime(null);
+      return;
+    }
+    if (anime.malId === rootSeasonMalId) {
+      rootSeasonCacheRef.current[rootSeasonMalId] = anime;
+      setRootSeasonAnime(anime);
+      return;
+    }
+    const cached = rootSeasonCacheRef.current[rootSeasonMalId];
+    if (cached) {
+      setRootSeasonAnime(cached);
+      return;
+    }
+    let cancelled = false;
+    fetchAnimeByMalId(rootSeasonMalId)
+      .then((full) => {
+        if (cancelled || !full) return;
+        rootSeasonCacheRef.current[rootSeasonMalId] = full;
+        setRootSeasonAnime(full);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, anime, rootSeasonMalId]);
+
+  const displayAnime = useMemo<AnimeItem | null>(() => {
+    if (!anime) return null;
+    if (hasMultiSeasons && rootSeasonAnime && rootSeasonAnime.malId === rootSeasonMalId) {
+      return rootSeasonAnime;
+    }
+    return anime;
+  }, [anime, hasMultiSeasons, rootSeasonAnime, rootSeasonMalId]);
+
+  const fillerSet = useMemo(() => {
+    return new Set<number>(episodeMeta?.fillerEpisodes || []);
+  }, [episodeMeta]);
+
+  const scheduleListDesc = useMemo(() => {
+    const eps = episodeMeta?.episodes || [];
+    return [...eps].sort((a, b) => b.episode - a.episode);
+  }, [episodeMeta]);
+
   const reversedFranchiseNodes = useMemo(() => {
     return [...franchiseNodes].reverse();
   }, [franchiseNodes]);
@@ -288,49 +391,131 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     let cancelled = false;
     setDescExpanded(false);
     setSelectedEp(savedProgress?.episode ? Math.max(1, savedProgress.episode) : 1);
-    setRuVoices([]);
+    const targetEp = savedProgress?.episode || 1;
+    const cachedVoices = getCachedRuVoiceOptions(anime.malId, targetEp);
+    if (cachedVoices) {
+      setRuVoices(cachedVoices);
+      setLoadingVoices(false);
+    } else {
+      setRuVoices([]);
+      setLoadingVoices(true);
+    }
+    setEpisodeMeta(null);
+    setScheduleModalOpen(false);
     setExternalRatings({ kpRating: null, imdbRating: null });
 
-    fetchExternalRatings({
+    fetchAnimeEpisodeMeta({
       malId: anime.malId,
-      titleRu: anime.titleRu,
       titleEn: anime.titleEn,
       titleRomaji: anime.titleRomaji,
+      totalEpisodes:
+        anime.episodesTotal > 0 && anime.status !== 'ongoing'
+          ? anime.episodesTotal
+          : Math.max(anime.episodesAired || 0, anime.episodesTotal || 0),
+      serverUrl: serverConfig.serverUrl,
+    })
+      .then((meta) => {
+        if (cancelled) return;
+        setEpisodeMeta(meta);
+        if (skipFillers && savedProgress && savedProgress.positionSec < 5) {
+          const fs = new Set<number>(meta.fillerEpisodes || []);
+          const nextEp = resolveResumeEpisodeSkippingFillers(
+            savedProgress.episode,
+            savedProgress.positionSec,
+            Math.max(anime.episodesAired || 0, anime.episodesTotal || 0, meta.totalPlanned || 0),
+            fs,
+            true
+          );
+          if (nextEp !== savedProgress.episode) {
+            setSelectedEp(nextEp);
+          }
+        }
+      })
+      .catch(() => {});
+
+    fetchExternalRatings({
+      malId: displayAnime?.malId || anime.malId,
+      titleRu: displayAnime?.titleRu || anime.titleRu,
+      titleEn: displayAnime?.titleEn || anime.titleEn,
+      titleRomaji: displayAnime?.titleRomaji || anime.titleRomaji,
     })
       .then((ratings) => {
         if (!cancelled) setExternalRatings(ratings);
       })
       .catch(() => {});
 
-    Promise.all([
+    const prefsPromise = Promise.all([
       getPreferredAudioForAnime(anime.malId),
       getPreferredRuStudioForAnime(anime.malId),
       getPreferredSubtitlesEnabledForAnime(anime.malId),
-    ]).then(([a, s, subs]) => {
+    ]);
+
+    const voicesPromise = cachedVoices
+      ? Promise.resolve(cachedVoices)
+      : fetchRuVoiceOptions({
+          malId: anime.malId,
+          episode: targetEp,
+          titleRu: anime.titleRu,
+          titleEn: anime.titleEn,
+          titleRomaji: anime.titleRomaji,
+          year: anime.year,
+          serverUrl: serverConfig.serverUrl,
+        }).catch(() => [] as RuVoiceOption[]);
+
+    prefsPromise.then(([a, s, subs]) => {
       if (cancelled) return;
       setPrefAudio(a === 'AO' ? 'RU' : a || savedProgress?.preferredAudio || 'EN');
       setPrefRuStudio(s || '');
       setPrefSubsOn(subs);
     });
 
-    fetchRuVoiceOptions({
-      malId: anime.malId,
-      episode: savedProgress?.episode || 1,
-      titleRu: anime.titleRu,
-      titleEn: anime.titleEn,
-      titleRomaji: anime.titleRomaji,
-      year: anime.year,
-      serverUrl: serverConfig.serverUrl,
-    })
-      .then((opts) => {
-        if (!cancelled) setRuVoices(opts);
+    Promise.all([prefsPromise, voicesPromise])
+      .then(([[, savedStudio], opts]) => {
+        if (cancelled) return;
+        setRuVoices(opts);
+        const carryStudio = lastSelectedStudioRef.current;
+        if (!savedStudio && carryStudio) {
+          const carryKey = normalizeStudioKey(carryStudio);
+          const match = opts.find(
+            (o) => !o.isOriginalJp && normalizeStudioKey(o.studio) === carryKey
+          );
+          if (match) {
+            setPrefAudio('RU');
+            setPrefRuStudio(match.studio);
+            savePreferredAudioForAnime(anime.malId, 'RU').catch(() => {});
+            savePreferredRuStudioForAnime(anime.malId, match.studio).catch(() => {});
+          }
+        }
       })
-      .catch(() => {});
+      .finally(() => {
+        if (!cancelled) setLoadingVoices(false);
+      });
 
     return () => {
       cancelled = true;
     };
   }, [visible, anime?.malId, savedProgress?.episode, serverConfig.serverUrl]);
+
+  useEffect(() => {
+    if (!visible || !hasMultiSeasons) return;
+    const neighbors = [seasonNodes[currentSeasonIdx - 1], seasonNodes[currentSeasonIdx + 1]].filter(
+      (n): n is FranchiseNode => Boolean(n && n.malId)
+    );
+    const timer = setTimeout(() => {
+      for (const n of neighbors) {
+        if (!getCachedRuVoiceOptions(n.malId, 1)) {
+          fetchRuVoiceOptions({
+            malId: n.malId,
+            episode: 1,
+            titleRu: n.titleRu,
+            year: n.year,
+            serverUrl: serverConfig.serverUrl,
+          }).catch(() => {});
+        }
+      }
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [visible, hasMultiSeasons, seasonNodes, currentSeasonIdx, serverConfig.serverUrl]);
 
   if (!visible || !anime) return null;
 
@@ -346,8 +531,41 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     );
   };
 
+  const handleSelectSeason = (node: FranchiseNode) => {
+    if (!anime || node.malId === anime.malId || !onSelectRelatedAnime) return;
+    lastSelectedStudioRef.current = prefAudio === 'RU' ? prefRuStudio : '';
+    setSwitchingSeasonId(node.malId);
+    // Start fetching voiceovers in parallel with fetchAnimeByMalId
+    if (!getCachedRuVoiceOptions(node.malId, 1)) {
+      fetchRuVoiceOptions({
+        malId: node.malId,
+        episode: 1,
+        titleRu: node.titleRu,
+        year: node.year,
+        serverUrl: serverConfig.serverUrl,
+      }).catch(() => {});
+    }
+    onSelectRelatedAnime(node.malId, {
+      id: node.malId,
+      malId: node.malId,
+      titleRu: node.titleRu,
+      posterUrl: node.posterUrl,
+      year: node.year,
+      score: node.score,
+      kind: node.kind,
+      status: node.status,
+      episodesTotal: node.episodesTotal,
+      episodesAired: node.episodesTotal,
+    });
+  };
+
   const handleOpenFranchiseNode = (node: FranchiseNode) => {
     if (node.malId === anime.malId || !onSelectRelatedAnime) return;
+    if (seasonNodes.some((s) => s.malId === node.malId)) {
+      handleSelectSeason(node);
+      return;
+    }
+    lastSelectedStudioRef.current = '';
     onSelectRelatedAnime(node.malId, {
       id: node.malId,
       malId: node.malId,
@@ -368,13 +586,17 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     ? reversedFranchiseNodes
     : reversedFranchiseNodes.slice(0, 6);
 
+  const cardAnime = displayAnime || anime;
   const activePosterUrl = resolveAnimePoster(anime, coverQualityMode, customCovers);
   const hasCustomCover = Boolean(customCovers[anime.malId]);
+  const hdPosterUrl = hasCustomCover
+    ? activePosterUrl
+    : anime.posterAnilistUhd || anime.posterShikimoriHd || activePosterUrl;
 
   const statusRu =
-    anime.status === 'ongoing'
+    cardAnime.status === 'ongoing'
       ? 'Онгоинг'
-      : anime.status === 'anons'
+      : cardAnime.status === 'anons'
       ? 'Анонс'
       : 'Вышло';
 
@@ -446,7 +668,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
           </TouchableOpacity>
 
           <Text numberOfLines={1} style={styles.headerTitle}>
-            {anime.titleRu}
+            {cardAnime.titleRu}
           </Text>
 
           <View style={styles.headerActions}>
@@ -472,26 +694,33 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
         <ScrollView contentContainerStyle={styles.scrollContent}>
           {/* HDRezka-style Hero with subtle AnimeOn banner backdrop */}
           <View style={styles.heroWrap}>
-            {anime.bannerUrl ? (
+            {anime.bannerUrl || cardAnime.bannerUrl ? (
               <Image
-                source={{ uri: anime.bannerUrl }}
+                source={{ uri: anime.bannerUrl || cardAnime.bannerUrl }}
                 style={styles.heroBackdrop}
                 resizeMode="cover"
               />
             ) : null}
             <View style={styles.heroBackdropShade} />
             <View style={styles.heroRow}>
-              <Image
-                source={{ uri: activePosterUrl }}
-                style={styles.poster}
-                resizeMode="cover"
-              />
+              <TouchableOpacity
+                activeOpacity={0.85}
+                onPress={() => {
+                  if (activePosterUrl) setPosterModalOpen(true);
+                }}
+              >
+                <Image
+                  source={{ uri: activePosterUrl }}
+                  style={styles.poster}
+                  resizeMode="cover"
+                />
+              </TouchableOpacity>
               <View style={styles.heroMeta}>
-                <Text style={styles.titleRu}>{anime.titleRu}</Text>
-                {anime.titleEn || anime.titleRomaji ? (
+                <Text style={styles.titleRu}>{cardAnime.titleRu}</Text>
+                {cardAnime.titleEn || cardAnime.titleRomaji ? (
                   <Text style={styles.titleSub}>
-                    {[anime.titleRomaji, anime.titleEn]
-                      .filter((v, idx, arr) => v && v !== anime.titleRu && arr.indexOf(v) === idx)
+                    {[cardAnime.titleRomaji, cardAnime.titleEn]
+                      .filter((v, idx, arr) => v && v !== cardAnime.titleRu && arr.indexOf(v) === idx)
                       .join(' / ')}
                   </Text>
                 ) : null}
@@ -499,29 +728,33 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
             </View>
           </View>
 
-          {/* 4-Column Stat Strip (HDRezka-style KP + IMDb ratings) */}
+          {/* 4-Column Stat Strip (HDRezka-style KP + IMDb ratings colored by score) */}
           <View style={styles.statsStrip}>
             <View style={styles.statCol}>
-              <Text style={[styles.statValue, styles.statValueKp]}>
+              <Text style={[styles.statValue, { color: getRatingColor(externalRatings.kpRating) }]}>
                 {externalRatings.kpRating ? externalRatings.kpRating.toFixed(1) : '—'}
               </Text>
               <Text style={styles.statLabel}>Кинопоиск</Text>
             </View>
             <View style={styles.statDivider} />
             <View style={styles.statCol}>
-              <Text style={[styles.statValue, styles.statValueImdb]}>
+              <Text style={[styles.statValue, { color: getRatingColor(externalRatings.imdbRating) }]}>
                 {externalRatings.imdbRating ? externalRatings.imdbRating.toFixed(1) : '—'}
               </Text>
               <Text style={styles.statLabel}>IMDb</Text>
             </View>
             <View style={styles.statDivider} />
             <View style={styles.statCol}>
-              <Text style={styles.statValue}>{totalEpisodes} эп.</Text>
-              <Text style={styles.statLabel}>Эпизодов</Text>
+              <Text style={styles.statValue}>
+                {hasMultiSeasons ? seasonNodes.length : `${totalEpisodes} эп.`}
+              </Text>
+              <Text style={styles.statLabel}>
+                {hasMultiSeasons ? 'Сезонов' : 'Эпизодов'}
+              </Text>
             </View>
             <View style={styles.statDivider} />
             <View style={styles.statCol}>
-              <Text style={styles.statValue}>{anime.year || '—'}</Text>
+              <Text style={styles.statValue}>{cardAnime.year || '—'}</Text>
               <Text style={styles.statLabel}>Год</Text>
             </View>
           </View>
@@ -532,10 +765,10 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
               <Text style={styles.metaKey}>Статус: </Text>
               {statusRu}
             </Text>
-            {anime.genres.length > 0 && (
+            {cardAnime.genres.length > 0 && (
               <Text style={styles.metaLine}>
                 <Text style={styles.metaKey}>Жанры: </Text>
-                {anime.genres.slice(0, 6).join(', ')}
+                {cardAnime.genres.slice(0, 6).join(', ')}
               </Text>
             )}
             {prefSubsOn !== null && (
@@ -553,9 +786,9 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
               numberOfLines={descExpanded ? undefined : 4}
               style={styles.descriptionText}
             >
-              {anime.descriptionRu}
+              {cardAnime.descriptionRu}
             </Text>
-            {anime.descriptionRu && anime.descriptionRu.length > 180 && (
+            {cardAnime.descriptionRu && cardAnime.descriptionRu.length > 180 && (
               <TouchableOpacity
                 style={styles.expandDescBtn}
                 onPress={() => setDescExpanded((v) => !v)}
@@ -567,97 +800,158 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
             )}
           </View>
 
-          {/* HDRezka-style «Смотреть» block (Voiceover -> Episode -> Play CTA) */}
+          {/* HDRezka-style «Смотреть» block (Season -> Voiceover -> Episode -> Play CTA) */}
           <View style={styles.watchBlock}>
             <Text style={styles.blockHeading}>Смотреть</Text>
 
+            {hasMultiSeasons && (
+              <>
+                <Text style={styles.watchSubLabel}>ВЫБЕРИТЕ СЕЗОН:</Text>
+                <View style={styles.watchChipsWrap}>
+                  {seasonNodes.map((node, idx) => {
+                    const isActive = node.malId === anime.malId;
+                    const isSwitching = switchingSeasonId === node.malId;
+                    return (
+                      <TouchableOpacity
+                        key={`season-${node.malId}`}
+                        style={[styles.watchChip, isActive && styles.watchChipActive]}
+                        onPress={() => handleSelectSeason(node)}
+                        disabled={isActive}
+                      >
+                        <View style={styles.epChipInnerRow}>
+                          <Text
+                            style={[
+                              styles.watchChipText,
+                              isActive && styles.watchChipTextActive,
+                            ]}
+                          >
+                            Сезон {idx + 1}
+                          </Text>
+                          {isSwitching && (
+                            <ActivityIndicator size="small" color={COLORS.accent} />
+                          )}
+                        </View>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+                <Text numberOfLines={1} style={styles.seasonCaptionText}>
+                  {anime.titleRu}
+                  {anime.year ? ` · ${anime.year}` : ''}
+                  {` · ${totalEpisodes} эп.`}
+                </Text>
+              </>
+            )}
+
             <Text style={styles.watchSubLabel}>ВЫБЕРИТЕ ОЗВУЧКУ:</Text>
-            <View style={styles.watchChipsWrap}>
-              {ruVoices.slice(0, 8).map((opt) => {
-                const isActive =
-                  prefAudio === 'RU' &&
-                  Boolean(prefRuStudio) &&
-                  normalizeStudioKey(prefRuStudio) === normalizeStudioKey(opt.studio);
-                return (
-                  <TouchableOpacity
-                    key={opt.id}
-                    style={[styles.watchChip, isActive && styles.watchChipActive]}
-                    onPress={() => {
-                      setPrefAudio('RU');
-                      setPrefRuStudio(opt.studio);
-                      savePreferredAudioForAnime(anime.malId, 'RU').catch(() => {});
-                      savePreferredRuStudioForAnime(anime.malId, opt.studio).catch(() => {});
-                    }}
-                  >
-                    <Text
-                      style={[
-                        styles.watchChipText,
-                        isActive && styles.watchChipTextActive,
-                      ]}
+            {loadingVoices && ruVoices.length === 0 ? (
+              <View style={styles.voicesLoadingRow}>
+                <ActivityIndicator size="small" color={COLORS.accent} />
+                <Text style={styles.episodesHint}>Загрузка озвучек...</Text>
+              </View>
+            ) : (
+              <View style={styles.watchChipsWrap}>
+                {ruVoices
+                  .filter((o) => !o.isOriginalJp)
+                  .slice(0, 8)
+                  .map((opt) => {
+                  const isActive =
+                    prefAudio === 'RU' &&
+                    Boolean(prefRuStudio) &&
+                    normalizeStudioKey(prefRuStudio) === normalizeStudioKey(opt.studio);
+                  return (
+                    <TouchableOpacity
+                      key={opt.id}
+                      style={[styles.watchChip, isActive && styles.watchChipActive]}
+                      onPress={() => {
+                        setPrefAudio('RU');
+                        setPrefRuStudio(opt.studio);
+                        lastSelectedStudioRef.current = opt.studio;
+                        savePreferredAudioForAnime(anime.malId, 'RU').catch(() => {});
+                        savePreferredRuStudioForAnime(anime.malId, opt.studio).catch(() => {});
+                      }}
                     >
-                      {opt.studio}
-                      {opt.isDub ? ' (дубляж)' : ''}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-              <TouchableOpacity
-                style={[styles.watchChip, prefAudio === 'EN' && styles.watchChipActive]}
-                onPress={() => {
-                  setPrefAudio('EN');
-                  savePreferredAudioForAnime(anime.malId, 'EN').catch(() => {});
-                }}
-              >
-                <Text
-                  style={[
-                    styles.watchChipText,
-                    prefAudio === 'EN' && styles.watchChipTextActive,
-                  ]}
+                      <Text
+                        style={[
+                          styles.watchChipText,
+                          isActive && styles.watchChipTextActive,
+                        ]}
+                      >
+                        {opt.studio}
+                        {opt.isDub ? ' (дубляж)' : ''}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+                <TouchableOpacity
+                  style={[styles.watchChip, prefAudio === 'EN' && styles.watchChipActive]}
+                  onPress={() => {
+                    setPrefAudio('EN');
+                    lastSelectedStudioRef.current = '';
+                    savePreferredAudioForAnime(anime.malId, 'EN').catch(() => {});
+                  }}
                 >
-                  English Dub
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.watchChip, prefAudio === 'JP' && styles.watchChipActive]}
-                onPress={() => {
-                  setPrefAudio('JP');
-                  savePreferredAudioForAnime(anime.malId, 'JP').catch(() => {});
-                }}
-              >
-                <Text
-                  style={[
-                    styles.watchChipText,
-                    prefAudio === 'JP' && styles.watchChipTextActive,
-                  ]}
+                  <Text
+                    style={[
+                      styles.watchChipText,
+                      prefAudio === 'EN' && styles.watchChipTextActive,
+                    ]}
+                  >
+                    English Dub
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.watchChip, prefAudio === 'JP' && styles.watchChipActive]}
+                  onPress={() => {
+                    setPrefAudio('JP');
+                    lastSelectedStudioRef.current = '';
+                    savePreferredAudioForAnime(anime.malId, 'JP').catch(() => {});
+                  }}
                 >
-                  Оригинал (JP)
-                </Text>
-              </TouchableOpacity>
-            </View>
+                  <Text
+                    style={[
+                      styles.watchChipText,
+                      prefAudio === 'JP' && styles.watchChipTextActive,
+                    ]}
+                  >
+                    Оригинал (JP)
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
 
             <Text style={styles.watchSubLabel}>ВЫБЕРИТЕ СЕРИЮ:</Text>
             <View style={styles.watchChipsWrap}>
               {episodeNumbers.map((epNum) => {
                 const isSelected = selectedEp === epNum;
                 const isSaved = savedProgress?.episode === epNum;
+                const isFiller = fillerSet.has(epNum);
                 return (
                   <TouchableOpacity
                     key={epNum}
                     style={[
                       styles.epChip,
+                      isFiller && styles.epChipFiller,
                       isSaved && styles.epChipSaved,
                       isSelected && styles.epChipActive,
                     ]}
                     onPress={() => setSelectedEp(epNum)}
                   >
-                    <Text
-                      style={[
-                        styles.epChipText,
-                        isSelected && styles.epChipTextActive,
-                      ]}
-                    >
-                      Серия {epNum}
-                    </Text>
+                    <View style={styles.epChipInnerRow}>
+                      <Text
+                        style={[
+                          styles.epChipText,
+                          isSelected && styles.epChipTextActive,
+                        ]}
+                      >
+                        Серия {epNum}
+                      </Text>
+                      {isFiller && (
+                        <View style={styles.fillerBadge}>
+                          <Text style={styles.fillerBadgeText}>F</Text>
+                        </View>
+                      )}
+                    </View>
                   </TouchableOpacity>
                 );
               })}
@@ -669,11 +963,76 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
             >
               <Text style={styles.resumeBtnText}>
                 {savedProgress && savedProgress.episode === selectedEp && savedProgress.positionSec > 5
-                  ? `Продолжить · Серия ${selectedEp} (${formatTime(savedProgress.positionSec)})`
+                  ? hasMultiSeasons
+                    ? `Продолжить · Сезон ${currentSeasonNumber}, Серия ${selectedEp} (${formatTime(savedProgress.positionSec)})`
+                    : `Продолжить · Серия ${selectedEp} (${formatTime(savedProgress.positionSec)})`
+                  : hasMultiSeasons
+                  ? `Смотреть · Сезон ${currentSeasonNumber}, Серия ${selectedEp}`
                   : `Смотреть · Серия ${selectedEp}`}
               </Text>
             </TouchableOpacity>
           </View>
+
+          {/* HDRezka-style «Расписание серий» */}
+          {scheduleListDesc.length > 0 && (
+            <View style={styles.sectionBlock}>
+              <Text style={styles.blockHeading}>Расписание серий</Text>
+              <View style={styles.scheduleList}>
+                {scheduleListDesc.slice(0, 5).map((ep) => {
+                  const mainTitle = ep.titleRu || ep.titleEn || `Серия ${ep.episode}`;
+                  const subTitle =
+                    ep.titleRu && ep.titleEn && ep.titleRu !== ep.titleEn ? ep.titleEn : '';
+                  const dateLabel = formatRussianDate(ep.airDate);
+                  const canPlay = ep.episode <= totalEpisodes;
+                  return (
+                    <TouchableOpacity
+                      key={`sched-${ep.episode}`}
+                      style={[styles.scheduleRow, ep.isFiller && styles.scheduleRowFiller]}
+                      disabled={!canPlay}
+                      onPress={() => {
+                        if (canPlay) {
+                          setSelectedEp(ep.episode);
+                          onPlayEpisode(anime, ep.episode, totalEpisodes);
+                        }
+                      }}
+                    >
+                      <View style={styles.scheduleRowLeft}>
+                        <View style={styles.scheduleTitleRow}>
+                          <Text numberOfLines={2} style={styles.scheduleTitleRu}>
+                            {mainTitle}
+                          </Text>
+                          {ep.isFiller && (
+                            <View style={styles.fillerBadge}>
+                              <Text style={styles.fillerBadgeText}>F</Text>
+                            </View>
+                          )}
+                        </View>
+                        {subTitle ? (
+                          <Text numberOfLines={2} style={styles.scheduleTitleEn}>
+                            {subTitle}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <View style={styles.scheduleRowRight}>
+                        <Text style={styles.scheduleEpLabel}>{currentSeasonNumber} сезон {ep.episode} серия</Text>
+                        {dateLabel ? (
+                          <Text style={styles.scheduleDateLabel}>{dateLabel}</Text>
+                        ) : null}
+                      </View>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+              {scheduleListDesc.length > 5 && (
+                <TouchableOpacity
+                  style={styles.scheduleMoreBtn}
+                  onPress={() => setScheduleModalOpen(true)}
+                >
+                  <Text style={styles.scheduleMoreBtnText}>Открыть полное расписание  +</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          )}
 
           {/* Compact inline Personal 10/10 Rating */}
           {onRateAnime && (
@@ -1027,6 +1386,114 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
             </View>
           )}
         </ScrollView>
+        {/* Full-screen «Расписание серий» Modal (HDRezka style) */}
+        <Modal
+          visible={scheduleModalOpen}
+          animationType="slide"
+          onRequestClose={() => setScheduleModalOpen(false)}
+        >
+          <View style={styles.schedModalSafe}>
+            <View style={styles.schedModalHeader}>
+              <TouchableOpacity
+                onPress={() => setScheduleModalOpen(false)}
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              >
+                <Text style={styles.schedModalBack}>←</Text>
+              </TouchableOpacity>
+              <Text style={styles.schedModalHeaderTitle}>Расписание серий</Text>
+            </View>
+            <ScrollView style={styles.schedModalScroll} contentContainerStyle={{ paddingBottom: 40 }}>
+              <Text style={styles.schedModalSubTitle}>
+                {anime.titleRu} — даты выхода серий {currentSeasonNumber} сезона
+              </Text>
+              <View style={styles.scheduleList}>
+                {scheduleListDesc.map((ep) => {
+                  const mainTitle = ep.titleRu || ep.titleEn || `Серия ${ep.episode}`;
+                  const subTitle =
+                    ep.titleRu && ep.titleEn && ep.titleRu !== ep.titleEn ? ep.titleEn : '';
+                  const dateLabel = formatRussianDate(ep.airDate);
+                  const canPlay = ep.episode <= totalEpisodes;
+                  return (
+                    <TouchableOpacity
+                      key={`full-sched-${ep.episode}`}
+                      style={[styles.scheduleRow, ep.isFiller && styles.scheduleRowFiller]}
+                      disabled={!canPlay}
+                      onPress={() => {
+                        if (canPlay) {
+                          setScheduleModalOpen(false);
+                          setSelectedEp(ep.episode);
+                          onPlayEpisode(anime, ep.episode, totalEpisodes);
+                        }
+                      }}
+                    >
+                      <View style={styles.scheduleRowLeft}>
+                        <View style={styles.scheduleTitleRow}>
+                          <Text numberOfLines={2} style={styles.scheduleTitleRu}>
+                            {mainTitle}
+                          </Text>
+                          {ep.isFiller && (
+                            <View style={styles.fillerBadge}>
+                              <Text style={styles.fillerBadgeText}>F</Text>
+                            </View>
+                          )}
+                        </View>
+                        {subTitle ? (
+                          <Text numberOfLines={2} style={styles.scheduleTitleEn}>
+                            {subTitle}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <View style={styles.scheduleRowRight}>
+                        <Text style={styles.scheduleEpLabel}>{currentSeasonNumber} сезон {ep.episode} серия</Text>
+                        {dateLabel ? (
+                          <Text style={styles.scheduleDateLabel}>{dateLabel}</Text>
+                        ) : null}
+                      </View>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </ScrollView>
+          </View>
+        </Modal>
+        {/* Full-screen Poster Lightbox (always full UHD/HD quality, never stretched thumbnail) */}
+        <Modal
+          visible={posterModalOpen}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setPosterModalOpen(false)}
+        >
+          <TouchableOpacity
+            style={styles.posterModalBackdrop}
+            activeOpacity={1}
+            onPress={() => setPosterModalOpen(false)}
+          >
+            <TouchableOpacity
+              style={styles.posterModalCloseBtn}
+              onPress={() => setPosterModalOpen(false)}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            >
+              <Text style={styles.posterModalCloseText}>✕</Text>
+            </TouchableOpacity>
+            <View style={styles.posterModalImgWrap}>
+              {!hdPosterLoaded ? (
+                <ActivityIndicator size="large" color={COLORS.accent} style={styles.posterModalSpinner} />
+              ) : null}
+              {hdPosterUrl ? (
+                <Image
+                  source={{ uri: hdPosterUrl }}
+                  style={[styles.posterModalImg, { opacity: hdPosterLoaded ? 1 : 0 }]}
+                  resizeMode="contain"
+                  onLoad={() => setHdPosterLoaded(true)}
+                  onError={() => setHdPosterLoaded(true)}
+                />
+              ) : null}
+            </View>
+            <Text numberOfLines={2} style={styles.posterModalCaption}>
+              {anime.titleRu}
+            </Text>
+          </TouchableOpacity>
+        </Modal>
       </View>
     </Modal>
   );
@@ -1958,6 +2425,18 @@ const styles = StyleSheet.create({
     gap: 8,
     marginBottom: 10,
   },
+  seasonCaptionText: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    marginTop: -4,
+    marginBottom: 10,
+  },
+  voicesLoadingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 12,
+  },
   watchChip: {
     backgroundColor: COLORS.bg,
     borderWidth: 1,
@@ -2014,5 +2493,182 @@ const styles = StyleSheet.create({
     color: COLORS.textMuted,
     fontSize: 13,
     fontWeight: '600',
+  },
+  epChipInnerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  epChipFiller: {
+    borderColor: 'rgba(234, 179, 8, 0.55)',
+    backgroundColor: 'rgba(234, 179, 8, 0.08)',
+  },
+  fillerBadge: {
+    backgroundColor: 'rgba(234, 179, 8, 0.2)',
+    borderWidth: 1,
+    borderColor: 'rgba(234, 179, 8, 0.65)',
+    borderRadius: 4,
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+  },
+  fillerBadgeText: {
+    color: '#FACC15',
+    fontSize: 9.5,
+    fontWeight: '800',
+    lineHeight: 11,
+  },
+  scheduleList: {
+    gap: 2,
+    marginTop: 4,
+  },
+  scheduleRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.border,
+    borderRadius: 8,
+  },
+  scheduleRowFiller: {
+    backgroundColor: 'rgba(234, 179, 8, 0.05)',
+    borderLeftWidth: 2,
+    borderLeftColor: 'rgba(234, 179, 8, 0.55)',
+  },
+  scheduleRowLeft: {
+    flex: 1,
+    gap: 3,
+  },
+  scheduleTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  scheduleTitleRu: {
+    color: COLORS.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+    lineHeight: 19,
+  },
+  scheduleTitleEn: {
+    color: COLORS.textMuted,
+    fontSize: 12.5,
+    lineHeight: 17,
+  },
+  scheduleRowRight: {
+    alignItems: 'flex-end',
+    flexShrink: 0,
+    minWidth: 102,
+  },
+  scheduleEpLabel: {
+    color: COLORS.textSecondary,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  scheduleDateLabel: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  scheduleMoreBtn: {
+    marginTop: 12,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 12,
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  scheduleMoreBtnText: {
+    color: '#67E8F9',
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  schedModalSafe: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+    paddingTop: Platform.OS === 'android' ? RNStatusBar.currentHeight || 0 : 0,
+  },
+  schedModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 14,
+    height: 52,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.border,
+  },
+  schedModalBack: {
+    color: COLORS.textPrimary,
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  schedModalHeaderTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 17,
+    fontWeight: '800',
+  },
+  schedModalScroll: {
+    flex: 1,
+    paddingHorizontal: 14,
+  },
+  schedModalSubTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 16,
+    fontWeight: '800',
+    marginTop: 14,
+    marginBottom: 10,
+  },
+  posterModalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(5, 5, 10, 0.94)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+    paddingTop: Platform.OS === 'android' ? Math.max(36, (RNStatusBar.currentHeight || 28) + 12) : 44,
+    paddingBottom: 28,
+  },
+  posterModalCloseBtn: {
+    position: 'absolute',
+    top: Platform.OS === 'android' ? Math.max(32, (RNStatusBar.currentHeight || 28) + 8) : 42,
+    right: 16,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 10,
+  },
+  posterModalCloseText: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  posterModalImgWrap: {
+    width: '100%',
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  posterModalImg: {
+    width: '100%',
+    height: '100%',
+    maxWidth: 680,
+    borderRadius: 10,
+  },
+  posterModalSpinner: {
+    position: 'absolute',
+    zIndex: 2,
+  },
+  posterModalCaption: {
+    color: COLORS.textSecondary,
+    fontSize: 13.5,
+    fontWeight: '600',
+    textAlign: 'center',
+    marginTop: 12,
   },
 });

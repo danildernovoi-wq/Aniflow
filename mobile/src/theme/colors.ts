@@ -14,6 +14,15 @@ export const COLORS = {
   textMuted: '#68687D',
 };
 
+export function getRatingColor(score: number | null | undefined): string {
+  if (!score || !Number.isFinite(score) || score <= 0) return COLORS.textMuted;
+  if (score >= 8.0) return '#A3E635';
+  if (score >= 7.0) return '#7CB342';
+  if (score >= 6.0) return '#FACC15';
+  if (score >= 5.0) return '#FB923C';
+  return '#F87171';
+}
+
 export function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
   const total = Math.floor(seconds);

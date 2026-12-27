@@ -94,6 +94,9 @@ export interface WatchProgress {
   preferredAudio: string;
   subtitleOffsetSec: number;
   updatedAt: number;
+  franchiseKey?: string;
+  franchiseTitle?: string;
+  seasonNumber?: number;
 }
 
 export interface ServerConfig {
@@ -106,6 +109,7 @@ export interface ServerConfig {
   animeonLoggedIn?: boolean;
   animeonUserLabel?: string;
   upscaleMode?: UpscaleMode;
+  skipFillers?: boolean;
 }
 
 export interface AnimeOnAudioTrack {
@@ -137,6 +141,23 @@ export interface RuVoiceOption {
   directVariants?: VideoStreamVariant[];
   aoTrackName?: string;
   aoPageUrl?: string;
+  isOriginalJp?: boolean;
+  jpSourceKind?: 'cvh' | 'animeon';
+}
+
+export interface EpisodeMetaEntry {
+  episode: number;
+  titleRu: string;
+  titleEn: string;
+  airDate: string | null;
+  isFiller: boolean;
+}
+
+export interface AnimeEpisodeMeta {
+  malId: string;
+  totalPlanned: number;
+  episodes: EpisodeMetaEntry[];
+  fillerEpisodes: number[];
 }
 
 export interface FranchiseNode {
@@ -149,6 +170,7 @@ export interface FranchiseNode {
   episodesTotal: number;
   status: string;
   dateTs: number;
+  inSequelChain?: boolean;
 }
 
 export interface ExternalSourceMapping {

@@ -2,6 +2,24 @@ import { Platform } from 'react-native';
 import type { RuVoiceOption, VideoStreamVariant } from '../types/anime';
 
 const yaniIdCache = new Map<string, string>();
+const ruVoiceListCache = new Map<string, { ts: number; options: RuVoiceOption[] }>();
+const ruVoiceInFlight = new Map<string, Promise<RuVoiceOption[]>>();
+const RU_VOICE_CACHE_TTL_MS = 15 * 60 * 1000;
+const RU_VOICE_EMPTY_TTL_MS = 90 * 1000;
+
+export function getCachedRuVoiceOptions(
+  malId: string,
+  episode: number
+): RuVoiceOption[] | null {
+  const key = `${String(malId || '').trim()}:${Math.max(1, episode || 1)}`;
+  const cached = ruVoiceListCache.get(key);
+  if (!cached) return null;
+  const ttl = cached.options.length > 0 ? RU_VOICE_CACHE_TTL_MS : RU_VOICE_EMPTY_TTL_MS;
+  if (Date.now() - cached.ts < ttl) {
+    return cached.options;
+  }
+  return null;
+}
 const ANILIBRIA_BASES = [
   'https://aniliberty.top/api/v1',
   'https://anilibria.top/api/v1',
@@ -496,6 +514,46 @@ async function fetchCvhPlaylistNative(malId: string): Promise<any[]> {
   }
 }
 
+function buildCvhOriginalJpOptionNative(
+  malId: string,
+  episode: number,
+  items: any[]
+): RuVoiceOption | null {
+  if (!Array.isArray(items) || !items.length) return null;
+  const candidates = items.filter(
+    (it) =>
+      it &&
+      (Number(it.episode) === episode ||
+        (episode === 1 && (it.episode == null || Number(it.episode) === 0))) &&
+      it.vkId &&
+      /субтитр|оригинал|япон/i.test(`${it.voiceType || ''} ${it.voiceStudio || ''}`)
+  );
+  if (!candidates.length) return null;
+  const score = (it: any) => {
+    const s = String(it.voiceStudio || '').trim().toLowerCase();
+    let sc = 0;
+    if (Number(it.season || 1) === 1) sc += 50;
+    if (!s || /оригинал|япон|jap/.test(s)) sc += 30;
+    else if (/subvost/.test(s)) sc += 20;
+    else if (/medusasub/.test(s)) sc += 15;
+    return sc;
+  };
+  const chosen = [...candidates].sort((a, b) => score(b) - score(a))[0];
+  if (!chosen?.vkId) return null;
+  return {
+    id: `cvh-jp-${malId}-${chosen.vkId}`,
+    studio: 'Японский оригинал',
+    rawDubbing: 'Японский оригинал',
+    player: 'CVH 1080p',
+    embedUrl: `cvh:${chosen.vkId}`,
+    isDub: false,
+    isOriginalJp: true,
+    jpSourceKind: 'cvh',
+    priorityScore: 9999,
+    maxHeight: 1080,
+  };
+}
+
 function buildCvhEpisodeOptionsNative(
   malId: string,
   episode: number,
@@ -647,30 +705,69 @@ export async function fetchRuVoiceOptions(params: {
   year?: number | null;
   serverUrl?: string;
 }): Promise<RuVoiceOption[]> {
-  const apiBase = getApiBase(params.serverUrl);
-  if (apiBase) {
-    try {
-      const qs = new URLSearchParams({
-        malId: params.malId || '',
-        episode: String(params.episode),
-        titleRu: params.titleRu || '',
-        titleEn: params.titleEn || '',
-        titleRomaji: params.titleRomaji || '',
-        year: params.year ? String(params.year) : '',
-      });
-      const res = await fetch(`${apiBase}/api/ru-voice/list?${qs.toString()}`);
-      if (res.ok) {
-        const json = await res.json();
-        if (Array.isArray(json?.options)) {
-          return json.options as RuVoiceOption[];
-        }
-      }
-    } catch {
-      if (Platform.OS === 'web') return [];
-    }
+  const cleanMalId = String(params.malId || '').trim();
+  const cleanEp = Math.max(1, params.episode || 1);
+  const cacheKey = cleanMalId ? `${cleanMalId}:${cleanEp}` : '';
+
+  if (cacheKey) {
+    const cached = getCachedRuVoiceOptions(cleanMalId, cleanEp);
+    if (cached) return cached;
+    const inflight = ruVoiceInFlight.get(cacheKey);
+    if (inflight) return inflight;
   }
 
-  if (Platform.OS === 'web') return [];
+  const run = (async (): Promise<RuVoiceOption[]> => {
+    const apiBase = getApiBase(params.serverUrl);
+    if (apiBase) {
+      try {
+        const qs = new URLSearchParams({
+          malId: params.malId || '',
+          episode: String(params.episode),
+          titleRu: params.titleRu || '',
+          titleEn: params.titleEn || '',
+          titleRomaji: params.titleRomaji || '',
+          year: params.year ? String(params.year) : '',
+        });
+        const res = await fetch(`${apiBase}/api/ru-voice/list?${qs.toString()}`);
+        if (res.ok) {
+          const json = await res.json();
+          if (Array.isArray(json?.options)) {
+            const opts = json.options as RuVoiceOption[];
+            if (cacheKey) ruVoiceListCache.set(cacheKey, { ts: Date.now(), options: opts });
+            return opts;
+          }
+        }
+      } catch {
+        if (Platform.OS === 'web') return [];
+      }
+    }
+
+    if (Platform.OS === 'web') return [];
+    const opts = await fetchRuVoiceOptionsNativeImpl(params);
+    if (cacheKey) ruVoiceListCache.set(cacheKey, { ts: Date.now(), options: opts });
+    return opts;
+  })();
+
+  if (cacheKey) {
+    ruVoiceInFlight.set(cacheKey, run);
+    run.finally(() => {
+      if (ruVoiceInFlight.get(cacheKey) === run) {
+        ruVoiceInFlight.delete(cacheKey);
+      }
+    });
+  }
+  return run;
+}
+
+async function fetchRuVoiceOptionsNativeImpl(params: {
+  malId: string;
+  episode: number;
+  titleRu?: string;
+  titleEn?: string;
+  titleRomaji?: string;
+  year?: number | null;
+  serverUrl?: string;
+}): Promise<RuVoiceOption[]> {
 
   // Native direct parallel lookup: AniLibria 1080p/720p + CVH 1080p + AnimeOn (Kodik + self-hosted meta) + YummyAnime (Kodik + fullDub) + RU license check
   const fetchYaniNative = async (): Promise<{
@@ -744,8 +841,14 @@ export async function fetchRuVoiceOptions(params: {
     kodikItems: Array<{ cleanName: string; player: string; embedUrl: string }>;
     aoPageUrl: string;
     aoSelfHostedMap: Map<string, string>;
+    aoJpTrackName: string;
   }> => {
-    const empty = { kodikItems: [], aoPageUrl: '', aoSelfHostedMap: new Map<string, string>() };
+    const empty = {
+      kodikItems: [],
+      aoPageUrl: '',
+      aoSelfHostedMap: new Map<string, string>(),
+      aoJpTrackName: '',
+    };
     if (!params.malId) return empty;
     let res: Response | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -788,6 +891,7 @@ export async function fetchRuVoiceOptions(params: {
       }
 
       let aoPageUrl = '';
+      let aoJpTrackName = '';
       const aoSelfHostedMap = new Map<string, string>();
       const hasAoSelfHosted =
         Boolean(info?.has_self_hosted) && info?.self_hosted?.available !== false;
@@ -809,7 +913,11 @@ export async function fetchRuVoiceOptions(params: {
               if (typeof rawName !== 'string') continue;
               const clean = rawName.trim();
               if (!clean) continue;
-              if (/^(?:jap|jp|jpn|japanese|eng|en|english|оригинал|orig|английский)$/i.test(clean)) {
+              if (/^(?:jap|jp|jpn|japanese|оригинал|orig)$/i.test(clean)) {
+                if (!aoJpTrackName) aoJpTrackName = clean;
+                continue;
+              }
+              if (/^(?:eng|en|english|английский)$/i.test(clean)) {
                 continue;
               }
               if (/subtitle|субтитр|\bsub\b|\bsubs\b/i.test(clean)) continue;
@@ -822,7 +930,7 @@ export async function fetchRuVoiceOptions(params: {
         }
       }
 
-      return { kodikItems, aoPageUrl, aoSelfHostedMap };
+      return { kodikItems, aoPageUrl, aoSelfHostedMap, aoJpTrackName };
     } catch {
       return empty;
     }
@@ -956,13 +1064,34 @@ export async function fetchRuVoiceOptions(params: {
     }
   }
 
-  return Array.from(byStudio.values())
+  const sorted = Array.from(byStudio.values())
     .map(({ _cvhVoiceTypeKnown, ...rest }) => rest)
     .sort((a, b) => {
       if (a.isDub !== b.isDub) return a.isDub ? -1 : 1;
       if (b.priorityScore !== a.priorityScore) return b.priorityScore - a.priorityScore;
       return a.studio.localeCompare(b.studio, 'ru');
     });
+
+  const jpCvhOpt = buildCvhOriginalJpOptionNative(params.malId, params.episode, cvhItems);
+  if (jpCvhOpt) sorted.push(jpCvhOpt);
+  if (aoData.aoJpTrackName && aoData.aoPageUrl) {
+    sorted.push({
+      id: `ao2-jp-${params.malId}-${params.episode}`,
+      studio: 'Японский оригинал',
+      rawDubbing: aoData.aoJpTrackName,
+      player: 'AnimeOn 2.0 (1080p)',
+      embedUrl: '',
+      isDub: false,
+      isOriginalJp: true,
+      jpSourceKind: 'animeon',
+      priorityScore: 9998,
+      maxHeight: 1080,
+      aoTrackName: aoData.aoJpTrackName,
+      aoPageUrl: aoData.aoPageUrl,
+    });
+  }
+
+  return sorted;
 }
 
 /**

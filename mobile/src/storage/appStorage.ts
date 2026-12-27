@@ -19,6 +19,7 @@ const KEYS = {
   USER_RATINGS: '@aniflow/user_ratings_v1',
   PREFERRED_AUDIO: '@aniflow/preferred_audio_v1',
   PREFERRED_RU_STUDIO: '@aniflow/preferred_ru_studio_v1',
+  PREFERRED_JP_SOURCE: '@aniflow/preferred_jp_source_v1',
   PREFERRED_SUBS_ENABLED: '@aniflow/preferred_subs_enabled_v1',
   CUSTOM_LINKS: '@aniflow/custom_episode_links_v1',
   COVER_QUALITY_MODE: '@aniflow/cover_quality_mode_v1',
@@ -38,6 +39,7 @@ export const DEFAULT_SERVER_CONFIG: ServerConfig = {
   animeonLoggedIn: false,
   animeonUserLabel: '',
   upscaleMode: 'eco',
+  skipFillers: false,
 };
 
 export async function loadServerConfig(): Promise<ServerConfig> {
@@ -49,7 +51,12 @@ export async function loadServerConfig(): Promise<ServerConfig> {
       parsed.upscaleMode === 'off' || parsed.upscaleMode === 'max' || parsed.upscaleMode === 'eco'
         ? parsed.upscaleMode
         : 'eco';
-    return { ...DEFAULT_SERVER_CONFIG, ...parsed, upscaleMode: mode };
+    return {
+      ...DEFAULT_SERVER_CONFIG,
+      ...parsed,
+      upscaleMode: mode,
+      skipFillers: Boolean(parsed.skipFillers),
+    };
   } catch {
     return DEFAULT_SERVER_CONFIG;
   }
@@ -70,6 +77,7 @@ export async function saveServerConfig(config: ServerConfig): Promise<void> {
     animeonLoggedIn: Boolean(config.animeonLoggedIn),
     animeonUserLabel: String(config.animeonUserLabel || ''),
     upscaleMode: mode,
+    skipFillers: Boolean(config.skipFillers),
   };
   await AsyncStorage.setItem(KEYS.SERVER_CONFIG, JSON.stringify(cleaned));
 }
@@ -152,7 +160,16 @@ export async function removeWatchHistoryEntry(
   malId: string
 ): Promise<Record<string, WatchProgress>> {
   const history = await loadWatchHistory();
-  delete history[malId];
+  const target = history[malId];
+  if (target?.franchiseKey) {
+    for (const key of Object.keys(history)) {
+      if (history[key]?.franchiseKey === target.franchiseKey) {
+        delete history[key];
+      }
+    }
+  } else {
+    delete history[malId];
+  }
   await AsyncStorage.setItem(KEYS.WATCH_HISTORY, JSON.stringify(history));
   return history;
 }
@@ -354,7 +371,44 @@ export async function saveWatchedIds(ids: string[]): Promise<void> {
 
 const memPreferredAudio = new Map<string, string>();
 const memPreferredRuStudio = new Map<string, string>();
+const memPreferredJpSource = new Map<string, 'anikoto' | 'cvh' | 'animeon'>();
 const memPreferredSubsEnabled = new Map<string, boolean>();
+
+export async function getPreferredJpSourceForAnime(
+  malId: string
+): Promise<'anikoto' | 'cvh' | 'animeon' | null> {
+  if (memPreferredJpSource.has(malId)) {
+    return memPreferredJpSource.get(malId) || null;
+  }
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.PREFERRED_JP_SOURCE);
+    if (!raw) return null;
+    const map = JSON.parse(raw) || {};
+    const val = map[malId];
+    if (val === 'anikoto' || val === 'cvh' || val === 'animeon') {
+      memPreferredJpSource.set(malId, val);
+      return val;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function savePreferredJpSourceForAnime(
+  malId: string,
+  src: 'anikoto' | 'cvh' | 'animeon'
+): Promise<void> {
+  memPreferredJpSource.set(malId, src);
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.PREFERRED_JP_SOURCE);
+    const map = raw ? JSON.parse(raw) || {} : {};
+    map[malId] = src;
+    await AsyncStorage.setItem(KEYS.PREFERRED_JP_SOURCE, JSON.stringify(map));
+  } catch {
+    // Ignore storage error
+  }
+}
 
 export async function getPreferredAudioForAnime(malId: string): Promise<string | null> {
   if (memPreferredAudio.has(malId)) {

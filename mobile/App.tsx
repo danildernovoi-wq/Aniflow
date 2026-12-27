@@ -1,7 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Image,
+  Modal,
   Platform,
   SafeAreaView,
+  ScrollView,
   StatusBar as RNStatusBar,
   StyleSheet,
   Text,
@@ -10,6 +13,10 @@ import {
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { fetchAnimeByMalId } from './src/api/catalog';
+import {
+  fetchAnimeEpisodeMeta,
+  resolveResumeEpisodeSkippingFillers,
+} from './src/api/episodeMetaClient';
 import {
   checkServerHealth,
   resolveEpisodeSource,
@@ -47,9 +54,11 @@ import {
   AnimeItem,
   CoverQualityMode,
   EpisodeSource,
+  FranchiseNode,
   ServerConfig,
   WatchProgress,
 } from './src/types/anime';
+import { FranchiseSeasonInfo } from './src/utils/franchiseSeasons';
 import { ParsedPlaylistEpisode } from './src/utils/playlistParser';
 import { setNativeAnime4kMode } from './src/utils/anime4kNative';
 
@@ -116,6 +125,17 @@ export default function App() {
   const [favorites, setFavorites] = useState<AnimeItem[]>([]);
   const [watchedIds, setWatchedIds] = useState<string[]>([]);
   const [userRatings, setUserRatings] = useState<Record<string, number>>({});
+  const [notifOpen, setNotifOpen] = useState<boolean>(false);
+  const [newEpNotifs, setNewEpNotifs] = useState<
+    Array<{
+      malId: string;
+      anime: AnimeItem;
+      lastWatchedEp: number;
+      airedEp: number;
+      newCount: number;
+    }>
+  >([]);
+  const notifCheckedRef = useRef<string>('');
   const [watchHistory, setWatchHistory] = useState<Record<string, WatchProgress>>({});
   const [customLinks, setCustomLinks] = useState<Record<string, EpisodeSource>>({});
 
@@ -215,6 +235,76 @@ export default function App() {
     return new Set(watchedIds);
   }, [watchedIds]);
 
+  // Silently check tracked ongoing titles (favorites + watchHistory) for newly aired episodes
+  useEffect(() => {
+    const candidateIds: string[] = [];
+    const seen = new Set<string>();
+    const knownById = new Map<string, AnimeItem>();
+    for (const f of favorites) {
+      if (!f?.malId || seen.has(f.malId) || watchedIdSet.has(f.malId)) continue;
+      if (f.status === 'ongoing' || !f.status) {
+        seen.add(f.malId);
+        candidateIds.push(f.malId);
+        knownById.set(f.malId, f);
+      }
+    }
+    for (const h of Object.values(watchHistory)) {
+      if (!h?.malId || seen.has(h.malId) || watchedIdSet.has(h.malId)) continue;
+      seen.add(h.malId);
+      candidateIds.push(h.malId);
+    }
+    const sig = candidateIds.slice(0, 12).join(',');
+    if (!sig || notifCheckedRef.current === sig) return;
+    notifCheckedRef.current = sig;
+
+    let cancelled = false;
+    (async () => {
+      const results: Array<{
+        malId: string;
+        anime: AnimeItem;
+        lastWatchedEp: number;
+        airedEp: number;
+        newCount: number;
+      }> = [];
+      const slice = candidateIds.slice(0, 12);
+      const fetched = await Promise.all(
+        slice.map(async (id) => {
+          try {
+            return await fetchAnimeByMalId(id);
+          } catch {
+            return knownById.get(id) || null;
+          }
+        })
+      );
+      if (cancelled) return;
+      for (const a of fetched) {
+        if (!a || a.status !== 'ongoing') continue;
+        const aired = Math.max(0, a.episodesAired || 0);
+        if (aired <= 0) continue;
+        const hist = watchHistory[a.malId];
+        const lastWatched = hist
+          ? hist.positionSec <= 0 && hist.durationSec <= 0
+            ? Math.max(0, hist.episode - 1)
+            : hist.episode
+          : 0;
+        const diff = aired - lastWatched;
+        if (diff > 0 && lastWatched >= 0 && (hist || favoriteIds.has(a.malId))) {
+          results.push({
+            malId: a.malId,
+            anime: a,
+            lastWatchedEp: lastWatched,
+            airedEp: aired,
+            newCount: diff,
+          });
+        }
+      }
+      setNewEpNotifs(results);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [favorites, watchHistory, watchedIdSet, favoriteIds]);
+
   const handleChangeCoverQualityMode = useCallback(async (mode: CoverQualityMode) => {
     setCoverQualityMode(mode);
     await saveCoverQualityMode(mode);
@@ -300,6 +390,92 @@ export default function App() {
     [playingAnime, serverConfig, customLinks]
   );
 
+  const handleAdvanceToNextSeason = useCallback(
+    async (
+      nextSeasonMalId: string,
+      nextSeasonNumber: number,
+      franchiseInfo: FranchiseSeasonInfo,
+      fallbackNode?: FranchiseNode
+    ) => {
+      const full = await fetchAnimeByMalId(nextSeasonMalId);
+      const nextAnime: AnimeItem = full || {
+        id: nextSeasonMalId,
+        malId: nextSeasonMalId,
+        titleRu: fallbackNode?.titleRu || franchiseInfo.franchiseTitle || `Anime #${nextSeasonMalId}`,
+        titleEn: '',
+        titleJp: '',
+        titleRomaji: '',
+        posterUrl: fallbackNode?.posterUrl || playingAnime?.posterUrl || '',
+        score: fallbackNode?.score || 0,
+        year: fallbackNode?.year ?? null,
+        kind: fallbackNode?.kind || 'tv',
+        status: fallbackNode?.status || 'released',
+        episodesTotal: fallbackNode?.episodesTotal || 12,
+        episodesAired: fallbackNode?.episodesTotal || 12,
+        descriptionRu: '',
+        genres: [],
+      };
+      const total = Math.max(
+        1,
+        nextAnime.episodesTotal > 0 && nextAnime.status !== 'ongoing'
+          ? nextAnime.episodesTotal
+          : nextAnime.episodesAired || nextAnime.episodesTotal || 12
+      );
+      let startEp = 1;
+      if (serverConfig.skipFillers) {
+        try {
+          const meta = await fetchAnimeEpisodeMeta({
+            malId: nextAnime.malId,
+            titleEn: nextAnime.titleEn,
+            titleRomaji: nextAnime.titleRomaji,
+            totalEpisodes: total,
+            serverUrl: serverConfig.serverUrl,
+          });
+          const fillerSet = new Set<number>(meta.fillerEpisodes || []);
+          startEp = resolveResumeEpisodeSkippingFillers(
+            1,
+            0,
+            Math.max(total, meta.totalPlanned || 0),
+            fillerSet,
+            true
+          );
+        } catch {
+          startEp = 1;
+        }
+      }
+      setPlayingAnime(nextAnime);
+      setPlayingEpisode(startEp);
+      setPlayingTotalEpisodes(total);
+      setPlayingSource(null);
+      if (detailVisible) {
+        setSelectedAnime(nextAnime);
+      }
+      const resolved = await resolveEpisodeSource(
+        serverConfig,
+        nextAnime.malId,
+        startEp,
+        customLinks
+      );
+      setPlayingSource(resolved);
+      const updatedHistory = await saveWatchProgressEntry({
+        malId: nextAnime.malId,
+        animeTitle: nextAnime.titleRu,
+        posterUrl: nextAnime.posterUrl,
+        episode: startEp,
+        positionSec: 0,
+        durationSec: 0,
+        preferredAudio: playingAnime ? watchHistory[playingAnime.malId]?.preferredAudio || 'EN' : 'EN',
+        subtitleOffsetSec: 0,
+        updatedAt: Date.now(),
+        franchiseKey: franchiseInfo.franchiseKey,
+        franchiseTitle: franchiseInfo.franchiseTitle,
+        seasonNumber: nextSeasonNumber,
+      });
+      setWatchHistory(updatedHistory);
+    },
+    [serverConfig, customLinks, playingAnime, detailVisible, watchHistory]
+  );
+
   const handleSaveProgress = useCallback(async (entry: WatchProgress) => {
     const updated = await saveWatchProgressEntry(entry);
     setWatchHistory(updated);
@@ -357,9 +533,52 @@ export default function App() {
     []
   );
 
+  const relatedAnimeReqRef = useRef<number>(0);
+
+  const handleOpenAnimeDetail = useCallback((anime: AnimeItem) => {
+    setSelectedAnime(anime);
+    setDetailVisible(true);
+    const reqId = ++relatedAnimeReqRef.current;
+    fetchAnimeByMalId(anime.malId)
+      .then((full) => {
+        if (!full || reqId !== relatedAnimeReqRef.current) return;
+        const hasCyr = (s?: string) => Boolean(s && /[а-яё]/i.test(s));
+        setSelectedAnime((prev) => {
+          if (!prev || prev.malId !== full.malId) return prev;
+          const prevGenresRu = prev.genres.some((g) => hasCyr(g));
+          const fullGenresRu = full.genres.some((g) => hasCyr(g));
+          return {
+            ...prev,
+            ...full,
+            titleRu:
+              hasCyr(prev.titleRu) && !hasCyr(full.titleRu)
+                ? prev.titleRu
+                : full.titleRu || prev.titleRu,
+            descriptionRu:
+              hasCyr(prev.descriptionRu) && !hasCyr(full.descriptionRu)
+                ? prev.descriptionRu
+                : full.descriptionRu || prev.descriptionRu,
+            genres:
+              prevGenresRu && !fullGenresRu
+                ? prev.genres
+                : full.genres.length > 0
+                ? full.genres
+                : prev.genres,
+            episodesTotal: full.episodesTotal > 0 ? full.episodesTotal : prev.episodesTotal,
+            episodesAired: full.episodesAired > 0 ? full.episodesAired : prev.episodesAired,
+            bannerUrl: full.bannerUrl || prev.bannerUrl,
+            posterAnilistUhd: full.posterAnilistUhd || prev.posterAnilistUhd,
+          };
+        });
+      })
+      .catch(() => {});
+  }, []);
+
   const handleSelectRelatedAnime = useCallback(
     async (malId: string, fallback?: Partial<AnimeItem>) => {
+      const reqId = ++relatedAnimeReqRef.current;
       const full = await fetchAnimeByMalId(malId);
+      if (reqId !== relatedAnimeReqRef.current) return;
       const nextAnime: AnimeItem = full || {
         id: malId,
         malId,
@@ -400,6 +619,7 @@ export default function App() {
           nextConfig.upscaleMode === 'eco'
             ? nextConfig.upscaleMode
             : 'eco',
+        skipFillers: Boolean(nextConfig.skipFillers),
       };
       setServerConfig(clean);
       setNativeAnime4kMode(clean.upscaleMode || 'eco');
@@ -446,11 +666,35 @@ export default function App() {
       const anime = await resolveAnimeFromProgress(progress);
       const total = Math.max(
         1,
-        anime.episodesAired || anime.episodesTotal || progress.episode
+        anime.episodesTotal > 0 && anime.status !== 'ongoing'
+          ? anime.episodesTotal
+          : anime.episodesAired || anime.episodesTotal || progress.episode
       );
-      await handleOpenEpisode(anime, progress.episode, total);
+      let targetEp = progress.episode;
+      if (serverConfig.skipFillers && progress.positionSec < 5) {
+        try {
+          const meta = await fetchAnimeEpisodeMeta({
+            malId: anime.malId,
+            titleEn: anime.titleEn,
+            titleRomaji: anime.titleRomaji,
+            totalEpisodes: total,
+            serverUrl: serverConfig.serverUrl,
+          });
+          const fillerSet = new Set<number>(meta.fillerEpisodes || []);
+          targetEp = resolveResumeEpisodeSkippingFillers(
+            progress.episode,
+            progress.positionSec,
+            Math.max(total, meta.totalPlanned || 0),
+            fillerSet,
+            true
+          );
+        } catch {
+          // Proceed with saved episode on lookup error
+        }
+      }
+      await handleOpenEpisode(anime, targetEp, total);
     },
-    [resolveAnimeFromProgress, handleOpenEpisode]
+    [resolveAnimeFromProgress, handleOpenEpisode, serverConfig.skipFillers, serverConfig.serverUrl]
   );
 
   const handleOpenHistoryDetail = useCallback(
@@ -472,15 +716,38 @@ export default function App() {
           Ani<Text style={styles.brandAccent}>Flow</Text>
         </Text>
 
-        {serverConfig.animeonLoggedIn ? (
-          <TouchableOpacity
-            style={styles.accountLink}
-            onPress={() => setActiveTab('settings')}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-          >
-            <Text style={styles.accountLinkText}>AnimeOn</Text>
-          </TouchableOpacity>
-        ) : null}
+        <View style={styles.headerRight}>
+          {(activeTab === 'catalog' || activeTab === 'library') && (
+            <TouchableOpacity
+              style={styles.bellBtn}
+              onPress={() => setNotifOpen(true)}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            >
+              <View style={styles.bellGlyphWrap}>
+                <View style={styles.bellGlyphLoop} />
+                <View style={styles.bellGlyphDome} />
+                <View style={styles.bellGlyphBrim} />
+                <View style={styles.bellGlyphClapper} />
+              </View>
+              {newEpNotifs.length > 0 && (
+                <View style={styles.bellBadge}>
+                  <Text style={styles.bellBadgeText}>
+                    {newEpNotifs.length > 9 ? '9+' : newEpNotifs.length}
+                  </Text>
+                </View>
+              )}
+            </TouchableOpacity>
+          )}
+          {serverConfig.animeonLoggedIn ? (
+            <TouchableOpacity
+              style={styles.accountLink}
+              onPress={() => setActiveTab('settings')}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            >
+              <Text style={styles.accountLinkText}>AnimeOn</Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
       </View>
 
       {/* Active Screen */}
@@ -499,10 +766,7 @@ export default function App() {
             onToggleFavorite={handleToggleFavorite}
             onToggleWatched={(anime) => handleToggleWatchedByMalId(anime.malId, anime)}
             onResumeHistory={handleResumeFromHistory}
-            onSelectAnime={(anime) => {
-              setSelectedAnime(anime);
-              setDetailVisible(true);
-            }}
+            onSelectAnime={handleOpenAnimeDetail}
           />
         )}
 
@@ -514,10 +778,7 @@ export default function App() {
             userRatings={userRatings}
             coverQualityMode={coverQualityMode}
             customCovers={customCovers}
-            onSelectAnime={(anime) => {
-              setSelectedAnime(anime);
-              setDetailVisible(true);
-            }}
+            onSelectAnime={handleOpenAnimeDetail}
             onOpenHistoryDetail={handleOpenHistoryDetail}
             onResumeHistory={handleResumeFromHistory}
             onRemoveHistoryEntry={handleRemoveHistoryEntry}
@@ -581,6 +842,7 @@ export default function App() {
         customLinks={customLinks}
         coverQualityMode={coverQualityMode}
         customCovers={customCovers}
+        skipFillers={Boolean(serverConfig.skipFillers)}
         onClose={() => setDetailVisible(false)}
         onToggleFavorite={handleToggleFavorite}
         onToggleWatched={(anime) => handleToggleWatchedByMalId(anime.malId, anime)}
@@ -607,14 +869,79 @@ export default function App() {
         animeonLoggedIn={Boolean(serverConfig.animeonLoggedIn)}
         serverUrl={serverConfig.serverUrl || ''}
         upscaleMode={serverConfig.upscaleMode || 'eco'}
+        skipFillers={Boolean(serverConfig.skipFillers)}
         onChangeUpscaleMode={(mode) => {
           handleSaveAndTestServer({ ...serverConfig, upscaleMode: mode });
         }}
         onClose={() => setPlayerVisible(false)}
         onChangeEpisode={handleChangeEpisodeInsidePlayer}
+        onAdvanceToNextSeason={handleAdvanceToNextSeason}
         onSaveProgress={handleSaveProgress}
         onSaveCustomSource={handleSaveCustomSource}
       />
+
+      {/* New Episodes Notification Modal */}
+      <Modal
+        visible={notifOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setNotifOpen(false)}
+      >
+        <TouchableOpacity
+          style={styles.notifBackdrop}
+          activeOpacity={1}
+          onPress={() => setNotifOpen(false)}
+        >
+          <TouchableOpacity
+            activeOpacity={1}
+            style={styles.notifCard}
+            onPress={() => {}}
+          >
+            <View style={styles.notifHeader}>
+              <Text style={styles.notifTitle}>Уведомления</Text>
+              <TouchableOpacity onPress={() => setNotifOpen(false)}>
+                <Text style={styles.notifClose}>✕</Text>
+              </TouchableOpacity>
+            </View>
+            {newEpNotifs.length === 0 ? (
+              <Text style={styles.notifEmpty}>
+                Пока нет новых серий у ваших онгоингов.
+              </Text>
+            ) : (
+              <ScrollView style={styles.notifScroll}>
+                {newEpNotifs.map((n) => (
+                  <TouchableOpacity
+                    key={`notif-${n.malId}`}
+                    style={styles.notifRow}
+                    onPress={() => {
+                      setNotifOpen(false);
+                      handleOpenAnimeDetail(n.anime);
+                    }}
+                  >
+                    <Image
+                      source={{ uri: customCovers[n.malId] || n.anime.posterUrl }}
+                      style={styles.notifPoster}
+                    />
+                    <View style={styles.notifBody}>
+                      <Text numberOfLines={2} style={styles.notifAnimeTitle}>
+                        {n.anime.titleRu}
+                      </Text>
+                      <Text style={styles.notifMeta}>
+                        {n.newCount === 1
+                          ? `Новая серия ${n.airedEp}`
+                          : `+${n.newCount} новых серий (до ${n.airedEp})`}
+                      </Text>
+                    </View>
+                    <View style={styles.notifNewPill}>
+                      <Text style={styles.notifNewPillText}>+{n.newCount}</Text>
+                    </View>
+                  </TouchableOpacity>
+                ))}
+              </ScrollView>
+            )}
+          </TouchableOpacity>
+        </TouchableOpacity>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -656,6 +983,163 @@ const styles = StyleSheet.create({
     color: COLORS.textSecondary,
     fontSize: 12,
     fontWeight: '600',
+  },
+  headerRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  bellBtn: {
+    position: 'relative',
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bellIcon: {
+    fontSize: 15,
+  },
+  bellGlyphWrap: {
+    width: 16,
+    height: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bellGlyphLoop: {
+    width: 3,
+    height: 2,
+    borderTopLeftRadius: 2,
+    borderTopRightRadius: 2,
+    backgroundColor: '#E2E8F0',
+    marginBottom: -0.5,
+  },
+  bellGlyphDome: {
+    width: 11,
+    height: 9,
+    borderTopLeftRadius: 6,
+    borderTopRightRadius: 6,
+    borderWidth: 1.5,
+    borderBottomWidth: 0,
+    borderColor: '#E2E8F0',
+  },
+  bellGlyphBrim: {
+    width: 14,
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: '#E2E8F0',
+  },
+  bellGlyphClapper: {
+    width: 4,
+    height: 2,
+    borderBottomLeftRadius: 2,
+    borderBottomRightRadius: 2,
+    backgroundColor: '#E2E8F0',
+    marginTop: 1,
+  },
+  bellBadge: {
+    position: 'absolute',
+    top: -4,
+    right: -4,
+    minWidth: 17,
+    height: 17,
+    borderRadius: 9,
+    backgroundColor: COLORS.accent,
+    paddingHorizontal: 4,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1.5,
+    borderColor: COLORS.bg,
+  },
+  bellBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 9.5,
+    fontWeight: '800',
+  },
+  notifBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(5, 5, 10, 0.72)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
+  notifCard: {
+    width: '100%',
+    maxWidth: 420,
+    maxHeight: '72%',
+    backgroundColor: COLORS.surface,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    padding: 16,
+  },
+  notifHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  notifTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 17,
+    fontWeight: '800',
+  },
+  notifClose: {
+    color: COLORS.textMuted,
+    fontSize: 17,
+    fontWeight: '700',
+    paddingHorizontal: 6,
+  },
+  notifEmpty: {
+    color: COLORS.textMuted,
+    fontSize: 13.5,
+    textAlign: 'center',
+    paddingVertical: 20,
+  },
+  notifScroll: {
+    maxHeight: 360,
+  },
+  notifRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.border,
+  },
+  notifPoster: {
+    width: 44,
+    height: 62,
+    borderRadius: 7,
+    backgroundColor: COLORS.bg,
+  },
+  notifBody: {
+    flex: 1,
+  },
+  notifAnimeTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  notifMeta: {
+    color: '#C4B5FD',
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 3,
+  },
+  notifNewPill: {
+    backgroundColor: COLORS.accent,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  notifNewPillText: {
+    color: '#FFFFFF',
+    fontSize: 11.5,
+    fontWeight: '800',
   },
   mainBody: {
     flex: 1,

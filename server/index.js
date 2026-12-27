@@ -1718,8 +1718,45 @@ async function fetchAnimeOnInfoNode(malId) {
   }
 }
 
-function normalizeFranchiseNodesNode(rawNodes) {
+function computeSequelChainSet(rawLinks, startMalId) {
+  if (!Array.isArray(rawLinks) || rawLinks.length === 0 || !startMalId) {
+    return null;
+  }
+  const adj = new Map();
+  const addEdge = (a, b) => {
+    if (!adj.has(a)) adj.set(a, []);
+    adj.get(a).push(b);
+  };
+  for (const l of rawLinks) {
+    const rel = String(l?.relation || '').toLowerCase();
+    if (rel !== 'sequel' && rel !== 'prequel') continue;
+    if (l.source_id === undefined || l.source_id === null || l.target_id === undefined || l.target_id === null) {
+      continue;
+    }
+    const s = String(l.source_id);
+    const t = String(l.target_id);
+    addEdge(s, t);
+    addEdge(t, s);
+  }
+  const root = String(startMalId);
+  const visited = new Set([root]);
+  const queue = [root];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    const neighbors = adj.get(cur) || [];
+    for (const next of neighbors) {
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return visited;
+}
+
+function normalizeFranchiseNodesNode(rawNodes, rawLinks, startMalId) {
   if (!Array.isArray(rawNodes)) return [];
+  const sequelSet = computeSequelChainSet(rawLinks, startMalId);
   const seen = new Set();
   const out = [];
   for (const n of rawNodes) {
@@ -1744,6 +1781,7 @@ function normalizeFranchiseNodesNode(rawNodes) {
       episodesTotal: Number(n.episodes_total || n.episodes_aired || 0),
       status: String(n.status || 'released'),
       dateTs: Number(n.date || 0),
+      ...(sequelSet !== null ? { inSequelChain: sequelSet.has(id) } : {}),
     });
   }
   return out.sort((a, b) => {
@@ -1763,7 +1801,11 @@ async function handleAnimeOnInfo(res, parsedUrl) {
   }
 
   const info = await fetchAnimeOnInfoNode(malId);
-  let franchiseNodes = normalizeFranchiseNodesNode(info?.franchise?.nodes || []);
+  let franchiseNodes = normalizeFranchiseNodesNode(
+    info?.franchise?.nodes || [],
+    info?.franchise?.links || [],
+    malId
+  );
 
   if (franchiseNodes.length === 0) {
     try {
@@ -1776,7 +1818,11 @@ async function handleAnimeOnInfo(res, parsedUrl) {
       );
       if (shRes.ok) {
         const sh = await shRes.json();
-        franchiseNodes = normalizeFranchiseNodesNode(sh?.nodes || []);
+        franchiseNodes = normalizeFranchiseNodesNode(
+          sh?.nodes || [],
+          sh?.links || [],
+          malId
+        );
       }
     } catch {
       // Ignore Shikimori fallback error
@@ -2011,6 +2057,42 @@ async function fetchCvhPlaylistNode(malId) {
   } catch {
     return [];
   }
+}
+
+function buildCvhOriginalJpOptionNode(malId, episode, items) {
+  if (!Array.isArray(items) || !items.length) return null;
+  const candidates = items.filter(
+    (it) =>
+      it &&
+      (Number(it.episode) === episode ||
+        (episode === 1 && (it.episode == null || Number(it.episode) === 0))) &&
+      it.vkId &&
+      /субтитр|оригинал|япон/i.test(`${it.voiceType || ''} ${it.voiceStudio || ''}`)
+  );
+  if (!candidates.length) return null;
+  const score = (it) => {
+    const s = String(it.voiceStudio || '').trim().toLowerCase();
+    let sc = 0;
+    if (Number(it.season || 1) === 1) sc += 50;
+    if (!s || /оригинал|япон|jap/.test(s)) sc += 30;
+    else if (/subvost/.test(s)) sc += 20;
+    else if (/medusasub/.test(s)) sc += 15;
+    return sc;
+  };
+  const chosen = [...candidates].sort((a, b) => score(b) - score(a))[0];
+  if (!chosen?.vkId) return null;
+  return {
+    id: `cvh-jp-${malId}-${chosen.vkId}`,
+    studio: 'Японский оригинал',
+    rawDubbing: 'Японский оригинал',
+    player: 'CVH 1080p',
+    embedUrl: `cvh:${chosen.vkId}`,
+    isDub: false,
+    isOriginalJp: true,
+    jpSourceKind: 'cvh',
+    priorityScore: 9999,
+    maxHeight: 1080,
+  };
 }
 
 function buildCvhEpisodeOptionsNode(malId, episode, items, classifyCtx) {
@@ -2374,6 +2456,18 @@ async function handleSkipTimes(res, parsedUrl) {
     combined.push(...aniRes.eds);
   }
 
+  // Fallback intro recap for episodes >= 2 when AniSkip lacks a recap but OP starts late (2:45..7:00)
+  const hasIntroRecap = combined.some((it) => it.type === 'recap' && it.startTime <= 60);
+  const firstOp = combined.find((it) => it.type === 'op');
+  if (!hasIntroRecap && episode >= 2 && firstOp && firstOp.startTime >= 165 && firstOp.startTime <= 420) {
+    combined.push({
+      type: 'recap',
+      startTime: 0,
+      endTime: Math.max(30, firstOp.startTime - 1),
+      label: 'Пропустить повтор',
+    });
+  }
+
   combined.sort((a, b) => a.startTime - b.startTime);
   skipTimesCacheNode.set(cacheKey, { ts: Date.now(), intervals: combined });
   sendJson(res, 200, { intervals: combined });
@@ -2473,6 +2567,7 @@ async function handleRuVoiceList(res, parsedUrl) {
 
   // Extract AnimeOn 2.0 self-hosted tracks for this episode (fallback 1080p ONLY when AniLibria 1080p & CVH 1080p are absent!)
   let aoPageUrl = '';
+  let aoJpTrackName = '';
   const aoSelfHostedMap = new Map();
   const hasAoSelfHosted =
     Boolean(aoInfo?.has_self_hosted) && aoInfo?.self_hosted?.available !== false;
@@ -2494,7 +2589,11 @@ async function handleRuVoiceList(res, parsedUrl) {
           if (typeof rawName !== 'string') continue;
           const clean = rawName.trim();
           if (!clean) continue;
-          if (/^(?:jap|jp|jpn|japanese|eng|en|english|оригинал|orig|английский)$/i.test(clean)) {
+          if (/^(?:jap|jp|jpn|japanese|оригинал|orig)$/i.test(clean)) {
+            if (!aoJpTrackName) aoJpTrackName = clean;
+            continue;
+          }
+          if (/^(?:eng|en|english|английский)$/i.test(clean)) {
             continue;
           }
           if (/subtitle|субтитр|\bsub\b|\bsubs\b/i.test(clean)) continue;
@@ -2629,7 +2728,290 @@ async function handleRuVoiceList(res, parsedUrl) {
       return a.studio.localeCompare(b.studio, 'ru');
     });
 
+  const jpCvhOpt = buildCvhOriginalJpOptionNode(malId, episode, cvhItems);
+  if (jpCvhOpt) options.push(jpCvhOpt);
+  if (aoJpTrackName && aoPageUrl) {
+    options.push({
+      id: `ao2-jp-${malId}-${episode}`,
+      studio: 'Японский оригинал',
+      rawDubbing: aoJpTrackName,
+      player: 'AnimeOn 2.0 (1080p)',
+      embedUrl: '',
+      isDub: false,
+      isOriginalJp: true,
+      jpSourceKind: 'animeon',
+      priorityScore: 9998,
+      maxHeight: 1080,
+      aoTrackName: aoJpTrackName,
+      aoPageUrl,
+    });
+  }
+
   sendJson(res, 200, { options });
+}
+
+const episodeMetaCacheNode = new Map();
+const EPISODE_META_TTL_MS = 30 * 60 * 1000;
+
+function toIsoDateFromUnixSecNode(sec) {
+  if (!Number.isFinite(sec) || sec <= 0) return null;
+  const d = new Date(sec * 1000);
+  if (Number.isNaN(d.getTime())) return null;
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+function addDaysIsoNode(isoDate, days) {
+  const m = String(isoDate || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return null;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  d.setUTCDate(d.getUTCDate() + days);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+function parseFillerRangesNode(raw) {
+  const clean = String(raw || '').replace(/<[^>]+>/g, '').trim();
+  if (!clean) return [];
+  const out = new Set();
+  for (const part of clean.split(',')) {
+    const p = part.trim();
+    const rm = p.match(/^(\d+)\s*[-–]\s*(\d+)$/);
+    if (rm) {
+      const a = Number(rm[1]);
+      const b = Number(rm[2]);
+      if (a > 0 && b >= a && b - a <= 500) {
+        for (let i = a; i <= b; i++) out.add(i);
+      }
+      continue;
+    }
+    const n = Number(p);
+    if (Number.isInteger(n) && n > 0) out.add(n);
+  }
+  return Array.from(out).sort((a, b) => a - b);
+}
+
+function slugifyForAflNode(title) {
+  return String(title || '')
+    .toLowerCase()
+    .replace(/['’`]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+async function fetchFillerEpisodesNode(titleEn, titleRomaji) {
+  const rawTitles = [titleEn || '', titleRomaji || ''].filter(Boolean);
+  const slugs = [];
+  const pushSlug = (s) => {
+    const sl = slugifyForAflNode(s);
+    if (sl && sl.length >= 2 && !slugs.includes(sl)) slugs.push(sl);
+  };
+  for (const t of rawTitles) {
+    pushSlug(t);
+    if (t.includes(':')) pushSlug(t.split(':')[0]);
+    const noSeason = t.replace(/\b(?:season\s*\d+|\d+(?:st|nd|rd|th)\s*season)\b/gi, '').trim();
+    if (noSeason && noSeason !== t) pushSlug(noSeason);
+  }
+  for (const slug of slugs.slice(0, 3)) {
+    try {
+      const r = await fetch(`https://www.animefillerlist.com/shows/${encodeURIComponent(slug)}`, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0' },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!r.ok) continue;
+      const html = await r.text();
+      const m = html.match(
+        /<div[^>]*class="filler"[^>]*>[\s\S]*?<span[^>]*class="[^"]*\bEpisodes\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i
+      );
+      if (m && m[1]) {
+        const parsed = parseFillerRangesNode(m[1]);
+        if (parsed.length > 0) return parsed;
+      }
+      if (/class="[^"]*EpisodeList/i.test(html)) return [];
+    } catch {}
+  }
+  return [];
+}
+
+async function translateTitlesBatchNode(titles) {
+  if (!titles.length) return [];
+  const out = [...titles];
+  const CHUNK = 35;
+  for (let i = 0; i < titles.length; i += CHUNK) {
+    const slice = titles.slice(i, i + CHUNK).map((t) => String(t || '').replace(/\r?\n/g, ' ').trim());
+    const joined = slice.join('\n');
+    if (!joined.trim()) continue;
+    try {
+      const r = await fetch(
+        `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ru&dt=t&q=${encodeURIComponent(joined)}`,
+        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(5000) }
+      );
+      if (!r.ok) continue;
+      const j = await r.json();
+      const fullText = Array.isArray(j?.[0])
+        ? j[0].map((seg) => (seg && seg[0] ? String(seg[0]) : '')).join('')
+        : '';
+      const lines = fullText.split('\n');
+      if (lines.length === slice.length) {
+        for (let k = 0; k < slice.length; k++) {
+          const translated = String(lines[k] || '').trim();
+          if (translated) out[i + k] = translated;
+        }
+      }
+    } catch {}
+  }
+  return out;
+}
+
+async function handleEpisodeMeta(res, parsedUrl) {
+  const malId = (parsedUrl.searchParams.get('malId') || '').trim();
+  const titleEn = (parsedUrl.searchParams.get('titleEn') || '').trim();
+  const titleRomaji = (parsedUrl.searchParams.get('titleRomaji') || '').trim();
+  const totalEpisodesParam = Math.max(0, Number(parsedUrl.searchParams.get('totalEpisodes') || 0));
+  if (!malId) {
+    sendJson(res, 200, { malId: '', totalPlanned: 0, episodes: [], fillerEpisodes: [] });
+    return;
+  }
+  const cached = episodeMetaCacheNode.get(malId);
+  if (cached && Date.now() - cached.ts < EPISODE_META_TTL_MS) {
+    sendJson(res, 200, cached.data);
+    return;
+  }
+
+  const numericMal = Number(malId);
+  const aniZipPromise = fetch(`https://api.ani.zip/mappings?mal_id=${encodeURIComponent(malId)}`, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(5000),
+  })
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null);
+
+  const aniListQuery =
+    'query($idMal:Int){Media(idMal:$idMal,type:ANIME){episodes status nextAiringEpisode{episode airingAt} airingSchedule(perPage:50){nodes{episode airingAt}}}}';
+  const aniListPromise =
+    Number.isInteger(numericMal) && numericMal > 0
+      ? fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ query: aniListQuery, variables: { idMal: numericMal } }),
+          signal: AbortSignal.timeout(5000),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      : Promise.resolve(null);
+
+  const fillerPromise = fetchFillerEpisodesNode(titleEn, titleRomaji);
+
+  const [aniZipJson, aniListJson, fillerEpisodes] = await Promise.all([
+    aniZipPromise,
+    aniListPromise,
+    fillerPromise,
+  ]);
+
+  const fillerSet = new Set(fillerEpisodes);
+  const byEp = new Map();
+  let maxAniZipEp = 0;
+
+  const rawEps = aniZipJson?.episodes;
+  if (rawEps && typeof rawEps === 'object') {
+    for (const [key, val] of Object.entries(rawEps)) {
+      if (!/^\d+$/.test(key)) continue;
+      const epNum = Number(key);
+      if (!Number.isInteger(epNum) || epNum <= 0) continue;
+      if (epNum > maxAniZipEp) maxAniZipEp = epNum;
+      const tObj = val?.title || {};
+      const titleRu = typeof tObj.ru === 'string' ? tObj.ru.trim() : '';
+      const epTitleEn =
+        (typeof tObj.en === 'string' && tObj.en.trim()) ||
+        (typeof tObj['x-jat'] === 'string' && tObj['x-jat'].trim()) ||
+        '';
+      const airDate =
+        typeof val?.airdate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(val.airdate)
+          ? val.airdate.slice(0, 10)
+          : null;
+      byEp.set(epNum, {
+        episode: epNum,
+        titleRu,
+        titleEn: epTitleEn,
+        airDate,
+        isFiller: fillerSet.has(epNum),
+      });
+    }
+  }
+
+  const media = aniListJson?.data?.Media;
+  const anilistEpisodes = Number(media?.episodes || 0);
+  const scheduleNodes = Array.isArray(media?.airingSchedule?.nodes)
+    ? media.airingSchedule.nodes
+    : [];
+
+  let maxSchedEp = 0;
+  let lastSchedDate = null;
+  for (const node of scheduleNodes) {
+    const epNum = Number(node?.episode || 0);
+    if (!Number.isInteger(epNum) || epNum <= 0) continue;
+    if (epNum > maxSchedEp) maxSchedEp = epNum;
+    const d = toIsoDateFromUnixSecNode(Number(node?.airingAt || 0));
+    if (d) lastSchedDate = d;
+    const prev = byEp.get(epNum);
+    if (prev) {
+      if (d) prev.airDate = d;
+    } else {
+      byEp.set(epNum, { episode: epNum, titleRu: '', titleEn: '', airDate: d, isFiller: fillerSet.has(epNum) });
+    }
+  }
+
+  if (media?.nextAiringEpisode?.episode) {
+    const nEp = Number(media.nextAiringEpisode.episode);
+    const nDate = toIsoDateFromUnixSecNode(Number(media.nextAiringEpisode.airingAt || 0));
+    if (nEp > 0 && nDate) {
+      if (nEp > maxSchedEp) maxSchedEp = nEp;
+      lastSchedDate = nDate;
+      const prev = byEp.get(nEp);
+      if (prev) {
+        if (!prev.airDate) prev.airDate = nDate;
+      } else {
+        byEp.set(nEp, { episode: nEp, titleRu: '', titleEn: '', airDate: nDate, isFiller: fillerSet.has(nEp) });
+      }
+    }
+  }
+
+  const totalPlanned = Math.max(totalEpisodesParam, anilistEpisodes, maxAniZipEp, maxSchedEp);
+
+  if (totalPlanned > maxSchedEp && totalPlanned <= 60 && lastSchedDate) {
+    const anchorEp = maxSchedEp > 0 ? maxSchedEp : 1;
+    for (let epNum = anchorEp + 1; epNum <= totalPlanned; epNum++) {
+      const prev = byEp.get(epNum);
+      if (prev?.airDate) continue;
+      const proj = addDaysIsoNode(lastSchedDate, (epNum - anchorEp) * 7);
+      if (prev) prev.airDate = proj;
+      else byEp.set(epNum, { episode: epNum, titleRu: '', titleEn: '', airDate: proj, isFiller: fillerSet.has(epNum) });
+    }
+  }
+
+  const episodes = Array.from(byEp.values())
+    .map((e) => ({ ...e, isFiller: fillerSet.has(e.episode) }))
+    .sort((a, b) => a.episode - b.episode);
+
+  const missingIndices = [];
+  const toTranslate = [];
+  episodes.forEach((ep, idx) => {
+    if (!ep.titleRu && ep.titleEn && toTranslate.length < 100) {
+      missingIndices.push(idx);
+      toTranslate.push(ep.titleEn);
+    }
+  });
+  if (toTranslate.length > 0) {
+    const translated = await translateTitlesBatchNode(toTranslate);
+    for (let k = 0; k < missingIndices.length; k++) {
+      const t = translated[k];
+      if (t && t !== toTranslate[k]) {
+        episodes[missingIndices[k]].titleRu = t;
+      }
+    }
+  }
+
+  const data = { malId, totalPlanned, episodes, fillerEpisodes };
+  episodeMetaCacheNode.set(malId, { ts: Date.now(), data });
+  sendJson(res, 200, data);
 }
 
 async function handleRuVoiceStream(res, parsedUrl, serverBaseUrl) {
@@ -2996,6 +3378,17 @@ const server = http.createServer(async (req, res) => {
       await handleSkipTimes(res, parsedUrl);
     } catch {
       if (!res.headersSent) sendJson(res, 200, { intervals: [] });
+    }
+    return;
+  }
+
+  if (pathname === '/api/episode-meta') {
+    try {
+      await handleEpisodeMeta(res, parsedUrl);
+    } catch {
+      if (!res.headersSent) {
+        sendJson(res, 200, { malId: '', totalPlanned: 0, episodes: [], fillerEpisodes: [] });
+      }
     }
     return;
   }

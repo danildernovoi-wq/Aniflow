@@ -335,6 +335,19 @@ export async function fetchSkipTimes(params: FetchSkipTimesParams): Promise<Skip
     combined.push(...aniRes.eds);
   }
 
+  // Fallback intro recap for long-running shonen episodes (ep >= 2) where AniSkip lacks a recap
+  // entry, but the opening starts unusually late (2:45..7:00 — typical recap before OP).
+  const hasIntroRecap = combined.some((it) => it.type === 'recap' && it.startTime <= 60);
+  const firstOp = combined.find((it) => it.type === 'op');
+  if (!hasIntroRecap && ep >= 2 && firstOp && firstOp.startTime >= 165 && firstOp.startTime <= 420) {
+    combined.push({
+      type: 'recap',
+      startTime: 0,
+      endTime: Math.max(30, firstOp.startTime - 1),
+      label: 'Пропустить повтор',
+    });
+  }
+
   const sorted = combined.sort((a, b) => a.startTime - b.startTime);
   skipTimesCache.set(cacheKey, { ts: Date.now(), intervals: sorted });
   return sorted;

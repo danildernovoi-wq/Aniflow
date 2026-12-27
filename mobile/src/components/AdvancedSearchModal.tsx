@@ -15,8 +15,10 @@ import { COLORS } from '../theme/colors';
 interface AdvancedSearchModalProps {
   visible: boolean;
   initialFilters: AdvancedSearchFilters;
+  randomLoading?: boolean;
   onClose: () => void;
   onApply: (filters: AdvancedSearchFilters) => void;
+  onRandom?: (filters: AdvancedSearchFilters) => void;
   onReset: () => void;
 }
 
@@ -74,8 +76,10 @@ export function countActiveAdvancedFilters(f: AdvancedSearchFilters | null | und
 export const AdvancedSearchModal: React.FC<AdvancedSearchModalProps> = ({
   visible,
   initialFilters,
+  randomLoading = false,
   onClose,
   onApply,
+  onRandom,
   onReset,
 }) => {
   const [draft, setDraft] = useState<AdvancedSearchFilters>(initialFilters);
@@ -282,12 +286,25 @@ export const AdvancedSearchModal: React.FC<AdvancedSearchModalProps> = ({
         </ScrollView>
 
         <View style={styles.footer}>
-          <TouchableOpacity
-            style={styles.applyBtn}
-            onPress={() => onApply(draft)}
-          >
-            <Text style={styles.applyBtnText}>Показать результаты</Text>
-          </TouchableOpacity>
+          <View style={styles.footerRow}>
+            {onRandom && (
+              <TouchableOpacity
+                style={styles.randomBtn}
+                disabled={randomLoading}
+                onPress={() => onRandom(draft)}
+              >
+                <Text style={styles.randomBtnText}>
+                  {randomLoading ? 'Подбираем...' : 'Случайное'}
+                </Text>
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity
+              style={styles.applyBtn}
+              onPress={() => onApply(draft)}
+            >
+              <Text style={styles.applyBtnText}>Показать результаты</Text>
+            </TouchableOpacity>
+          </View>
         </View>
       </View>
     </Modal>
@@ -439,15 +456,36 @@ const styles = StyleSheet.create({
     borderTopColor: COLORS.border,
     backgroundColor: COLORS.bg,
   },
+  footerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    maxWidth: 720,
+    width: '100%',
+    alignSelf: 'center',
+  },
+  randomBtn: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.accent,
+    minHeight: 46,
+    paddingHorizontal: 16,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  randomBtnText: {
+    color: '#EDE9FE',
+    fontSize: 14,
+    fontWeight: '700',
+  },
   applyBtn: {
+    flex: 1,
     backgroundColor: COLORS.accent,
     minHeight: 46,
     borderRadius: 8,
     alignItems: 'center',
     justifyContent: 'center',
-    maxWidth: 720,
-    width: '100%',
-    alignSelf: 'center',
   },
   applyBtnText: {
     color: '#FFFFFF',

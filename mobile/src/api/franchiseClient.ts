@@ -102,8 +102,58 @@ export async function fetchAnimeOnPageUrl(malId: string): Promise<string | null>
   return meta.pageUrl;
 }
 
-function normalizeFranchiseNodes(rawNodes: any[]): FranchiseNode[] {
+function computeSequelChainSet(rawLinks: any[], startMalId?: string): Set<string> | null {
+  if (!Array.isArray(rawLinks) || rawLinks.length === 0 || !startMalId) {
+    return null;
+  }
+  const adj = new Map<string, string[]>();
+  const addEdge = (a: string, b: string) => {
+    let list = adj.get(a);
+    if (!list) {
+      list = [];
+      adj.set(a, list);
+    }
+    list.push(b);
+  };
+  for (const l of rawLinks) {
+    const rel = String(l?.relation || '').toLowerCase();
+    if (rel !== 'sequel' && rel !== 'prequel') continue;
+    if (
+      l.source_id === undefined ||
+      l.source_id === null ||
+      l.target_id === undefined ||
+      l.target_id === null
+    ) {
+      continue;
+    }
+    const s = String(l.source_id);
+    const t = String(l.target_id);
+    addEdge(s, t);
+    addEdge(t, s);
+  }
+  const root = String(startMalId);
+  const visited = new Set<string>([root]);
+  const queue: string[] = [root];
+  while (queue.length > 0) {
+    const cur = queue.shift() as string;
+    const neighbors = adj.get(cur) || [];
+    for (const next of neighbors) {
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return visited;
+}
+
+function normalizeFranchiseNodes(
+  rawNodes: any[],
+  rawLinks?: any[],
+  startMalId?: string
+): FranchiseNode[] {
   if (!Array.isArray(rawNodes)) return [];
+  const sequelSet = computeSequelChainSet(rawLinks || [], startMalId);
   const seen = new Set<string>();
   const out: FranchiseNode[] = [];
 
@@ -132,6 +182,7 @@ function normalizeFranchiseNodes(rawNodes: any[]): FranchiseNode[] {
       episodesTotal: Number(n.episodes_total || n.episodes_aired || 0),
       status: String(n.status || 'released'),
       dateTs: Number(n.date || 0),
+      ...(sequelSet !== null ? { inSequelChain: sequelSet.has(malId) } : {}),
     });
   }
 
@@ -180,41 +231,114 @@ export async function fetchAnimeFranchise(
     return [];
   }
 
-  // Native direct: animeon.cc first (has crisp posters & scores), then shikimori.io
-  try {
-    const aoRes = await fetchWithTimeout(
-      `https://animeon.cc/api/anime/${encodeURIComponent(cleanId)}`,
-      { headers: { Accept: 'application/json' } },
-      5000
-    );
-    if (aoRes.ok) {
+  // Native direct: run animeon.cc, shikimori.io, and graphql.anilist.co IN PARALLEL (no 10s sequential stall in RF!)
+  const fetchAoFranchise = async (): Promise<FranchiseNode[]> => {
+    try {
+      const aoRes = await fetchWithTimeout(
+        `https://animeon.cc/api/anime/${encodeURIComponent(cleanId)}`,
+        { headers: { Accept: 'application/json' } },
+        3500
+      );
+      if (!aoRes.ok) return [];
       const ao = await aoRes.json();
-      const nodes = normalizeFranchiseNodes(ao?.franchise?.nodes || []);
-      if (nodes.length > 0) {
-        franchiseCache.set(cleanId, { ts: Date.now(), nodes });
-        return nodes;
-      }
+      return normalizeFranchiseNodes(
+        ao?.franchise?.nodes || [],
+        ao?.franchise?.links || [],
+        cleanId
+      );
+    } catch {
+      return [];
     }
-  } catch {
-    // Fallback to Shikimori
-  }
+  };
 
-  try {
-    const shRes = await fetchWithTimeout(
-      `https://shikimori.io/api/animes/${encodeURIComponent(cleanId)}/franchise`,
-      { headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' } },
-      5000
-    );
-    if (shRes.ok) {
+  const fetchShikiFranchise = async (): Promise<FranchiseNode[]> => {
+    try {
+      const shRes = await fetchWithTimeout(
+        `https://shikimori.io/api/animes/${encodeURIComponent(cleanId)}/franchise`,
+        { headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' } },
+        3500
+      );
+      if (!shRes.ok) return [];
       const sh = await shRes.json();
-      const nodes = normalizeFranchiseNodes(sh?.nodes || []);
-      if (nodes.length > 0) {
-        franchiseCache.set(cleanId, { ts: Date.now(), nodes });
-        return nodes;
-      }
+      return normalizeFranchiseNodes(sh?.nodes || [], sh?.links || [], cleanId);
+    } catch {
+      return [];
     }
-  } catch {
-    // Ignore
+  };
+
+  const fetchAniListFranchise = async (): Promise<FranchiseNode[]> => {
+    const numericId = Number(cleanId);
+    if (!Number.isInteger(numericId) || numericId <= 0) return [];
+    try {
+      const query =
+        'query($idMal:Int){Media(idMal:$idMal,type:ANIME){idMal format seasonYear status episodes averageScore title{romaji english} coverImage{large} relations{edges{relationType node{idMal type format seasonYear status episodes averageScore title{romaji english} coverImage{large}}}}}}';
+      const aniRes = await fetchWithTimeout(
+        'https://graphql.anilist.co',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ query, variables: { idMal: numericId } }),
+        },
+        4500
+      );
+      if (!aniRes.ok) return [];
+      const aj = await aniRes.json();
+      const media = aj?.data?.Media;
+      if (!media) return [];
+      const mapKind = (fmt?: string) => {
+        const f = String(fmt || '').toUpperCase();
+        if (f === 'MOVIE') return 'Фильм';
+        if (f === 'OVA') return 'OVA';
+        if (f === 'ONA') return 'ONA';
+        if (f === 'SPECIAL') return 'Спешл';
+        return 'TV Сериал';
+      };
+      const seen = new Set<string>();
+      const out: FranchiseNode[] = [];
+      const pushAniNode = (n: any, inSequelChain: boolean) => {
+        if (!n?.idMal) return;
+        const idStr = String(n.idMal);
+        if (seen.has(idStr)) return;
+        seen.add(idStr);
+        out.push({
+          malId: idStr,
+          titleRu: String(n.title?.english || n.title?.romaji || `Anime #${idStr}`).trim(),
+          posterUrl: String(n.coverImage?.large || ''),
+          year: n.seasonYear ? Number(n.seasonYear) : null,
+          kind: mapKind(n.format),
+          score: n.averageScore ? Number((Number(n.averageScore) / 10).toFixed(1)) : 0,
+          episodesTotal: Number(n.episodes || 0),
+          status: n.status === 'RELEASING' ? 'ongoing' : 'released',
+          dateTs: 0,
+          inSequelChain,
+        });
+      };
+      pushAniNode(media, true);
+      const edges: any[] = Array.isArray(media.relations?.edges) ? media.relations.edges : [];
+      for (const edge of edges) {
+        const n = edge?.node;
+        if (!n || String(n.type || '').toUpperCase() !== 'ANIME') continue;
+        const rel = String(edge?.relationType || '').toUpperCase();
+        pushAniNode(n, rel === 'SEQUEL' || rel === 'PREQUEL');
+      }
+      out.sort((a, b) => (a.year || 9999) - (b.year || 9999));
+      return out;
+    } catch {
+      return [];
+    }
+  };
+
+  const [aoNodes, shikiNodes, aniNodes] = await Promise.all([
+    fetchAoFranchise(),
+    fetchShikiFranchise(),
+    fetchAniListFranchise(),
+  ]);
+
+  const winner =
+    aoNodes.length > 0 ? aoNodes : shikiNodes.length > 0 ? shikiNodes : aniNodes;
+  if (winner.length > 0) {
+    franchiseCache.set(cleanId, { ts: Date.now(), nodes: winner });
+    return winner;
   }
 
   return [];

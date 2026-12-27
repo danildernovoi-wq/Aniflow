@@ -31,7 +31,8 @@ import {
   removeSearchHistoryEntry,
   saveCatalogCache,
 } from '../storage/appStorage';
-import { COLORS, formatTime } from '../theme/colors';
+import { COLORS, formatTime, getRatingColor } from '../theme/colors';
+import { dedupeWatchHistoryByFranchise } from '../utils/franchiseSeasons';
 import { AnimeItem, CatalogFilter, CoverQualityMode, WatchProgress } from '../types/anime';
 
 interface CatalogScreenProps {
@@ -76,14 +77,15 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   const numColumns = width >= 900 ? 4 : width >= 620 ? 3 : 2;
 
   const continueWatchingList = useMemo(() => {
-    return Object.values(watchHistory || {})
-      .filter((entry) => !watchedIds?.has(entry.malId))
-      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-      .slice(0, 12);
+    const active = Object.values(watchHistory || {}).filter(
+      (entry) => !watchedIds?.has(entry.malId)
+    );
+    return dedupeWatchHistoryByFranchise(active).slice(0, 12);
   }, [watchHistory, watchedIds]);
 
   const [filter, setFilter] = useState<CatalogFilter>('popular');
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
+  const [randomLoading, setRandomLoading] = useState<boolean>(false);
   const [advancedFilters, setAdvancedFilters] = useState<AdvancedSearchFilters>({});
   const activeAdvancedCount = useMemo(
     () => countActiveAdvancedFilters(advancedFilters),
@@ -318,6 +320,42 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
     loadPage(1, true);
   }, [loadPage]);
 
+  const handlePickRandomAnime = useCallback(
+    async (draftFilters: AdvancedSearchFilters) => {
+      setRandomLoading(true);
+      try {
+        const randPage = Math.floor(Math.random() * 3) + 1;
+        let result = await fetchAnimeCatalog({
+          filter,
+          page: randPage,
+          limit: 20,
+          advanced: draftFilters,
+        });
+        if (!result.length && randPage > 1) {
+          result = await fetchAnimeCatalog({
+            filter,
+            page: 1,
+            limit: 20,
+            advanced: draftFilters,
+          });
+        }
+        if (result.length > 0) {
+          const picked = result[Math.floor(Math.random() * result.length)];
+          setAdvancedFilters(draftFilters);
+          setAdvancedOpen(false);
+          onSelectAnime(picked);
+        } else {
+          setErrorMsg('По этим фильтрам не нашлось случайного аниме.');
+        }
+      } catch {
+        setErrorMsg('Не удалось подобрать случайное аниме.');
+      } finally {
+        setRandomLoading(false);
+      }
+    },
+    [filter, onSelectAnime]
+  );
+
   return (
     <View style={styles.container}>
       {/* Search Bar */}
@@ -529,14 +567,21 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                       entry.durationSec > 0
                         ? Math.min(1, Math.max(0.03, entry.positionSec / entry.durationSec))
                         : 0.12;
+                    const seasonPrefix =
+                      entry.seasonNumber && entry.seasonNumber > 0
+                        ? `${entry.seasonNumber} сезон • `
+                        : '';
                     const badgeLabel =
                       entry.durationSec > 0
                         ? `${Math.max(1, Math.round(entry.durationSec / 60))} мин`
+                        : entry.seasonNumber && entry.seasonNumber > 1
+                        ? `С${entry.seasonNumber} · Эп. ${entry.episode}`
                         : `Эп. ${entry.episode}`;
                     const subLabel =
                       entry.positionSec > 0
-                        ? `${entry.episode} серия • ${formatTime(entry.positionSec)}`
-                        : `${entry.episode} серия`;
+                        ? `${seasonPrefix}${entry.episode} серия • ${formatTime(entry.positionSec)}`
+                        : `${seasonPrefix}${entry.episode} серия`;
+                    const displayTitle = entry.franchiseTitle || entry.animeTitle;
 
                     return (
                       <TouchableOpacity
@@ -565,7 +610,7 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                           </View>
                         </View>
                         <Text numberOfLines={1} style={styles.continueTitle}>
-                          {entry.animeTitle}
+                          {displayTitle}
                         </Text>
                         <Text numberOfLines={1} style={styles.continueSub}>
                           {subLabel}
@@ -604,7 +649,9 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                   />
                   {item.score > 0 && (
                     <View style={styles.scoreBadge}>
-                      <Text style={styles.scoreText}>★ {item.score.toFixed(1)}</Text>
+                      <Text style={[styles.scoreText, { color: getRatingColor(item.score) }]}>
+                        ★ {item.score.toFixed(1)}
+                      </Text>
                     </View>
                   )}
                   <TouchableOpacity
@@ -705,11 +752,13 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
       <AdvancedSearchModal
         visible={advancedOpen}
         initialFilters={advancedFilters}
+        randomLoading={randomLoading}
         onClose={() => setAdvancedOpen(false)}
         onApply={(next) => {
           setAdvancedFilters(next);
           setAdvancedOpen(false);
         }}
+        onRandom={handlePickRandomAnime}
         onReset={() => {
           setAdvancedFilters({});
           setAdvancedOpen(false);
