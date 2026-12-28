@@ -196,7 +196,8 @@ function normalizeFranchiseNodes(
 
 export async function fetchAnimeFranchise(
   malId: string,
-  serverUrl?: string
+  serverUrl?: string,
+  titleHints?: { titleRu?: string; titleEn?: string; titleRomaji?: string }
 ): Promise<FranchiseNode[]> {
   const cleanId = String(malId || '').trim();
   if (!cleanId) return [];
@@ -231,13 +232,13 @@ export async function fetchAnimeFranchise(
     return [];
   }
 
-  // Native direct: run animeon.cc, shikimori.io, and graphql.anilist.co IN PARALLEL (no 10s sequential stall in RF!)
+  // Native direct: race animeon.cc, shikimori.io, and graphql.anilist.co and return FIRST non-empty result immediately
   const fetchAoFranchise = async (): Promise<FranchiseNode[]> => {
     try {
       const aoRes = await fetchWithTimeout(
         `https://animeon.cc/api/anime/${encodeURIComponent(cleanId)}`,
         { headers: { Accept: 'application/json' } },
-        3500
+        6500
       );
       if (!aoRes.ok) return [];
       const ao = await aoRes.json();
@@ -256,7 +257,7 @@ export async function fetchAnimeFranchise(
       const shRes = await fetchWithTimeout(
         `https://shikimori.io/api/animes/${encodeURIComponent(cleanId)}/franchise`,
         { headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' } },
-        3500
+        6500
       );
       if (!shRes.ok) return [];
       const sh = await shRes.json();
@@ -279,7 +280,7 @@ export async function fetchAnimeFranchise(
           headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
           body: JSON.stringify({ query, variables: { idMal: numericId } }),
         },
-        4500
+        6500
       );
       if (!aniRes.ok) return [];
       const aj = await aniRes.json();
@@ -328,14 +329,198 @@ export async function fetchAnimeFranchise(
     }
   };
 
-  const [aoNodes, shikiNodes, aniNodes] = await Promise.all([
-    fetchAoFranchise(),
-    fetchShikiFranchise(),
-    fetchAniListFranchise(),
-  ]);
+  const firstNonEmptyFranchise = (
+    tasks: Array<Promise<FranchiseNode[]>>
+  ): Promise<FranchiseNode[]> =>
+    new Promise((resolve) => {
+      let pending = tasks.length;
+      let settled = false;
+      for (const p of tasks) {
+        p.then((nodes) => {
+          if (!settled && nodes.length > 0) {
+            settled = true;
+            resolve(nodes);
+            return;
+          }
+          pending -= 1;
+          if (!settled && pending === 0) {
+            settled = true;
+            resolve([]);
+          }
+        }).catch(() => {
+          pending -= 1;
+          if (!settled && pending === 0) {
+            settled = true;
+            resolve([]);
+          }
+        });
+      }
+    });
 
-  const winner =
-    aoNodes.length > 0 ? aoNodes : shikiNodes.length > 0 ? shikiNodes : aniNodes;
+  const fetchYaniFranchise = async (): Promise<FranchiseNode[]> => {
+    const queries = [titleHints?.titleRu, titleHints?.titleEn, titleHints?.titleRomaji]
+      .map((q) => String(q || '').trim())
+      .filter((q, i, a) => Boolean(q) && a.indexOf(q) === i);
+    if (queries.length === 0) return [];
+    const numericId = Number(cleanId);
+    try {
+      let yaniId = '';
+      for (const q of queries) {
+        const sr = await fetchWithTimeout(
+          `https://api.yani.tv/search?q=${encodeURIComponent(q)}`,
+          { headers: { Accept: 'application/json', 'X-Application': 'aniflow' } },
+          5500
+        );
+        if (!sr.ok) continue;
+        const sj = await sr.json();
+        const list: any[] = Array.isArray(sj?.response) ? sj.response : [];
+        if (!list.length) continue;
+        const matched =
+          (numericId > 0 &&
+            list.find((it) => Number(it?.remote_ids?.myanimelist_id) === numericId)) ||
+          list[0];
+        if (matched?.anime_id) {
+          yaniId = String(matched.anime_id);
+          break;
+        }
+      }
+      if (!yaniId) return [];
+      const dr = await fetchWithTimeout(
+        `https://api.yani.tv/anime/${encodeURIComponent(yaniId)}`,
+        { headers: { Accept: 'application/json', 'X-Application': 'aniflow' } },
+        5500
+      );
+      if (!dr.ok) return [];
+      const dj = await dr.json();
+      const vo: any[] = Array.isArray(dj?.response?.viewing_order)
+        ? dj.response.viewing_order
+        : [];
+      if (vo.length === 0) return [];
+
+      // Zero extra HTTP calls (avoids api.yani.tv 429 rate-limits in RF):
+      // Tag non-current viewing_order items as `yani:<id>` and resolve real MAL ID lazily on click.
+      const slice = vo.slice(0, 20);
+      const seen = new Set<string>();
+      const out: FranchiseNode[] = [];
+      for (const item of slice) {
+        const yId = item?.anime_id;
+        if (!yId) continue;
+        const mId = String(yId) === yaniId ? cleanId : `yani:${yId}`;
+        if (seen.has(mId)) continue;
+        seen.add(mId);
+        const relText = String(item?.data?.text || '').toLowerCase();
+        const isSideOrRecap =
+          /ответвлен|спин-?офф|пароди|компиляц|рекап|кроссовер|дополнен|спец|клип|реклам/.test(
+            relText
+          );
+        const rawPoster = String(item?.poster?.big || item?.poster?.medium || '');
+        const posterUrl = rawPoster.startsWith('//')
+          ? `https:${rawPoster}`
+          : rawPoster;
+        const kindAlias = String(item?.type?.alias || '').toLowerCase();
+        const kindLabel = kindAlias.includes('movie')
+          ? 'Фильм'
+          : kindAlias === 'ova'
+          ? 'OVA'
+          : kindAlias === 'ona'
+          ? 'ONA'
+          : kindAlias === 'special' || kindAlias.includes('short')
+          ? 'Спешл'
+          : 'TV Сериал';
+        const isMainLine =
+          mId === cleanId ||
+          (/продолжение|предыстория|оригинал|основн|адаптац/.test(relText) ||
+            (kindLabel === 'TV Сериал' && !isSideOrRecap));
+        out.push({
+          malId: mId,
+          titleRu: String(item?.title || `Anime #${yId}`).trim(),
+          posterUrl,
+          year: item?.year ? Number(item.year) : null,
+          kind: kindLabel,
+          score: Number(item?.rating || 0),
+          episodesTotal: Number(item?.episodes?.count || 0),
+          status:
+            String(item?.anime_status?.alias || '').toLowerCase() === 'ongoing'
+              ? 'ongoing'
+              : 'released',
+          dateTs: 0,
+          inSequelChain: isMainLine,
+        });
+      }
+      return out.sort((a, b) => (a.year || 9999) - (b.year || 9999));
+    } catch {
+      return [];
+    }
+  };
+
+  // Priority race: AnimeOn + Shikimori + AniList start immediately (exact sequel/prequel graph).
+  // YummyAnime (`api.yani.tv`) starts ONLY if none of them returned a result after 1200ms (RF fallback).
+  const winner = await new Promise<FranchiseNode[]>((resolve) => {
+    let settled = false;
+    let primaryPending = 3;
+    let fallbackStarted = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (nodes: FranchiseNode[]) => {
+      if (settled) return;
+      settled = true;
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      resolve(nodes);
+    };
+
+    const startFallback = () => {
+      if (settled || fallbackStarted) return;
+      fallbackStarted = true;
+      fetchYaniFranchise()
+        .then((nodes) => {
+          if (!settled) {
+            if (nodes.length > 0 || primaryPending === 0) {
+              finish(nodes);
+            }
+          }
+        })
+        .catch(() => {
+          if (!settled && primaryPending === 0) finish([]);
+        });
+    };
+
+    fallbackTimer = setTimeout(startFallback, 1200);
+
+    for (const p of [fetchAoFranchise(), fetchShikiFranchise(), fetchAniListFranchise()]) {
+      p.then((nodes) => {
+        if (settled) return;
+        if (nodes.length > 0) {
+          finish(nodes);
+          return;
+        }
+        primaryPending -= 1;
+        if (primaryPending === 0) {
+          if (fallbackTimer) {
+            clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
+          if (!fallbackStarted) {
+            startFallback();
+          }
+        }
+      }).catch(() => {
+        if (settled) return;
+        primaryPending -= 1;
+        if (primaryPending === 0) {
+          if (fallbackTimer) {
+            clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
+          if (!fallbackStarted) {
+            startFallback();
+          }
+        }
+      });
+    }
+  });
   if (winner.length > 0) {
     franchiseCache.set(cleanId, { ts: Date.now(), nodes: winner });
     return winner;

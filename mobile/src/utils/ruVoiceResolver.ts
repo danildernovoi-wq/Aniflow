@@ -436,6 +436,7 @@ async function fetchAnilibriaEpisodeOption(params: {
       }
       if (!detail) continue;
       const episodes = Array.isArray(detail?.episodes) ? detail.episodes : [];
+      const alEpCount = episodes.length;
       const ep = episodes.find((e: any) => Number(e?.ordinal) === params.episode);
       if (!ep) continue;
       const directVariants: VideoStreamVariant[] = [];
@@ -462,6 +463,7 @@ async function fetchAnilibriaEpisodeOption(params: {
             maxHeight: Math.max(...directVariants.map((v) => v.height || 0)),
             isDub: false,
             priorityScore: cls.priorityScore,
+            ...(alEpCount > 0 ? { episodeCount: alEpCount } : {}),
           },
         ];
       }
@@ -572,6 +574,25 @@ function buildCvhEpisodeOptionsNative(
   if (!epMatches.length) return [];
   const season1 = epMatches.filter((it) => Number(it.season || 1) === 1);
   const chosen = season1.length > 0 ? season1 : epMatches;
+  const targetSeason = Number(chosen[0]?.season || 1);
+  const epSetsByStudio = new Map<string, Set<number>>();
+  for (const it of items) {
+    if (!it || !it.vkId || /субтитр/i.test(String(it.voiceType || ''))) continue;
+    if (Number(it.season || 1) !== targetSeason) continue;
+    const epNum = Number(it.episode) || (it.episode == null ? 1 : 0);
+    if (epNum <= 0) continue;
+    const vt = String(it.voiceType || '').trim();
+    const rawStudio =
+      String(it.voiceStudio || '').trim() ||
+      (vt && !/неизвест/i.test(vt) ? `Озвучка (${vt})` : 'Озвучка CVH');
+    const sk = rawStudio.toLowerCase();
+    let set = epSetsByStudio.get(sk);
+    if (!set) {
+      set = new Set<number>();
+      epSetsByStudio.set(sk, set);
+    }
+    set.add(epNum);
+  }
 
   return chosen.map((it) => {
     const vt = String(it.voiceType || '').trim();
@@ -582,6 +603,7 @@ function buildCvhEpisodeOptionsNative(
       ...classifyCtx,
       cvhVoiceType: vt,
     });
+    const cnt = epSetsByStudio.get(rawStudio.toLowerCase())?.size || 0;
     return {
       id: `cvh-${malId}-${it.vkId}`,
       studio: cls.studio,
@@ -591,6 +613,7 @@ function buildCvhEpisodeOptionsNative(
       isDub: cls.isDub,
       priorityScore: cls.priorityScore,
       maxHeight: 1080,
+      ...(cnt > 0 ? { episodeCount: cnt } : {}),
       _cvhVoiceTypeKnown: cls.cvhVoiceTypeKnown,
     };
   });
@@ -771,7 +794,7 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
 
   // Native direct parallel lookup: AniLibria 1080p/720p + CVH 1080p + AnimeOn (Kodik + self-hosted meta) + YummyAnime (Kodik + fullDub) + RU license check
   const fetchYaniNative = async (): Promise<{
-    items: Array<{ id: string; rawDubbing: string; player: string; embedUrl: string }>;
+    items: Array<{ id: string; rawDubbing: string; player: string; embedUrl: string; episodeCount?: number }>;
     hasFullDub: boolean;
   }> => {
     let yaniId = params.malId ? yaniIdCache.get(params.malId) || '' : '';
@@ -816,7 +839,24 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
       if (!vRes.ok) return { items: [], hasFullDub };
       const vJson = await vRes.json();
       const videos = Array.isArray(vJson?.response) ? vJson.response : [];
-      const out: Array<{ id: string; rawDubbing: string; player: string; embedUrl: string }> = [];
+      const epSetsByDub = new Map<string, Set<string>>();
+      for (const v of videos) {
+        if (!v) continue;
+        const playerName = String(v.data?.player || '');
+        const rawDub = String(v.data?.dubbing || '').trim();
+        if (!/kodik/i.test(playerName)) continue;
+        if (!rawDub || /субтитр|\bsub\b|\bsubs\b/i.test(rawDub)) continue;
+        const num = String(v.number || '').trim();
+        if (!num) continue;
+        const dk = rawDub.toLowerCase();
+        let set = epSetsByDub.get(dk);
+        if (!set) {
+          set = new Set<string>();
+          epSetsByDub.set(dk, set);
+        }
+        set.add(num);
+      }
+      const out: Array<{ id: string; rawDubbing: string; player: string; embedUrl: string; episodeCount?: number }> = [];
       for (const v of videos) {
         if (!v || String(v.number) !== String(params.episode)) continue;
         const playerName = String(v.data?.player || '');
@@ -824,11 +864,13 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
         if (!/kodik/i.test(playerName)) continue;
         if (!rawDub || /субтитр|\bsub\b|\bsubs\b/i.test(rawDub)) continue;
         if (typeof v.iframe_url !== 'string' || !v.iframe_url) continue;
+        const cnt = epSetsByDub.get(rawDub.toLowerCase())?.size || 0;
         out.push({
           id: `kodik-${v.video_id || rawDub.toLowerCase().replace(/\s+/g, '-')}`,
           rawDubbing: rawDub,
           player: playerName,
           embedUrl: v.iframe_url.startsWith('//') ? `https:${v.iframe_url}` : v.iframe_url,
+          ...(cnt > 0 ? { episodeCount: cnt } : {}),
         });
       }
       return { items: out, hasFullDub };
@@ -977,6 +1019,7 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
       embedUrl: item.embedUrl,
       isDub: cls.isDub,
       priorityScore: cls.priorityScore,
+      ...(item.episodeCount ? { episodeCount: item.episodeCount } : {}),
     };
   });
 
@@ -1026,6 +1069,9 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
       winner.priorityScore = loser.priorityScore;
       winner._cvhVoiceTypeKnown = true;
     }
+
+    const mergedEpCount = Math.max(winner.episodeCount || 0, loser.episodeCount || 0);
+    if (mergedEpCount > 0) winner.episodeCount = mergedEpCount;
 
     byStudio.set(k, winner);
   };
@@ -1196,88 +1242,125 @@ export async function resolveRuVoiceStreamVariants(
     } catch {}
   }
 
-  try {
-    const embedUrl = targetEmbedUrl.startsWith('//') ? `https:${targetEmbedUrl}` : targetEmbedUrl;
-    const htmlRes = await fetchWithTimeout(
-      embedUrl,
-      {
-        headers: {
-          Referer: 'https://old.yummyani.me/',
-          'User-Agent': ua,
-        },
-      },
-      6500
-    );
-    if (!htmlRes.ok) return [];
-    const html = await htmlRes.text();
+  const primaryVariants = await resolveKodikEmbedNative(targetEmbedUrl, ua);
+  if (primaryVariants.length > 0) {
+    return primaryVariants;
+  }
+  if (option.fallbackEmbedUrl && option.fallbackEmbedUrl !== targetEmbedUrl) {
+    return resolveKodikEmbedNative(option.fallbackEmbedUrl, ua);
+  }
+  return [];
+}
 
-    const upMatch = html.match(/urlParams\s*=\s*'([^']+)'/);
-    const typeMatch = html.match(/vInfo\.type\s*=\s*'([^']+)'/);
-    const hashMatch = html.match(/vInfo\.hash\s*=\s*'([^']+)'/);
-    const idMatch = html.match(/vInfo\.id\s*=\s*'([^']+)'/);
-    if (!upMatch || !typeMatch || !hashMatch || !idMatch) return [];
+async function resolveKodikEmbedNative(
+  rawEmbedUrl: string,
+  ua: string
+): Promise<VideoStreamVariant[]> {
+  if (!rawEmbedUrl || !rawEmbedUrl.trim()) return [];
+  const embedUrl = rawEmbedUrl.startsWith('//') ? `https:${rawEmbedUrl}` : rawEmbedUrl.trim();
 
-    const up = JSON.parse(upMatch[1]);
-    const originMatch = embedUrl.match(/^(https?:\/\/[^/]+)/i);
-    const embedOrigin = originMatch ? originMatch[1] : 'https://kodikplayer.com';
-
-    let refVal = String(up.ref || '');
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      refVal = decodeURIComponent(refVal);
-    } catch {}
-
-    const body = new URLSearchParams({
-      d: String(up.d || ''),
-      d_sign: String(up.d_sign || ''),
-      pd: String(up.pd || ''),
-      pd_sign: String(up.pd_sign || ''),
-      ref: refVal,
-      ref_sign: String(up.ref_sign || ''),
-      bad_user: 'false',
-      cdn_is_working: 'true',
-      type: typeMatch[1],
-      hash: hashMatch[1],
-      id: idMatch[1],
-      info: '{}',
-    });
-
-    const ftorRes = await fetchWithTimeout(
-      `${embedOrigin}/ftor`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          Referer: embedUrl,
-          Origin: embedOrigin,
-          'User-Agent': ua,
-          'X-Requested-With': 'XMLHttpRequest',
+      const htmlRes = await fetchWithTimeout(
+        embedUrl,
+        {
+          headers: {
+            Referer: 'https://old.yummyani.me/',
+            'User-Agent': ua,
+          },
         },
-        body: body.toString(),
-      },
-      6500
-    );
-    if (!ftorRes.ok) return [];
-    const ftor = await ftorRes.json();
-    const links = ftor?.links || {};
-    const variants: VideoStreamVariant[] = [];
-    for (const qKey of ['1080', '720', '480', '360', '240', '144']) {
-      const enc = links?.[qKey]?.[0]?.src;
-      if (typeof enc === 'string' && enc.trim()) {
-        const decoded = decodeKodikSrc(enc.trim());
-        if (decoded) {
-          variants.push({
-            url: decoded,
-            quality: `${qKey}p`,
-            height: Number(qKey),
-            type: 'hls',
-          });
+        8000
+      );
+      if (!htmlRes.ok) {
+        if (htmlRes.status >= 500 && attempt === 0) continue;
+        return [];
+      }
+      const html = await htmlRes.text();
+
+      const upMatch = html.match(/urlParams\s*=\s*'([^']+)'/);
+      const typeMatch = html.match(/(?:vInfo|videoInfo)\.type\s*=\s*'([^']+)'/);
+      const hashMatch = html.match(/(?:vInfo|videoInfo)\.hash\s*=\s*'([^']+)'/);
+      const idMatch = html.match(/(?:vInfo|videoInfo)\.id\s*=\s*'([^']+)'/);
+      if (!upMatch || !typeMatch || !hashMatch || !idMatch) return [];
+
+      const up = JSON.parse(upMatch[1]);
+      const finalUrl = (htmlRes as any).url || embedUrl;
+      let embedOrigin = '';
+      try {
+        embedOrigin = new URL(finalUrl).origin;
+      } catch {
+        const originMatch = finalUrl.match(/^(https?:\/\/[^/]+)/i);
+        embedOrigin = originMatch ? originMatch[1] : '';
+      }
+      if (!embedOrigin && up?.pd && typeof up.pd === 'string') {
+        embedOrigin = `https://${up.pd}`;
+      }
+      if (!embedOrigin) {
+        embedOrigin = 'https://kodikplayer.com';
+      }
+
+      let refVal = String(up.ref || '');
+      try {
+        refVal = decodeURIComponent(refVal);
+      } catch {}
+
+      const body = new URLSearchParams({
+        d: String(up.d || ''),
+        d_sign: String(up.d_sign || ''),
+        pd: String(up.pd || ''),
+        pd_sign: String(up.pd_sign || ''),
+        ref: refVal,
+        ref_sign: String(up.ref_sign || ''),
+        bad_user: 'false',
+        cdn_is_working: 'true',
+        type: typeMatch[1],
+        hash: hashMatch[1],
+        id: idMatch[1],
+        info: '{}',
+      });
+
+      const ftorRes = await fetchWithTimeout(
+        `${embedOrigin}/ftor`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            Referer: finalUrl,
+            Origin: embedOrigin,
+            'User-Agent': ua,
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: body.toString(),
+        },
+        8000
+      );
+      if (!ftorRes.ok) {
+        if (ftorRes.status >= 500 && attempt === 0) continue;
+        return [];
+      }
+      const ftor = await ftorRes.json();
+      const links = ftor?.links || {};
+      const variants: VideoStreamVariant[] = [];
+      for (const qKey of ['1080', '720', '480', '360', '240', '144']) {
+        const enc = links?.[qKey]?.[0]?.src;
+        if (typeof enc === 'string' && enc.trim()) {
+          const decoded = decodeKodikSrc(enc.trim());
+          if (decoded) {
+            variants.push({
+              url: decoded,
+              quality: `${qKey}p`,
+              height: Number(qKey),
+              type: 'hls',
+            });
+          }
         }
       }
+      if (variants.length > 0) return variants;
+    } catch {
+      if (attempt === 0) continue;
     }
-    return variants;
-  } catch {
-    return [];
   }
+  return [];
 }
 
 export async function resolveRuVoiceStreamUrl(

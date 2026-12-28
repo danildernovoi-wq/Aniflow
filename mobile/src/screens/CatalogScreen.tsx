@@ -19,6 +19,12 @@ import {
   resolveAnimePoster,
 } from '../api/catalog';
 import {
+  fetchSeasonalAnime,
+  fetchWeeklySchedule,
+  ScheduleEntry,
+  SeasonKey,
+} from '../api/discoveryClient';
+import {
   AdvancedSearchModal,
   countActiveAdvancedFilters,
 } from '../components/AdvancedSearchModal';
@@ -51,12 +57,43 @@ interface CatalogScreenProps {
   onResumeHistory: (progress: WatchProgress) => void;
 }
 
-const FILTERS: { key: CatalogFilter; label: string }[] = [
+type CatalogTab = 'home' | CatalogFilter | 'seasons' | 'schedule';
+
+const TABS: { key: CatalogTab; label: string }[] = [
+  { key: 'home', label: 'Главная' },
   { key: 'popular', label: 'Популярное' },
   { key: 'ongoing', label: 'Онгоинги' },
-  { key: 'top', label: 'Топ рейтинга' },
+  { key: 'top', label: 'Топ-100' },
   { key: 'movie', label: 'Фильмы' },
+  { key: 'seasons', label: 'Сезоны' },
 ];
+
+const SEASON_OPTIONS: { key: SeasonKey; label: string }[] = [
+  { key: 'winter', label: 'Зима' },
+  { key: 'spring', label: 'Весна' },
+  { key: 'summer', label: 'Лето' },
+  { key: 'fall', label: 'Осень' },
+];
+
+const WEEKDAYS_RU = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+const CURRENT_YEAR = new Date().getFullYear();
+const SEASON_YEARS = Array.from({ length: 12 }, (_, i) => CURRENT_YEAR - i);
+
+function getDefaultSeasonKey(): SeasonKey {
+  const m = new Date().getMonth() + 1;
+  if (m >= 3 && m <= 5) return 'spring';
+  if (m >= 6 && m <= 8) return 'summer';
+  if (m >= 9 && m <= 11) return 'fall';
+  return 'winter';
+}
+
+function getKindLabelRu(kind?: string): string {
+  if (kind === 'movie') return 'Фильм';
+  if (kind === 'ova') return 'OVA';
+  if (kind === 'ona') return 'ONA';
+  if (kind === 'special') return 'Спешл';
+  return 'TV Сериал';
+}
 
 export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   serverAnimeIds,
@@ -74,7 +111,24 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   onResumeHistory,
 }) => {
   const { width } = useWindowDimensions();
-  const numColumns = width >= 900 ? 4 : width >= 620 ? 3 : 2;
+  const numColumns =
+    width >= 1360
+      ? 7
+      : width >= 1120
+      ? 6
+      : width >= 900
+      ? 5
+      : width >= 680
+      ? 4
+      : width >= 460
+      ? 3
+      : 2;
+  const listHPad = 18;
+  const gridGap = 12;
+  const gridCardWidth = Math.max(
+    110,
+    Math.floor((width - listHPad * 2 - gridGap * (numColumns - 1)) / numColumns)
+  );
 
   const continueWatchingList = useMemo(() => {
     const active = Object.values(watchHistory || {}).filter(
@@ -83,7 +137,18 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
     return dedupeWatchHistoryByFranchise(active).slice(0, 12);
   }, [watchHistory, watchedIds]);
 
-  const [filter, setFilter] = useState<CatalogFilter>('popular');
+  const [activeTab, setActiveTab] = useState<CatalogTab>('home');
+  const filter: CatalogFilter =
+    activeTab === 'popular' || activeTab === 'ongoing' || activeTab === 'top' || activeTab === 'movie'
+      ? activeTab
+      : 'popular';
+  const [selectedSeason, setSelectedSeason] = useState<SeasonKey>(getDefaultSeasonKey);
+  const [selectedSeasonYear, setSelectedSeasonYear] = useState<number>(CURRENT_YEAR);
+  const [seasonItems, setSeasonItems] = useState<AnimeItem[]>([]);
+  const [seasonLoading, setSeasonLoading] = useState<boolean>(false);
+  const [selectedWeekday, setSelectedWeekday] = useState<number>(() => (new Date().getDay() + 6) % 7);
+  const [scheduleItems, setScheduleItems] = useState<ScheduleEntry[]>([]);
+  const [scheduleLoading, setScheduleLoading] = useState<boolean>(false);
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
   const [randomLoading, setRandomLoading] = useState<boolean>(false);
   const [advancedFilters, setAdvancedFilters] = useState<AdvancedSearchFilters>({});
@@ -100,6 +165,123 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   const [searchHistory, setSearchHistory] = useState<string[]>([]);
   const [searchFocused, setSearchFocused] = useState<boolean>(false);
   const [items, setItems] = useState<AnimeItem[]>([]);
+  const [ongoingShelf, setOngoingShelf] = useState<AnimeItem[]>([]);
+  const [popularShelf, setPopularShelf] = useState<AnimeItem[]>([]);
+  const [topShelf, setTopShelf] = useState<AnimeItem[]>([]);
+  const [movieShelf, setMovieShelf] = useState<AnimeItem[]>([]);
+  const [freshShelf, setFreshShelf] = useState<AnimeItem[]>([]);
+  const [actionShelf, setActionShelf] = useState<AnimeItem[]>([]);
+  const [fantasyShelf, setFantasyShelf] = useState<AnimeItem[]>([]);
+  const [homeLoading, setHomeLoading] = useState<boolean>(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      let hadCache = false;
+      try {
+        const [cachedOng, cachedPop, cachedTop, cachedMov] = await Promise.all([
+          loadCatalogCache('ongoing'),
+          loadCatalogCache('popular'),
+          loadCatalogCache('top'),
+          loadCatalogCache('movie'),
+        ]);
+        if (!cancelled) {
+          if (cachedOng?.items?.length) {
+            setOngoingShelf(cachedOng.items.slice(0, 12));
+            hadCache = true;
+          }
+          if (cachedPop?.items?.length) {
+            setPopularShelf(cachedPop.items.slice(0, 12));
+            hadCache = true;
+          }
+          if (cachedTop?.items?.length) {
+            setTopShelf(cachedTop.items.slice(0, 10));
+            hadCache = true;
+          }
+          if (cachedMov?.items?.length) {
+            setMovieShelf(cachedMov.items.slice(0, 12));
+            hadCache = true;
+          }
+          if (hadCache) setHomeLoading(false);
+        }
+      } catch {}
+
+      try {
+        const [ongRes, popRes, topRes, movRes] = await Promise.all([
+          fetchAnimeCatalog({ filter: 'ongoing', page: 1, limit: 20 }),
+          fetchAnimeCatalog({ filter: 'popular', page: 1, limit: 24 }),
+          fetchAnimeCatalog({ filter: 'top', page: 1, limit: 10 }),
+          fetchAnimeCatalog({ filter: 'movie', page: 1, limit: 20 }),
+        ]);
+        if (!cancelled) {
+          if (ongRes.length > 0) setOngoingShelf(ongRes);
+          if (popRes.length > 0) setPopularShelf(popRes);
+          if (topRes.length > 0) setTopShelf(topRes.slice(0, 10));
+          if (movRes.length > 0) setMovieShelf(movRes);
+          const srcLabel = getActiveCatalogSourceLabel();
+          if (srcLabel) setCatalogSourceLabel(srcLabel);
+        }
+      } catch {} finally {
+        if (!cancelled) setHomeLoading(false);
+      }
+
+      try {
+        const [freshRes, actionRes, fantasyRes] = await Promise.all([
+          fetchAnimeCatalog({
+            filter: 'popular',
+            page: 1,
+            limit: 24,
+            advanced: { order: 'popularity', status: 'released', yearPreset: '2024_2026', minScore: 6 },
+          }),
+          fetchAnimeCatalog({
+            filter: 'popular',
+            page: 1,
+            limit: 24,
+            advanced: { genreIds: [1], order: 'popularity' },
+          }),
+          fetchAnimeCatalog({
+            filter: 'popular',
+            page: 1,
+            limit: 24,
+            advanced: { genreIds: [10], order: 'popularity' },
+          }),
+        ]);
+        if (!cancelled) {
+          if (freshRes.length > 0) setFreshShelf(freshRes);
+          if (actionRes.length > 0) setActionShelf(actionRes);
+          if (fantasyRes.length > 0) setFantasyShelf(fantasyRes);
+        }
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const dedupedHomeShelves = useMemo(() => {
+    const seen = new Set<string>();
+    const takeUnique = (list: AnimeItem[], max: number) => {
+      const out: AnimeItem[] = [];
+      for (const a of list) {
+        if (seen.has(a.malId)) continue;
+        seen.add(a.malId);
+        out.push(a);
+        if (out.length >= max) break;
+      }
+      return out;
+    };
+    const top = topShelf.slice(0, 10);
+    for (const a of top) seen.add(a.malId);
+
+    const ongoing = takeUnique(ongoingShelf, 12);
+    const fresh = takeUnique(freshShelf, 12);
+    const popular = takeUnique(popularShelf, 12);
+    const movie = takeUnique(movieShelf, 12);
+    const action = takeUnique(actionShelf, 12);
+    const fantasy = takeUnique(fantasyShelf, 12);
+
+    return { top, ongoing, fresh, popular, movie, action, fantasy };
+  }, [ongoingShelf, freshShelf, topShelf, popularShelf, movieShelf, actionShelf, fantasyShelf]);
 
   useEffect(() => {
     loadSearchHistory().then(setSearchHistory).catch(() => {});
@@ -316,9 +498,63 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
     [debouncedSearch, filter, advancedFilters, activeAdvancedCount, serverUrl, coverQualityMode]
   );
 
+  const isHomeView = activeTab === 'home' && !debouncedSearch && activeAdvancedCount === 0;
+  const isSeasonsView = activeTab === 'seasons' && !debouncedSearch && activeAdvancedCount === 0;
+  const isScheduleView = activeTab === 'schedule' && !debouncedSearch && activeAdvancedCount === 0;
+
   useEffect(() => {
+    if (isHomeView || isSeasonsView || isScheduleView) return;
     loadPage(1, true);
-  }, [loadPage]);
+  }, [isHomeView, isSeasonsView, isScheduleView, loadPage]);
+
+  useEffect(() => {
+    if (!isSeasonsView) return;
+    let cancelled = false;
+    setSeasonLoading(true);
+    fetchSeasonalAnime({
+      season: selectedSeason,
+      year: selectedSeasonYear,
+      page: 1,
+      limit: 30,
+    })
+      .then((res) => {
+        if (!cancelled) setSeasonItems(res);
+      })
+      .catch(() => {
+        if (!cancelled) setSeasonItems([]);
+      })
+      .finally(() => {
+        if (!cancelled) setSeasonLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isSeasonsView, selectedSeason, selectedSeasonYear]);
+
+  useEffect(() => {
+    if (!isScheduleView) return;
+    if (scheduleItems.length > 0) return;
+    let cancelled = false;
+    setScheduleLoading(true);
+    fetchWeeklySchedule()
+      .then((res) => {
+        if (!cancelled) setScheduleItems(res);
+      })
+      .catch(() => {
+        if (!cancelled) setScheduleItems([]);
+      })
+      .finally(() => {
+        if (!cancelled) setScheduleLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isScheduleView, scheduleItems.length]);
+
+  const scheduleForDay = useMemo(
+    () => scheduleItems.filter((e) => e.weekdayIdx === selectedWeekday),
+    [scheduleItems, selectedWeekday]
+  );
 
   const handlePickRandomAnime = useCallback(
     async (draftFilters: AdvancedSearchFilters) => {
@@ -355,6 +591,66 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
     },
     [filter, onSelectAnime]
   );
+
+  const renderHorizontalShelf = (
+    keyPrefix: string,
+    title: string,
+    data: AnimeItem[],
+    onMore?: () => void
+  ) => {
+    if (!data.length) return null;
+    return (
+      <View style={styles.shelfSection}>
+        <View style={styles.shelfHeader}>
+          <Text style={styles.shelfHeading}>{title}</Text>
+          {onMore ? (
+            <TouchableOpacity
+              onPress={onMore}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            >
+              <Text style={styles.shelfMoreText}>Смотреть все →</Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.shelfRow}
+        >
+          {data.map((a) => {
+            const poster = resolveAnimePoster(a, coverQualityMode, customCovers);
+            const kindRu = getKindLabelRu(a.kind);
+            return (
+              <TouchableOpacity
+                key={`${keyPrefix}-${a.malId}`}
+                style={styles.shelfCard}
+                activeOpacity={0.85}
+                onPress={() => onSelectAnime(a)}
+              >
+                <View style={styles.shelfPosterWrap}>
+                  <Image source={{ uri: poster }} style={styles.shelfPoster} resizeMode="cover" />
+                  {a.score > 0 && (
+                    <View style={styles.shelfScorePill}>
+                      <Text style={[styles.shelfScoreText, { color: getRatingColor(a.score) }]}>
+                        ★ {a.score.toFixed(1)}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+                <Text numberOfLines={2} style={styles.shelfCardTitle}>
+                  {a.titleRu}
+                </Text>
+                <Text numberOfLines={1} style={styles.shelfCardMeta}>
+                  <Text style={styles.shelfYear}>{a.year || '—'}</Text>
+                  {` • ${kindRu}`}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+      </View>
+    );
+  };
 
   return (
     <View style={styles.container}>
@@ -498,6 +794,51 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
         </View>
       )}
 
+      {/* Quick Actions Row: Schedule + Random */}
+      <View style={styles.quickActionsRow}>
+        <TouchableOpacity
+          style={[
+            styles.quickActionBtn,
+            isScheduleView && styles.quickActionBtnActive,
+          ]}
+          activeOpacity={0.85}
+          onPress={() => {
+            if (isScheduleView) {
+              setActiveTab('home');
+            } else {
+              setSearchInput('');
+              setDebouncedSearch('');
+              setShowSuggestions(false);
+              setAdvancedFilters({});
+              setActiveTab('schedule');
+            }
+          }}
+        >
+          <Text
+            style={[
+              styles.quickActionText,
+              isScheduleView && styles.quickActionTextActive,
+            ]}
+          >
+            Расписание
+          </Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.quickActionBtn, styles.quickActionBtnRandom]}
+          activeOpacity={0.85}
+          disabled={randomLoading}
+          onPress={() => handlePickRandomAnime(advancedFilters)}
+        >
+          {randomLoading ? (
+            <ActivityIndicator size="small" color="#C4B5FD" />
+          ) : (
+            <Text style={styles.quickActionTextRandom}>
+              {activeAdvancedCount > 0 ? 'Случайное · по фильтру' : 'Случайное аниме'}
+            </Text>
+          )}
+        </TouchableOpacity>
+      </View>
+
       {/* Underline Filter Tabs */}
       <ScrollView
         horizontal
@@ -505,16 +846,21 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
         style={styles.filterScroll}
         contentContainerStyle={styles.filterRow}
       >
-        {FILTERS.map((f) => {
-          const active = filter === f.key;
+        {TABS.map((t) => {
+          const active = activeTab === t.key && !debouncedSearch && activeAdvancedCount === 0;
           return (
             <TouchableOpacity
-              key={f.key}
+              key={t.key}
               style={[styles.filterTab, active && styles.filterTabActive]}
-              onPress={() => setFilter(f.key)}
+              onPress={() => {
+                setActiveTab(t.key);
+                if (activeAdvancedCount > 0 && t.key === 'home') {
+                  setAdvancedFilters({});
+                }
+              }}
             >
               <Text style={[styles.filterTabText, active && styles.filterTabTextActive]}>
-                {f.label}
+                {t.label}
               </Text>
             </TouchableOpacity>
           );
@@ -530,30 +876,23 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
       ) : null}
 
       {/* Content */}
-      {loading ? (
-        <View style={styles.centerBox}>
-          <ActivityIndicator size="large" color={COLORS.accent} />
-          <Text style={styles.loadingText}>
-            {dubCheckStatus || 'Загрузка каталога…'}
-          </Text>
-        </View>
-      ) : errorMsg ? (
-        <View style={styles.centerBox}>
-          <Text style={styles.errorTitle}>{errorMsg}</Text>
-          <TouchableOpacity style={styles.retryBtn} onPress={() => loadPage(1, true)}>
-            <Text style={styles.retryBtnText}>Повторить</Text>
-          </TouchableOpacity>
-        </View>
-      ) : (
-        <FlatList
-          key={`grid-${numColumns}`}
-          data={items}
-          numColumns={numColumns}
-          keyExtractor={(item) => item.malId}
-          contentContainerStyle={styles.listContent}
-          columnWrapperStyle={styles.columnWrapper}
-          ListHeaderComponent={
-            !debouncedSearch && continueWatchingList.length > 0 ? (
+      {isHomeView ? (
+        homeLoading &&
+        !ongoingShelf.length &&
+        !topShelf.length &&
+        !popularShelf.length &&
+        !movieShelf.length ? (
+          <View style={styles.centerBox}>
+            <ActivityIndicator size="large" color={COLORS.accent} />
+            <Text style={styles.loadingText}>Загрузка каталога…</Text>
+          </View>
+        ) : (
+          <ScrollView
+            style={{ flex: 1 }}
+            contentContainerStyle={styles.homeContent}
+            showsVerticalScrollIndicator={false}
+          >
+            {continueWatchingList.length > 0 && (
               <View style={styles.continueSection}>
                 <Text style={styles.continueHeading}>Продолжить просмотр</Text>
                 <ScrollView
@@ -620,24 +959,318 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                   })}
                 </ScrollView>
               </View>
-            ) : undefined
-          }
+            )}
+
+            {renderHorizontalShelf('ong', 'Онгоинги', dedupedHomeShelves.ongoing, () => setActiveTab('ongoing'))}
+
+            {renderHorizontalShelf('fresh', 'Популярные новинки', dedupedHomeShelves.fresh, () => {
+              setAdvancedFilters({ order: 'popularity', status: 'released', yearPreset: '2024_2026', minScore: 6 });
+              setActiveTab('popular');
+            })}
+
+            {dedupedHomeShelves.top.length > 0 && (
+              <View style={styles.shelfSection}>
+                <View style={styles.shelfHeader}>
+                  <Text style={styles.shelfHeading}>Топ-100</Text>
+                  <TouchableOpacity
+                    onPress={() => setActiveTab('top')}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  >
+                    <Text style={styles.shelfMoreText}>Смотреть все →</Text>
+                  </TouchableOpacity>
+                </View>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.shelfTopRow}
+                >
+                  {dedupedHomeShelves.top.map((a, idx) => {
+                    const poster = resolveAnimePoster(a, coverQualityMode, customCovers);
+                    const kindRu = getKindLabelRu(a.kind);
+                    return (
+                      <TouchableOpacity
+                        key={`shelf-top-${a.malId}`}
+                        style={styles.shelfTopCard}
+                        activeOpacity={0.85}
+                        onPress={() => onSelectAnime(a)}
+                      >
+                        <View style={styles.shelfTopPosterArea}>
+                          <Text style={styles.shelfRankNum}>{idx + 1}</Text>
+                          <View style={styles.shelfPosterWrap}>
+                            <Image source={{ uri: poster }} style={styles.shelfPoster} resizeMode="cover" />
+                            {a.score > 0 && (
+                              <View style={styles.shelfScorePill}>
+                                <Text style={[styles.shelfScoreText, { color: getRatingColor(a.score) }]}>
+                                  ★ {a.score.toFixed(1)}
+                                </Text>
+                              </View>
+                            )}
+                          </View>
+                        </View>
+                        <Text numberOfLines={2} style={[styles.shelfCardTitle, { paddingLeft: 26 }]}>
+                          {a.titleRu}
+                        </Text>
+                        <Text numberOfLines={1} style={[styles.shelfCardMeta, { paddingLeft: 26 }]}>
+                          <Text style={styles.shelfYear}>{a.year || '—'}</Text>
+                          {` • ${kindRu}`}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            )}
+
+            {renderHorizontalShelf('pop', 'Популярное за всё время', dedupedHomeShelves.popular, () => setActiveTab('popular'))}
+
+            {renderHorizontalShelf('mov', 'Фильмы', dedupedHomeShelves.movie, () => setActiveTab('movie'))}
+
+            {renderHorizontalShelf('act', 'Экшен', dedupedHomeShelves.action, () => {
+              setAdvancedFilters({ genreIds: [1], order: 'popularity' });
+              setActiveTab('popular');
+            })}
+
+            {renderHorizontalShelf('fan', 'Фэнтези', dedupedHomeShelves.fantasy, () => {
+              setAdvancedFilters({ genreIds: [10], order: 'popularity' });
+              setActiveTab('popular');
+            })}
+          </ScrollView>
+        )
+      ) : isSeasonsView ? (
+        <View style={{ flex: 1 }}>
+          <View style={styles.seasonBarWrap}>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.seasonChipsRow}
+            >
+              {SEASON_OPTIONS.map((s) => {
+                const active = selectedSeason === s.key;
+                return (
+                  <TouchableOpacity
+                    key={s.key}
+                    style={[styles.seasonChip, active && styles.seasonChipActive]}
+                    onPress={() => setSelectedSeason(s.key)}
+                  >
+                    <Text style={[styles.seasonChipText, active && styles.seasonChipTextActive]}>
+                      {s.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.seasonYearsRow}
+            >
+              {SEASON_YEARS.map((yr) => {
+                const active = selectedSeasonYear === yr;
+                return (
+                  <TouchableOpacity
+                    key={yr}
+                    style={[styles.yearChip, active && styles.yearChipActive]}
+                    onPress={() => setSelectedSeasonYear(yr)}
+                  >
+                    <Text style={[styles.yearChipText, active && styles.yearChipTextActive]}>
+                      {yr}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </View>
+          {seasonLoading ? (
+            <View style={styles.centerBox}>
+              <ActivityIndicator size="large" color={COLORS.accent} />
+              <Text style={styles.loadingText}>Загрузка сезона…</Text>
+            </View>
+          ) : (
+            <FlatList
+              key={`season-grid-${numColumns}`}
+              data={seasonItems}
+              numColumns={numColumns}
+              keyExtractor={(item) => `s-${item.malId}`}
+              contentContainerStyle={styles.listContent}
+              columnWrapperStyle={styles.columnWrapper}
+              renderItem={({ item }) => {
+                const resolvedPoster = resolveAnimePoster(item, coverQualityMode, customCovers);
+                const kindRu = getKindLabelRu(item.kind);
+                return (
+                  <TouchableOpacity
+                    style={[styles.card, { width: gridCardWidth }]}
+                    activeOpacity={0.85}
+                    onPress={() => onSelectAnime(item)}
+                  >
+                    <View style={styles.posterContainer}>
+                      <Image source={{ uri: resolvedPoster }} style={styles.poster} resizeMode="cover" />
+                      {item.score > 0 && (
+                        <View style={styles.scoreBadge}>
+                          <Text style={[styles.scoreText, { color: getRatingColor(item.score) }]}>
+                            ★ {item.score.toFixed(1)}
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+                    <View style={styles.cardBody}>
+                      <Text numberOfLines={2} style={styles.cardTitle}>
+                        {item.titleRu || item.titleEn || item.titleRomaji}
+                      </Text>
+                      <Text numberOfLines={1} style={styles.cardMeta}>
+                        <Text style={styles.shelfYear}>{item.year || selectedSeasonYear}</Text>
+                        {` • ${kindRu}`}
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+                );
+              }}
+              ListEmptyComponent={
+                <View style={styles.centerBox}>
+                  <Text style={styles.loadingText}>В этом сезоне ничего не найдено</Text>
+                </View>
+              }
+            />
+          )}
+        </View>
+      ) : isScheduleView ? (
+        <View style={{ flex: 1 }}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={{ flexGrow: 0 }}
+            contentContainerStyle={styles.weekdayRow}
+          >
+            {WEEKDAYS_RU.map((label, idx) => {
+              const active = selectedWeekday === idx;
+              const isToday = ((new Date().getDay() + 6) % 7) === idx;
+              const count = scheduleItems.filter((e) => e.weekdayIdx === idx).length;
+              return (
+                <TouchableOpacity
+                  key={label}
+                  style={[styles.weekdayChip, active && styles.weekdayChipActive]}
+                  onPress={() => setSelectedWeekday(idx)}
+                >
+                  <Text style={[styles.weekdayChipText, active && styles.weekdayChipTextActive]}>
+                    {label}
+                    {isToday ? ' •' : ''}
+                  </Text>
+                  {count > 0 && (
+                    <Text style={[styles.weekdayCount, active && styles.weekdayCountActive]}>
+                      {count}
+                    </Text>
+                  )}
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+          {scheduleLoading ? (
+            <View style={styles.centerBox}>
+              <ActivityIndicator size="large" color={COLORS.accent} />
+              <Text style={styles.loadingText}>Загрузка расписания…</Text>
+            </View>
+          ) : (
+            <ScrollView
+              style={{ flex: 1 }}
+              contentContainerStyle={styles.scheduleList}
+              showsVerticalScrollIndicator={false}
+            >
+              {scheduleForDay.length === 0 ? (
+                <View style={styles.centerBox}>
+                  <Text style={styles.loadingText}>На этот день пока нет релизов</Text>
+                </View>
+              ) : (
+                scheduleForDay.map((entry) => (
+                  <TouchableOpacity
+                    key={`cal-${entry.malId}-${entry.episode}`}
+                    style={styles.scheduleCard}
+                    activeOpacity={0.85}
+                    onPress={() =>
+                      onSelectAnime({
+                        id: entry.malId,
+                        malId: entry.malId,
+                        titleRu: entry.titleRu,
+                        titleEn: entry.titleEn,
+                        titleJp: '',
+                        titleRomaji: entry.titleEn,
+                        posterUrl: entry.posterUrl,
+                        posterShikimoriHd: entry.posterUrl,
+                        posterCompact: entry.posterUrl,
+                        score: entry.score,
+                        year: entry.year,
+                        kind: entry.kind,
+                        status: 'ongoing',
+                        episodesTotal: 0,
+                        episodesAired: Math.max(0, entry.episode - 1),
+                        descriptionRu: '',
+                        genres: [],
+                      })
+                    }
+                  >
+                    <Image
+                      source={{ uri: customCovers[entry.malId] || entry.posterUrl }}
+                      style={styles.schedulePoster}
+                      resizeMode="cover"
+                    />
+                    <View style={styles.scheduleMeta}>
+                      <Text numberOfLines={2} style={styles.scheduleTitle}>
+                        {entry.titleRu}
+                      </Text>
+                      <Text style={styles.scheduleSub}>
+                        <Text style={styles.shelfYear}>{entry.dateLabel}</Text>
+                        {` • ${getKindLabelRu(entry.kind)}`}
+                        {entry.score > 0 ? ` • ★ ${entry.score.toFixed(1)}` : ''}
+                      </Text>
+                    </View>
+                    <View style={styles.scheduleRight}>
+                      <View style={styles.scheduleEpPill}>
+                        <Text style={styles.scheduleEpText}>Эп. {entry.episode}</Text>
+                      </View>
+                      <Text style={styles.scheduleTime}>{entry.timeLabel}</Text>
+                    </View>
+                  </TouchableOpacity>
+                ))
+              )}
+            </ScrollView>
+          )}
+        </View>
+      ) : loading ? (
+        <View style={styles.centerBox}>
+          <ActivityIndicator size="large" color={COLORS.accent} />
+          <Text style={styles.loadingText}>
+            {dubCheckStatus || 'Загрузка каталога…'}
+          </Text>
+        </View>
+      ) : errorMsg ? (
+        <View style={styles.centerBox}>
+          <Text style={styles.errorTitle}>{errorMsg}</Text>
+          <TouchableOpacity style={styles.retryBtn} onPress={() => loadPage(1, true)}>
+            <Text style={styles.retryBtnText}>Повторить</Text>
+          </TouchableOpacity>
+        </View>
+      ) : (
+        <FlatList
+          key={`grid-${numColumns}`}
+          data={items}
+          numColumns={numColumns}
+          keyExtractor={(item) => item.malId}
+          contentContainerStyle={styles.listContent}
+          columnWrapperStyle={styles.columnWrapper}
           renderItem={({ item }) => {
             const onServer = serverAnimeIds.has(item.malId);
             const hasCustomPlaylist = customLinkedAnimeIds.has(item.malId);
             const hasCustomCover = Boolean(customCovers[item.malId]);
             const resolvedPoster = resolveAnimePoster(item, coverQualityMode, customCovers);
-
+            const kindRu = getKindLabelRu(item.kind);
             const epText =
-              item.episodesTotal > 0
+              item.kind !== 'movie' && item.episodesTotal > 0
                 ? `${item.episodesTotal} эп.`
-                : item.episodesAired > 0
+                : item.kind !== 'movie' && item.episodesAired > 0
                 ? `${item.episodesAired}+ эп.`
-                : 'Онгоинг';
+                : '';
 
             return (
               <TouchableOpacity
-                style={styles.card}
+                style={[styles.card, { width: gridCardWidth }]}
                 activeOpacity={0.85}
                 onPress={() => onSelectAnime(item)}
               >
@@ -711,16 +1344,12 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
 
                 <View style={styles.cardBody}>
                   <Text numberOfLines={2} style={styles.cardTitle}>
-                    {item.titleRu}
+                    {item.titleRu || item.titleEn || item.titleRomaji}
                   </Text>
-                  {item.titleEn ? (
-                    <Text numberOfLines={1} style={styles.cardSubtitle}>
-                      {item.titleEn}
-                    </Text>
-                  ) : null}
-                  <Text style={styles.cardMeta}>
-                    {item.year ? `${item.year} • ` : ''}
-                    {epText}
+                  <Text numberOfLines={1} style={styles.cardMeta}>
+                    <Text style={styles.shelfYear}>{item.year || '—'}</Text>
+                    {` • ${kindRu}`}
+                    {epText ? ` • ${epText}` : ''}
                   </Text>
                 </View>
               </TouchableOpacity>
@@ -829,6 +1458,45 @@ const styles = StyleSheet.create({
     color: COLORS.textPrimary,
     fontWeight: '700',
   },
+  quickActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    paddingHorizontal: 18,
+    marginTop: 10,
+    gap: 8,
+  },
+  quickActionBtn: {
+    minHeight: 34,
+    borderRadius: 10,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 14,
+  },
+  quickActionBtnActive: {
+    backgroundColor: COLORS.accent,
+    borderColor: COLORS.accent,
+  },
+  quickActionBtnRandom: {
+    backgroundColor: 'rgba(139, 92, 246, 0.14)',
+    borderColor: 'rgba(139, 92, 246, 0.42)',
+  },
+  quickActionText: {
+    color: COLORS.textSecondary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  quickActionTextActive: {
+    color: '#FFFFFF',
+  },
+  quickActionTextRandom: {
+    color: '#DDD6FE',
+    fontSize: 13,
+    fontWeight: '700',
+  },
   filterScroll: {
     flexGrow: 0,
     flexShrink: 0,
@@ -862,24 +1530,32 @@ const styles = StyleSheet.create({
     color: COLORS.textPrimary,
     fontWeight: '700',
   },
+  homeContent: {
+    paddingHorizontal: 18,
+    paddingBottom: 32,
+    paddingTop: 2,
+  },
   listContent: {
     paddingHorizontal: 18,
     paddingBottom: 28,
   },
   columnWrapper: {
-    gap: 14,
-    marginBottom: 18,
+    gap: 12,
+    marginBottom: 16,
+    justifyContent: 'flex-start',
   },
   card: {
-    flex: 1,
+    flexShrink: 0,
   },
   posterContainer: {
     width: '100%',
-    aspectRatio: 0.71,
+    aspectRatio: 0.7,
     backgroundColor: COLORS.surface,
-    borderRadius: 8,
+    borderRadius: 10,
     overflow: 'hidden',
     position: 'relative',
+    borderWidth: 1,
+    borderColor: COLORS.border,
   },
   poster: {
     width: '100%',
@@ -887,35 +1563,37 @@ const styles = StyleSheet.create({
   },
   scoreBadge: {
     position: 'absolute',
-    top: 8,
-    left: 8,
-    backgroundColor: 'rgba(11, 11, 16, 0.84)',
-    paddingHorizontal: 7,
-    paddingVertical: 3,
-    borderRadius: 5,
+    top: 7,
+    left: 7,
+    backgroundColor: 'rgba(8, 8, 13, 0.84)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
   },
   scoreText: {
     color: '#F4F4F8',
-    fontSize: 11,
-    fontWeight: '700',
+    fontSize: 10.5,
+    fontWeight: '800',
   },
   customCoverDot: {
     position: 'absolute',
-    bottom: 8,
-    left: 8,
+    bottom: 6,
+    left: 6,
     backgroundColor: 'rgba(11, 11, 16, 0.84)',
-    paddingHorizontal: 6,
-    paddingVertical: 2,
+    paddingHorizontal: 5,
+    paddingVertical: 1.5,
     borderRadius: 4,
   },
   favHeartBtn: {
     position: 'absolute',
-    top: 8,
-    right: 8,
-    width: 30,
-    height: 30,
+    top: 7,
+    right: 7,
+    width: 26,
+    height: 26,
     borderRadius: 6,
-    backgroundColor: 'rgba(11, 11, 16, 0.72)',
+    backgroundColor: 'rgba(11, 11, 16, 0.74)',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -924,8 +1602,8 @@ const styles = StyleSheet.create({
   },
   favHeartText: {
     color: '#F4F4F8',
-    fontSize: 15,
-    lineHeight: 17,
+    fontSize: 13.5,
+    lineHeight: 15,
     fontWeight: '600',
   },
   favHeartTextActive: {
@@ -933,12 +1611,12 @@ const styles = StyleSheet.create({
   },
   watchedCornerBtn: {
     position: 'absolute',
-    top: 44,
-    right: 8,
-    width: 30,
-    height: 30,
+    top: 37,
+    right: 7,
+    width: 26,
+    height: 26,
     borderRadius: 6,
-    backgroundColor: 'rgba(11, 11, 16, 0.72)',
+    backgroundColor: 'rgba(11, 11, 16, 0.74)',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -947,7 +1625,7 @@ const styles = StyleSheet.create({
   },
   watchedCornerText: {
     color: '#F4F4F8',
-    fontSize: 13,
+    fontSize: 11.5,
     fontWeight: '700',
   },
   customCoverDotText: {
@@ -957,35 +1635,35 @@ const styles = StyleSheet.create({
   },
   serverBadge: {
     position: 'absolute',
-    bottom: 8,
-    right: 8,
+    bottom: 6,
+    right: 6,
     backgroundColor: 'rgba(22, 163, 74, 0.9)',
-    paddingHorizontal: 7,
-    paddingVertical: 2,
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
     borderRadius: 4,
   },
   playlistBadge: {
     position: 'absolute',
-    bottom: 8,
-    right: 8,
+    bottom: 6,
+    right: 6,
     backgroundColor: 'rgba(139, 92, 246, 0.9)',
-    paddingHorizontal: 7,
-    paddingVertical: 2,
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
     borderRadius: 4,
   },
   serverBadgeText: {
     color: '#FFFFFF',
-    fontSize: 10,
+    fontSize: 9.5,
     fontWeight: '700',
   },
   cardBody: {
-    paddingTop: 8,
+    paddingTop: 6,
   },
   cardTitle: {
     color: COLORS.textPrimary,
-    fontSize: 13,
-    fontWeight: '600',
-    lineHeight: 18,
+    fontSize: 12.5,
+    fontWeight: '700',
+    lineHeight: 16.5,
   },
   cardSubtitle: {
     color: COLORS.textMuted,
@@ -993,9 +1671,9 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   cardMeta: {
-    color: COLORS.textSecondary,
+    color: COLORS.textMuted,
     fontSize: 11,
-    marginTop: 3,
+    marginTop: 2,
     fontWeight: '500',
   },
   centerBox: {
@@ -1208,5 +1886,254 @@ const styles = StyleSheet.create({
     color: COLORS.textSecondary,
     fontSize: 11,
     marginTop: 2,
+  },
+  shelfSection: {
+    marginBottom: 22,
+  },
+  shelfGridHeader: {
+    marginBottom: 12,
+    marginTop: 4,
+  },
+  shelfHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  shelfHeading: {
+    color: COLORS.textPrimary,
+    fontSize: 19,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+  },
+  shelfMoreText: {
+    color: COLORS.textSecondary,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  shelfRow: {
+    gap: 12,
+    paddingRight: 8,
+  },
+  shelfTopRow: {
+    gap: 16,
+    paddingRight: 12,
+  },
+  shelfCard: {
+    width: 142,
+  },
+  shelfTopCard: {
+    width: 168,
+  },
+  shelfTopPosterArea: {
+    position: 'relative',
+    paddingLeft: 26,
+    justifyContent: 'flex-end',
+  },
+  shelfRankNum: {
+    position: 'absolute',
+    left: -2,
+    bottom: -6,
+    fontSize: 78,
+    fontWeight: '900',
+    color: 'rgba(139, 92, 246, 0.22)',
+    lineHeight: 78,
+    includeFontPadding: false,
+    zIndex: 0,
+  },
+  shelfPosterWrap: {
+    position: 'relative',
+    width: 142,
+    height: 202,
+    borderRadius: 12,
+    overflow: 'hidden',
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    zIndex: 1,
+  },
+  shelfPoster: {
+    width: '100%',
+    height: '100%',
+  },
+  shelfScorePill: {
+    position: 'absolute',
+    top: 8,
+    left: 8,
+    backgroundColor: 'rgba(8, 8, 13, 0.84)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  shelfScoreText: {
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  shelfCardTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 13,
+    fontWeight: '700',
+    marginTop: 7,
+    lineHeight: 17,
+  },
+  shelfCardMeta: {
+    color: COLORS.textMuted,
+    fontSize: 11.5,
+    fontWeight: '500',
+    marginTop: 2,
+  },
+  shelfYear: {
+    color: '#A78BFA',
+    fontWeight: '600',
+  },
+  seasonBarWrap: {
+    paddingHorizontal: 18,
+    marginBottom: 12,
+    gap: 8,
+  },
+  seasonChipsRow: {
+    gap: 8,
+    paddingRight: 8,
+  },
+  seasonChip: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+  },
+  seasonChipActive: {
+    backgroundColor: COLORS.accent,
+    borderColor: COLORS.accent,
+  },
+  seasonChipText: {
+    color: COLORS.textSecondary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  seasonChipTextActive: {
+    color: '#FFFFFF',
+  },
+  seasonYearsRow: {
+    gap: 6,
+    paddingRight: 8,
+  },
+  yearChip: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  yearChipActive: {
+    backgroundColor: COLORS.accentSoft,
+    borderColor: COLORS.accent,
+  },
+  yearChipText: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  yearChipTextActive: {
+    color: '#C4B5FD',
+    fontWeight: '700',
+  },
+  weekdayRow: {
+    paddingHorizontal: 18,
+    paddingBottom: 12,
+    gap: 8,
+  },
+  weekdayChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 10,
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+  },
+  weekdayChipActive: {
+    backgroundColor: COLORS.accent,
+    borderColor: COLORS.accent,
+  },
+  weekdayChipText: {
+    color: COLORS.textSecondary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  weekdayChipTextActive: {
+    color: '#FFFFFF',
+  },
+  weekdayCount: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  weekdayCountActive: {
+    color: 'rgba(255,255,255,0.85)',
+  },
+  scheduleList: {
+    paddingHorizontal: 18,
+    paddingBottom: 32,
+    gap: 10,
+  },
+  scheduleCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 12,
+    padding: 10,
+    gap: 12,
+  },
+  schedulePoster: {
+    width: 48,
+    height: 68,
+    borderRadius: 8,
+    backgroundColor: COLORS.surfaceElevated,
+  },
+  scheduleMeta: {
+    flex: 1,
+    gap: 4,
+  },
+  scheduleTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 13.5,
+    fontWeight: '700',
+    lineHeight: 18,
+  },
+  scheduleSub: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  scheduleRight: {
+    alignItems: 'flex-end',
+    gap: 5,
+  },
+  scheduleEpPill: {
+    backgroundColor: COLORS.accentSoft,
+    borderWidth: 1,
+    borderColor: 'rgba(139, 92, 246, 0.45)',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  scheduleEpText: {
+    color: '#DDD6FE',
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  scheduleTime: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
   },
 });

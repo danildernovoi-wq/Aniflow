@@ -351,6 +351,26 @@ async function fetchFromShikimori(
   return mapped;
 }
 
+const SHIKI_TO_YUMMY_GENRE: Record<number, number> = {
+  1: 63,   // Экшен
+  2: 32,   // Приключения
+  4: 16,   // Комедия
+  7: 14,   // Детектив
+  8: 15,   // Драма
+  10: 42,  // Фэнтези
+  14: 36,  // Ужасы
+  22: 33,  // Романтика
+  23: 95,  // Школа
+  24: 37,  // Фантастика
+  27: 8,   // Сёнен
+  30: 91,  // Спорт
+  36: 86,  // Повседневность
+  40: 98,  // Психологическое
+  41: 35,  // Триллер
+  42: 10,  // Сейнен
+  62: 106, // Исэкай
+};
+
 async function fetchFromYummyAnime({
   page,
   limit = 20,
@@ -372,14 +392,23 @@ async function fetchFromYummyAnime({
     const sortKey =
       advanced?.order === 'ranked' || (!advanced && filter === 'top')
         ? 'top'
-        : advanced?.order === 'aired_on'
-        ? 'year'
         : 'top';
     const statusKey = advanced?.status || (!advanced && filter === 'ongoing' ? 'ongoing' : '');
     const kindKey = advanced?.kind || (!advanced && filter === 'movie' ? 'movie' : '');
     const qs: string[] = [`limit=${limit}`, `offset=${offset}`, `sort=${sortKey}`];
     if (statusKey) qs.push(`status=${encodeURIComponent(statusKey)}`);
     if (kindKey) qs.push(`types=${encodeURIComponent(kindKey)}`);
+    if (advanced?.yearPreset) {
+      const [fromY, toY] = advanced.yearPreset.split('_');
+      if (fromY && /^\d{4}$/.test(fromY)) qs.push(`from_year=${fromY}`);
+      if (toY && /^\d{4}$/.test(toY)) qs.push(`to_year=${toY}`);
+    }
+    if (advanced?.genreIds && advanced.genreIds.length > 0) {
+      const yGenres = advanced.genreIds
+        .map((id) => SHIKI_TO_YUMMY_GENRE[id])
+        .filter((n): n is number => Boolean(n));
+      if (yGenres.length > 0) qs.push(`genres=${yGenres.join(',')}`);
+    }
     url = `${YUMMY_API}/anime?${qs.join('&')}`;
   }
 

@@ -14,6 +14,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Image,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -43,6 +44,8 @@ import {
   getPreferredRuStudioForAnime,
   getPreferredSubtitlesEnabledForAnime,
   getSubtitleOffsetForAudio,
+  loadSeenThemeIds,
+  markThemeIdSeen,
   savePreferredAudioForAnime,
   savePreferredJpSourceForAnime,
   savePreferredRuStudioForAnime,
@@ -67,6 +70,7 @@ import {
   EpisodeSource,
   FranchiseNode,
   RuVoiceOption,
+  SavedTrack,
   SubtitleCue,
   SubtitleTrack,
   UpscaleMode,
@@ -96,11 +100,16 @@ import {
   parseHlsMaster,
   writeLocalFilteredMaster,
 } from '../utils/hlsMasterFilter';
-import { fetchSkipTimes, SkipInterval } from '../utils/skipTimesClient';
 import {
-  detectRepeatedSubtitleIntervals,
-  mergeSkipIntervals,
-} from '../utils/recapSubtitleDetector';
+  AnimeThemeSong,
+  checkYandexMusicTrack,
+  fetchAnimeThemeSongs,
+  fetchTrackCoverArt,
+  openSpotifyTrack,
+  openYandexMusicTrack,
+  pickThemeSongForEpisode,
+} from '../api/themeSongsClient';
+import { fetchSkipTimes, SkipInterval } from '../utils/skipTimesClient';
 import { alignSubtitlesToReference } from '../utils/subtitleAutoSync';
 import { translateCuesEnToRu } from '../utils/subtitleTranslator';
 import { findThumbnailCue, parseThumbnailVtt, ThumbnailCue } from '../utils/thumbnails';
@@ -133,6 +142,8 @@ interface PlayerModalProps {
     franchiseInfo: FranchiseSeasonInfo,
     fallbackNode?: FranchiseNode
   ) => void;
+  savedTracks?: SavedTrack[];
+  onToggleSavedTrack?: (track: SavedTrack) => void;
   onSaveProgress: (progress: WatchProgress) => void;
   onSaveCustomSource: (source: EpisodeSource) => void;
 }
@@ -162,6 +173,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   onClose,
   onChangeEpisode,
   onAdvanceToNextSeason,
+  savedTracks = [],
+  onToggleSavedTrack,
   onSaveProgress,
   onSaveCustomSource,
 }) => {
@@ -303,8 +316,19 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const [aoStatusText, setAoStatusText] = useState<string>('');
   const [episodeMeta, setEpisodeMeta] = useState<AnimeEpisodeMeta | null>(null);
   const [skipIntervals, setSkipIntervals] = useState<SkipInterval[]>([]);
-  const [subRecapIntervals, setSubRecapIntervals] = useState<SkipInterval[]>([]);
-  const cuesHistoryCacheRef = useRef<Map<string, SubtitleCue[]>>(new Map());
+  const [themeSongs, setThemeSongs] = useState<AnimeThemeSong[]>([]);
+  const [nowPlayingExpanded, setNowPlayingExpanded] = useState<boolean>(false);
+  const [nowPlayingPopupVisible, setNowPlayingPopupVisible] = useState<boolean>(false);
+  const [nowPlayingCover, setNowPlayingCover] = useState<string>('');
+  const seenThemeIdsRef = useRef<Set<string>>(new Set());
+  const seenThemeLoadedRef = useRef<boolean>(false);
+  const nowPlayingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [ymStatus, setYmStatus] = useState<{
+    trackId: string;
+    loading: boolean;
+    found: boolean;
+    url: string | null;
+  }>({ trackId: '', loading: false, found: false, url: null });
   const [skipAutoVisible, setSkipAutoVisible] = useState<boolean>(false);
   const skipAutoKeyRef = useRef<string>('');
   const skipAutoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1435,42 +1459,106 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     return findActiveCues(parsedCues, currentTimeSec, subtitleOffsetSec);
   }, [subtitlesEnabled, parsedCues, currentTimeSec, subtitleOffsetSec]);
 
-  // Cache loaded subtitle cues & detect repeated dialogue/flashbacks from episode N-1 (0 ms, works offline/in RF)
-  useEffect(() => {
-    if (!visible || !anime?.malId || parsedCues.length < 15) {
-      setSubRecapIntervals([]);
-      return;
-    }
-    const cache = cuesHistoryCacheRef.current;
-    const key = `${anime.malId}:${episode}`;
-    cache.set(key, parsedCues);
-    if (cache.size > 8) {
-      const oldestKey = cache.keys().next().value;
-      if (oldestKey) cache.delete(oldestKey);
-    }
-    if (episode >= 2) {
-      const prevCues = cache.get(`${anime.malId}:${episode - 1}`);
-      if (prevCues && prevCues.length >= 15) {
-        const detected = detectRepeatedSubtitleIntervals(parsedCues, prevCues);
-        setSubRecapIntervals(detected);
-        return;
-      }
-    }
-    setSubRecapIntervals([]);
-  }, [visible, anime?.malId, episode, parsedCues]);
-
-  const allSkipIntervals = useMemo(() => {
-    return mergeSkipIntervals(skipIntervals, subRecapIntervals);
-  }, [skipIntervals, subRecapIntervals]);
-
   const activeSkipInterval = useMemo(() => {
-    if (!currentStreamUri || isEmbedMode || allSkipIntervals.length === 0) return null;
+    if (!currentStreamUri || isEmbedMode || skipIntervals.length === 0) return null;
     return (
-      allSkipIntervals.find(
+      skipIntervals.find(
         (it) => currentTimeSec >= it.startTime && currentTimeSec < it.endTime - 1.5
       ) || null
     );
-  }, [currentStreamUri, isEmbedMode, allSkipIntervals, currentTimeSec]);
+  }, [currentStreamUri, isEmbedMode, skipIntervals, currentTimeSec]);
+
+  // Lazy-fetch OP/ED theme song names & direct Spotify links (delayed 2.8s so playback starts first!)
+  useEffect(() => {
+    if (!visible || !anime?.malId) {
+      setThemeSongs([]);
+      setNowPlayingExpanded(false);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      fetchAnimeThemeSongs(anime.malId, serverUrl)
+        .then((items) => {
+          if (!cancelled) setThemeSongs(items);
+        })
+        .catch(() => {});
+    }, 2800);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [visible, anime?.malId, serverUrl]);
+
+  const activeThemeSong = useMemo(() => {
+    if (!activeSkipInterval || (activeSkipInterval.type !== 'op' && activeSkipInterval.type !== 'ed')) {
+      return null;
+    }
+    return pickThemeSongForEpisode(themeSongs, activeSkipInterval.type, episode);
+  }, [activeSkipInterval, themeSongs, episode]);
+
+  useEffect(() => {
+    if (seenThemeLoadedRef.current) return;
+    seenThemeLoadedRef.current = true;
+    loadSeenThemeIds()
+      .then((ids) => {
+        for (const id of ids) seenThemeIdsRef.current.add(id);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!activeThemeSong) {
+      setNowPlayingExpanded(false);
+      setNowPlayingPopupVisible(false);
+      if (nowPlayingTimerRef.current) {
+        clearTimeout(nowPlayingTimerRef.current);
+        nowPlayingTimerRef.current = null;
+      }
+      return;
+    }
+    // Auto-show the floating card ONLY ONCE per unique song ID (so OP2 still pops up once!)
+    const alreadySeen = seenThemeIdsRef.current.has(activeThemeSong.id);
+    if (!alreadySeen) {
+      seenThemeIdsRef.current.add(activeThemeSong.id);
+      markThemeIdSeen(activeThemeSong.id).catch(() => {});
+      setNowPlayingPopupVisible(true);
+      if (nowPlayingTimerRef.current) clearTimeout(nowPlayingTimerRef.current);
+      nowPlayingTimerRef.current = setTimeout(() => {
+        nowPlayingTimerRef.current = null;
+        setNowPlayingPopupVisible(false);
+        setNowPlayingExpanded(false);
+      }, 9000);
+    } else {
+      setNowPlayingPopupVisible(false);
+    }
+    let cancelled = false;
+    setNowPlayingCover('');
+    fetchTrackCoverArt(activeThemeSong.title, activeThemeSong.artist)
+      .then((url) => {
+        if (!cancelled && url) setNowPlayingCover(url);
+      })
+      .catch(() => {});
+    setYmStatus({ trackId: activeThemeSong.id, loading: true, found: false, url: null });
+    checkYandexMusicTrack(activeThemeSong.title, activeThemeSong.artist, serverUrl)
+      .then((res) => {
+        if (!cancelled) {
+          setYmStatus({
+            trackId: activeThemeSong.id,
+            loading: false,
+            found: res.found,
+            url: res.url,
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setYmStatus({ trackId: activeThemeSong.id, loading: false, found: false, url: null });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeThemeSong?.id, serverUrl]);
 
   useEffect(() => {
     if (!activeSkipInterval || !anime) {
@@ -1509,20 +1597,23 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       return;
     }
     let cancelled = false;
-    fetchAnimeFranchise(anime.malId, serverUrl)
-      .then((nodes) => {
-        if (cancelled) return;
-        setSeasonList(getMainSeasonNodes(nodes, anime.malId));
-        setSeasonInfo(getFranchiseSeasonInfo(nodes, anime.malId, anime.titleRu));
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setSeasonInfo(null);
-          setSeasonList([]);
-        }
-      });
+    const timer = setTimeout(() => {
+      fetchAnimeFranchise(anime.malId, serverUrl)
+        .then((nodes) => {
+          if (cancelled) return;
+          setSeasonList(getMainSeasonNodes(nodes, anime.malId));
+          setSeasonInfo(getFranchiseSeasonInfo(nodes, anime.malId, anime.titleRu));
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setSeasonInfo(null);
+            setSeasonList([]);
+          }
+        });
+    }, 2500);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [visible, anime?.malId, anime?.titleRu, serverUrl]);
 
@@ -2925,14 +3016,43 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               : '(ВЫКЛ)'}
           </Text>
         </TouchableOpacity>
+
+        {activeThemeSong && (
+          <TouchableOpacity
+            style={[
+              styles.pill,
+              nowPlayingPopupVisible && styles.pillActive,
+            ]}
+            onPress={(e) => {
+              e.stopPropagation?.();
+              if (nowPlayingTimerRef.current) {
+                clearTimeout(nowPlayingTimerRef.current);
+                nowPlayingTimerRef.current = null;
+              }
+              setNowPlayingPopupVisible((v) => {
+                if (v) setNowPlayingExpanded(false);
+                else setNowPlayingExpanded(true);
+                return !v;
+              });
+            }}
+          >
+            <Text numberOfLines={1} style={styles.pillText}>
+              ♪ {activeThemeSong.title}
+            </Text>
+          </TouchableOpacity>
+        )}
       </ScrollView>
     );
   };
+
+  const androidLandPadLeft = Platform.OS === 'android' && isLandscape ? 32 : 14;
+  const androidLandPadRight = Platform.OS === 'android' && isLandscape ? 64 : 14;
 
   const renderTopHeader = () => (
     <View
       style={[
         styles.topBar,
+        { paddingLeft: androidLandPadLeft, paddingRight: androidLandPadRight },
         Platform.OS === 'web'
           ? ({
               backgroundImage:
@@ -3226,7 +3346,14 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 </View>
               ) : null}
             </View>
-            <View style={styles.bottomBar}>{renderActionPills()}</View>
+            <View
+              style={[
+                styles.bottomBar,
+                { paddingLeft: androidLandPadLeft, paddingRight: androidLandPadRight },
+              ]}
+            >
+              {renderActionPills()}
+            </View>
           </View>
         ) : (
           <Pressable
@@ -3525,7 +3652,12 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             ) : null}
 
             {playerError ? (
-              <View style={styles.errorBanner}>
+              <View
+                style={[
+                  styles.errorBanner,
+                  { left: androidLandPadLeft, right: androidLandPadRight },
+                ]}
+              >
                 <Text style={styles.errorText}>{playerError}</Text>
                 <TouchableOpacity
                   style={styles.errorDemoBtn}
@@ -3608,6 +3740,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                 <View
                   style={[
                     styles.bottomBar,
+                    { paddingLeft: androidLandPadLeft, paddingRight: androidLandPadRight },
                     Platform.OS === 'web'
                       ? ({
                           backgroundImage:
@@ -3807,6 +3940,144 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               </View>
             )}
           </Pressable>
+        )}
+
+        {/* Now Playing OP/ED Card (auto-shows ONCE per unique song ID, reopen anytime via ♪ chip after CC Сабы) */}
+        {activeThemeSong && nowPlayingPopupVisible && !screenLocked && !isEmbedMode && (
+          <View
+            style={[
+              styles.nowPlayingWrap,
+              {
+                left: androidLandPadLeft,
+                bottom: controlsVisible
+                  ? 112
+                  : activeSubtitleText && subtitlesEnabled
+                  ? 106
+                  : 24,
+              },
+            ]}
+          >
+            <TouchableOpacity
+              activeOpacity={0.9}
+              style={styles.nowPlayingCard}
+              onPress={(e) => {
+                e.stopPropagation?.();
+                if (nowPlayingTimerRef.current) {
+                  clearTimeout(nowPlayingTimerRef.current);
+                  nowPlayingTimerRef.current = null;
+                }
+                setNowPlayingExpanded((v) => !v);
+              }}
+            >
+              <Text style={styles.nowPlayingKicker}>
+                Сейчас играет · {activeThemeSong.type.toUpperCase()}
+              </Text>
+              <View style={styles.nowPlayingRow}>
+                {nowPlayingCover || anime?.posterUrl ? (
+                  <Image
+                    source={{ uri: nowPlayingCover || anime?.posterUrl }}
+                    style={styles.nowPlayingCover}
+                  />
+                ) : (
+                  <View style={[styles.nowPlayingCover, styles.nowPlayingCoverFallback]}>
+                    <Text style={styles.nowPlayingNote}>♪</Text>
+                  </View>
+                )}
+                <View style={styles.nowPlayingMeta}>
+                  <Text numberOfLines={1} style={styles.nowPlayingTitle}>
+                    {activeThemeSong.title}
+                  </Text>
+                  {activeThemeSong.artist ? (
+                    <Text numberOfLines={1} style={styles.nowPlayingArtist}>
+                      {activeThemeSong.artist}
+                    </Text>
+                  ) : null}
+                </View>
+              </View>
+              {nowPlayingExpanded && (() => {
+                const isYmChecking = ymStatus.trackId === activeThemeSong.id && ymStatus.loading;
+                const ymNotFound = ymStatus.trackId === activeThemeSong.id && !ymStatus.loading && !ymStatus.found;
+                const ymUrl = ymStatus.trackId === activeThemeSong.id ? ymStatus.url : null;
+                const isSaved = savedTracks.some((t) => t.id === activeThemeSong.id);
+                const spotifyLink =
+                  activeThemeSong.spotifyUrl ||
+                  `https://open.spotify.com/search/${encodeURIComponent(
+                    `${activeThemeSong.artist} ${activeThemeSong.title}`.trim()
+                  )}`;
+                return (
+                  <View style={styles.nowPlayingActions}>
+                    <TouchableOpacity
+                      disabled={isYmChecking || ymNotFound}
+                      style={[
+                        styles.nowPlayingBtn,
+                        ymNotFound && styles.nowPlayingBtnMissing,
+                      ]}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        if (ymUrl) {
+                          openYandexMusicTrack(ymUrl, activeThemeSong.artist, activeThemeSong.title);
+                        }
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.nowPlayingBtnText,
+                          ymNotFound && styles.nowPlayingBtnMissingText,
+                        ]}
+                      >
+                        {isYmChecking
+                          ? 'ЯМ…'
+                          : ymNotFound
+                          ? 'Нет в ЯМ'
+                          : 'Яндекс Музыка'}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.nowPlayingBtn, styles.nowPlayingBtnSpotify]}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        openSpotifyTrack(
+                          activeThemeSong.spotifyUrl,
+                          activeThemeSong.artist,
+                          activeThemeSong.title
+                        );
+                      }}
+                    >
+                      <Text style={styles.nowPlayingBtnText}>Spotify</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[
+                        styles.nowPlayingBtn,
+                        isSaved && styles.nowPlayingBtnSaved,
+                      ]}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        if (!anime || !onToggleSavedTrack) return;
+                        onToggleSavedTrack({
+                          id: activeThemeSong.id,
+                          title: activeThemeSong.title,
+                          artist: activeThemeSong.artist,
+                          type: activeThemeSong.type,
+                          index: activeThemeSong.index,
+                          coverUrl: nowPlayingCover || anime.posterUrl || undefined,
+                          spotifyUrl: activeThemeSong.spotifyUrl,
+                          yandexUrl: ymNotFound ? null : ymUrl || undefined,
+                          animeMalId: anime.malId,
+                          animeTitle: anime.titleRu,
+                          episode,
+                          addedAt: Date.now(),
+                        });
+                      }}
+                    >
+                      <Text style={styles.nowPlayingBtnText}>
+                        {isSaved ? '✓ Сохранено' : 'Сохранить'}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                );
+              })()}
+            </TouchableOpacity>
+          </View>
         )}
 
         {/* Screen Lock Overlay (blocks accidental taps, unlock pill slightly below center) */}
@@ -4884,7 +5155,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingBottom: 14,
     backgroundColor: 'transparent',
-    gap: 10,
+    gap: 6,
     zIndex: 30,
   },
   backBtn: {
@@ -4943,10 +5214,10 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(15, 18, 26, 0.72)',
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.18)',
-    paddingHorizontal: 13,
+    paddingHorizontal: 10,
     paddingVertical: 8,
     borderRadius: 20,
-    marginHorizontal: 6,
+    marginHorizontal: 2,
   },
   epListBtnActive: {
     borderColor: COLORS.accent,
@@ -5180,7 +5451,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(15, 18, 26, 0.68)',
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.18)',
-    paddingHorizontal: 11,
+    paddingHorizontal: 9,
     paddingVertical: 8,
     borderRadius: 10,
   },
@@ -5307,7 +5578,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(15, 18, 26, 0.65)',
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.14)',
-    paddingHorizontal: 10,
+    paddingHorizontal: 9,
     paddingVertical: 7,
     borderRadius: 10,
   },
@@ -5908,5 +6179,92 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 13.5,
     fontWeight: '700',
+  },
+  nowPlayingWrap: {
+    position: 'absolute',
+    zIndex: 45,
+    maxWidth: 320,
+  },
+  nowPlayingCard: {
+    backgroundColor: 'rgba(15, 18, 26, 0.9)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    borderRadius: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 6,
+  },
+  nowPlayingKicker: {
+    color: '#C4B5FD',
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+  },
+  nowPlayingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+  },
+  nowPlayingCover: {
+    width: 38,
+    height: 38,
+    borderRadius: 6,
+    backgroundColor: '#11111A',
+  },
+  nowPlayingCoverFallback: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  nowPlayingNote: {
+    color: COLORS.accent,
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  nowPlayingMeta: {
+    flex: 1,
+    minWidth: 120,
+  },
+  nowPlayingTitle: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  nowPlayingArtist: {
+    color: '#CBD5E1',
+    fontSize: 11.5,
+    marginTop: 1,
+  },
+  nowPlayingActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 2,
+  },
+  nowPlayingBtn: {
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+    borderRadius: 7,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
+  nowPlayingBtnSpotify: {
+    borderColor: 'rgba(34, 197, 94, 0.5)',
+  },
+  nowPlayingBtnSaved: {
+    backgroundColor: 'rgba(139, 92, 246, 0.3)',
+    borderColor: COLORS.accent,
+  },
+  nowPlayingBtnMissing: {
+    backgroundColor: 'rgba(239, 68, 68, 0.12)',
+    borderColor: 'rgba(239, 68, 68, 0.38)',
+  },
+  nowPlayingBtnText: {
+    color: '#FFFFFF',
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  nowPlayingBtnMissingText: {
+    color: '#FCA5A5',
   },
 });

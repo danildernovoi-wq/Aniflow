@@ -200,6 +200,7 @@ async function translateTitlesBatchDirect(titles: string[]): Promise<string[]> {
 
 export async function fetchAnimeEpisodeMeta(params: {
   malId: string;
+  titleRu?: string;
   titleEn?: string;
   titleRomaji?: string;
   totalEpisodes?: number;
@@ -405,7 +406,7 @@ export async function fetchAnimeEpisodeMeta(params: {
 
   // RF-proof fallback: if both AniZip and AniList returned nothing, build episode schedule from api.yani.tv
   if (episodes.length === 0) {
-    const queries = [params.titleEn, params.titleRomaji]
+    const queries = [params.titleRu, params.titleEn, params.titleRomaji]
       .map((q) => String(q || '').trim())
       .filter((q, i, a) => Boolean(q) && a.indexOf(q) === i);
     for (const q of queries) {

@@ -1,5 +1,30 @@
 import { FranchiseNode, WatchProgress } from '../types/anime';
 
+export function isWatchableChronologyNode(
+  node: FranchiseNode,
+  currentMalId?: string
+): boolean {
+  if (node.malId === currentMalId) return true;
+  const k = (node.kind || '').trim().toLowerCase();
+  const junkKinds = [
+    'реклам',
+    'cm',
+    'commercial',
+    'клип',
+    'music',
+    'музык',
+    'промо',
+    'pv',
+    'promo',
+    'трейлер',
+    'trailer',
+    'тизер',
+    'teaser',
+  ];
+  if (junkKinds.some((w) => k.includes(w))) return false;
+  return true;
+}
+
 export function isMainSeasonNode(node: FranchiseNode, currentMalId?: string): boolean {
   if (node.inSequelChain === false) return false;
   if (node.status === 'anons' && node.malId !== currentMalId) return false;

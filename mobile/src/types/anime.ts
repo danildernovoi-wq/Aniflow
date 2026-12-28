@@ -84,6 +84,21 @@ export interface SubtitleCue {
   text: string;
 }
 
+export interface SavedTrack {
+  id: string;
+  title: string;
+  artist: string;
+  type: 'op' | 'ed';
+  index: number;
+  coverUrl?: string;
+  spotifyUrl?: string;
+  yandexUrl?: string | null;
+  animeMalId: string;
+  animeTitle: string;
+  episode: number;
+  addedAt: number;
+}
+
 export interface WatchProgress {
   malId: string;
   animeTitle: string;
@@ -143,6 +158,7 @@ export interface RuVoiceOption {
   aoPageUrl?: string;
   isOriginalJp?: boolean;
   jpSourceKind?: 'cvh' | 'animeon';
+  episodeCount?: number;
 }
 
 export interface EpisodeMetaEntry {

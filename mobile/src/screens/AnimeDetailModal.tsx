@@ -28,7 +28,11 @@ import {
 } from '../api/episodeMetaClient';
 import { fetchServerEpisodes } from '../api/sourceClient';
 import { fetchAnimeFranchise } from '../api/franchiseClient';
-import { isMainSeasonNode } from '../utils/franchiseSeasons';
+import { fetchSimilarAnime } from '../api/discoveryClient';
+import {
+  isMainSeasonNode,
+  isWatchableChronologyNode,
+} from '../utils/franchiseSeasons';
 import {
   getPreferredAudioForAnime,
   getPreferredRuStudioForAnime,
@@ -171,6 +175,30 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
   const [templateFromEp, setTemplateFromEp] = useState<string>('1');
   const [templateToEp, setTemplateToEp] = useState<string>('12');
   const [importStatusMsg, setImportStatusMsg] = useState<string>('');
+  const [similarAnime, setSimilarAnime] = useState<AnimeItem[]>([]);
+  const similarScrollRef = useRef<any>(null);
+  const similarScrollXRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!visible || !anime?.malId) {
+      setSimilarAnime([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      fetchSimilarAnime(anime.malId, 14)
+        .then((res) => {
+          if (!cancelled) setSimilarAnime(res);
+        })
+        .catch(() => {
+          if (!cancelled) setSimilarAnime([]);
+        });
+    }, 350);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [visible, anime?.malId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -233,7 +261,11 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
         setShowAllFranchise(false);
       }
       try {
-        const nodes = await fetchAnimeFranchise(anime.malId, serverConfig.serverUrl);
+        const nodes = await fetchAnimeFranchise(anime.malId, serverConfig.serverUrl, {
+          titleRu: anime.titleRu,
+          titleEn: anime.titleEn,
+          titleRomaji: anime.titleRomaji,
+        });
         if (!cancelled && (nodes.length > 0 || !alreadyInCurrent)) {
           setFranchiseNodes(nodes);
         }
@@ -295,9 +327,49 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     return Math.min(1000, Math.max(1, baseCount, maxServerEp, maxCustomEpisodeNum, metaEpCount));
   }, [anime, serverEpisodes, maxCustomEpisodeNum, episodeMeta]);
 
+  const todayIso = useMemo(() => {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }, []);
+
+  const futureEpSet = useMemo(() => {
+    const s = new Set<number>();
+    const eps = episodeMeta?.episodes || [];
+    for (const ep of eps) {
+      if (ep?.airDate && ep.airDate > todayIso) {
+        s.add(ep.episode);
+      }
+    }
+    return s;
+  }, [episodeMeta, todayIso]);
+
   const episodeNumbers = useMemo(() => {
-    return Array.from({ length: totalEpisodes }, (_, i) => i + 1);
-  }, [totalEpisodes]);
+    const all = Array.from({ length: totalEpisodes }, (_, i) => i + 1);
+    if (!anime) return all;
+    const isOngoing = anime.status === 'ongoing';
+    const airedCap =
+      isOngoing && anime.episodesAired > 0 && anime.episodesAired < totalEpisodes
+        ? anime.episodesAired
+        : 0;
+    const filtered = all.filter((epNum) => {
+      if (serverEpisodes[epNum] || customLinks[`${anime.malId}:${epNum}`]) return true;
+      if (futureEpSet.has(epNum)) return false;
+      if (airedCap > 0 && epNum > airedCap) return false;
+      return true;
+    });
+    return filtered.length > 0 ? filtered : [1];
+  }, [totalEpisodes, anime, futureEpSet, serverEpisodes, customLinks]);
+
+  const maxPlayableEp = episodeNumbers.length > 0 ? episodeNumbers[episodeNumbers.length - 1] : 1;
+
+  useEffect(() => {
+    if (selectedEp > maxPlayableEp) {
+      setSelectedEp(maxPlayableEp);
+    }
+  }, [selectedEp, maxPlayableEp]);
 
   const previewParsedList = useMemo(() => {
     if (importMode === 'list') {
@@ -319,10 +391,14 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     templateToEp,
   ]);
 
+  const chronologyNodes = useMemo(() => {
+    return franchiseNodes.filter((n) => isWatchableChronologyNode(n, anime?.malId));
+  }, [franchiseNodes, anime?.malId]);
+
   const currentFranchiseIdx = useMemo(() => {
     if (!anime) return -1;
-    return franchiseNodes.findIndex((n) => n.malId === anime.malId);
-  }, [franchiseNodes, anime]);
+    return chronologyNodes.findIndex((n) => n.malId === anime.malId);
+  }, [chronologyNodes, anime]);
 
   const seasonNodes = useMemo(() => {
     return franchiseNodes.filter((n) => isMainSeasonNode(n, anime?.malId));
@@ -383,8 +459,8 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
   }, [episodeMeta]);
 
   const reversedFranchiseNodes = useMemo(() => {
-    return [...franchiseNodes].reverse();
-  }, [franchiseNodes]);
+    return [...chronologyNodes].reverse();
+  }, [chronologyNodes]);
 
   useEffect(() => {
     if (!visible || !anime) return;
@@ -406,6 +482,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
 
     fetchAnimeEpisodeMeta({
       malId: anime.malId,
+      titleRu: anime.titleRu,
       titleEn: anime.titleEn,
       titleRomaji: anime.titleRomaji,
       totalEpisodes:
@@ -495,27 +572,6 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
       cancelled = true;
     };
   }, [visible, anime?.malId, savedProgress?.episode, serverConfig.serverUrl]);
-
-  useEffect(() => {
-    if (!visible || !hasMultiSeasons) return;
-    const neighbors = [seasonNodes[currentSeasonIdx - 1], seasonNodes[currentSeasonIdx + 1]].filter(
-      (n): n is FranchiseNode => Boolean(n && n.malId)
-    );
-    const timer = setTimeout(() => {
-      for (const n of neighbors) {
-        if (!getCachedRuVoiceOptions(n.malId, 1)) {
-          fetchRuVoiceOptions({
-            malId: n.malId,
-            episode: 1,
-            titleRu: n.titleRu,
-            year: n.year,
-            serverUrl: serverConfig.serverUrl,
-          }).catch(() => {});
-        }
-      }
-    }, 350);
-    return () => clearTimeout(timer);
-  }, [visible, hasMultiSeasons, seasonNodes, currentSeasonIdx, serverConfig.serverUrl]);
 
   if (!visible || !anime) return null;
 
@@ -879,6 +935,9 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
                       >
                         {opt.studio}
                         {opt.isDub ? ' (дубляж)' : ''}
+                        {opt.episodeCount && opt.episodeCount < maxPlayableEp
+                          ? ` · ${opt.episodeCount} эп.`
+                          : ''}
                       </Text>
                     </TouchableOpacity>
                   );
@@ -920,42 +979,69 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
               </View>
             )}
 
-            <Text style={styles.watchSubLabel}>ВЫБЕРИТЕ СЕРИЮ:</Text>
-            <View style={styles.watchChipsWrap}>
-              {episodeNumbers.map((epNum) => {
-                const isSelected = selectedEp === epNum;
-                const isSaved = savedProgress?.episode === epNum;
-                const isFiller = fillerSet.has(epNum);
-                return (
-                  <TouchableOpacity
-                    key={epNum}
-                    style={[
-                      styles.epChip,
-                      isFiller && styles.epChipFiller,
-                      isSaved && styles.epChipSaved,
-                      isSelected && styles.epChipActive,
-                    ]}
-                    onPress={() => setSelectedEp(epNum)}
-                  >
-                    <View style={styles.epChipInnerRow}>
-                      <Text
-                        style={[
-                          styles.epChipText,
-                          isSelected && styles.epChipTextActive,
-                        ]}
-                      >
-                        Серия {epNum}
+            {(() => {
+              const activeRuOpt =
+                prefAudio === 'RU' && prefRuStudio
+                  ? ruVoices.find(
+                      (o) =>
+                        !o.isOriginalJp &&
+                        normalizeStudioKey(o.studio) === normalizeStudioKey(prefRuStudio)
+                    )
+                  : undefined;
+              const voicedCount = activeRuOpt?.episodeCount || 0;
+              return (
+                <>
+                  <View style={styles.epLabelRow}>
+                    <Text style={styles.watchSubLabel}>ВЫБЕРИТЕ СЕРИЮ:</Text>
+                    {voicedCount > 0 && (
+                      <Text style={styles.voicedCountHint}>
+                        {voicedCount < maxPlayableEp
+                          ? `в озвучке ${voicedCount} из ${maxPlayableEp} эп.`
+                          : `в озвучке все ${maxPlayableEp} эп.`}
                       </Text>
-                      {isFiller && (
-                        <View style={styles.fillerBadge}>
-                          <Text style={styles.fillerBadgeText}>F</Text>
-                        </View>
-                      )}
-                    </View>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
+                    )}
+                  </View>
+                  <View style={styles.watchChipsWrap}>
+                    {episodeNumbers.map((epNum) => {
+                      const isSelected = selectedEp === epNum;
+                      const isSaved = savedProgress?.episode === epNum;
+                      const isFiller = fillerSet.has(epNum);
+                      const isUnvoiced = voicedCount > 0 && epNum > voicedCount;
+                      return (
+                        <TouchableOpacity
+                          key={epNum}
+                          style={[
+                            styles.epChip,
+                            isFiller && styles.epChipFiller,
+                            isSaved && styles.epChipSaved,
+                            isUnvoiced && styles.epChipUnvoiced,
+                            isSelected && styles.epChipActive,
+                          ]}
+                          onPress={() => setSelectedEp(epNum)}
+                        >
+                          <View style={styles.epChipInnerRow}>
+                            <Text
+                              style={[
+                                styles.epChipText,
+                                isUnvoiced && styles.epChipTextUnvoiced,
+                                isSelected && styles.epChipTextActive,
+                              ]}
+                            >
+                              Серия {epNum}
+                            </Text>
+                            {isFiller && (
+                              <View style={styles.fillerBadge}>
+                                <Text style={styles.fillerBadgeText}>F</Text>
+                              </View>
+                            )}
+                          </View>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+                </>
+              );
+            })()}
 
             <TouchableOpacity
               style={styles.resumeBtn}
@@ -983,7 +1069,8 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
                   const subTitle =
                     ep.titleRu && ep.titleEn && ep.titleRu !== ep.titleEn ? ep.titleEn : '';
                   const dateLabel = formatRussianDate(ep.airDate);
-                  const canPlay = ep.episode <= totalEpisodes;
+                  const canPlay =
+                    ep.episode <= maxPlayableEp && !futureEpSet.has(ep.episode);
                   return (
                     <TouchableOpacity
                       key={`sched-${ep.episode}`}
@@ -1075,18 +1162,18 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
           )}
 
           {/* Franchise Chronology (kept clean right below Смотреть) */}
-          {(loadingFranchise || franchiseNodes.length > 1) && (
+          {(loadingFranchise || chronologyNodes.length > 1) && (
             <View style={styles.sectionCard}>
               <View style={styles.franchiseHeader}>
                 <Text style={styles.franchiseTitle}>⑂ Хронология франшизы</Text>
-                {franchiseNodes.length > 1 && (
+                {chronologyNodes.length > 1 && (
                   <Text style={styles.franchiseCount}>
-                    {franchiseNodes.length} тайтлов
+                    {chronologyNodes.length} тайтлов
                   </Text>
                 )}
               </View>
 
-              {loadingFranchise && franchiseNodes.length === 0 ? (
+              {loadingFranchise && chronologyNodes.length === 0 ? (
                 <View style={styles.coverLoadingBox}>
                   <ActivityIndicator size="small" color={COLORS.accent} />
                   <Text style={styles.episodesHint}>
@@ -1114,7 +1201,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
                       }}
                       contentContainerStyle={styles.timelineScroll}
                     >
-                    {franchiseNodes.map((node, idx) => {
+                    {chronologyNodes.map((node, idx) => {
                       const isCurrent = node.malId === anime.malId;
                       const isBeforeOrCurrent =
                         currentFranchiseIdx >= 0 && idx <= currentFranchiseIdx;
@@ -1167,7 +1254,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
                             <View
                               style={[
                                 styles.timelineLine,
-                                idx === franchiseNodes.length - 1 &&
+                                idx === chronologyNodes.length - 1 &&
                                   styles.timelineLineHidden,
                                 isLineRightActive && styles.timelineLineActive,
                               ]}
@@ -1230,7 +1317,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
                     </Text>
 
                     {visibleFranchiseList.map((node, listIdx) => {
-                      const num = franchiseNodes.length - listIdx;
+                      const num = chronologyNodes.length - listIdx;
                       const isCurrent = node.malId === anime.malId;
                       const showKindTag =
                         Boolean(node.kind) &&
@@ -1290,7 +1377,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
                       );
                     })}
 
-                    {franchiseNodes.length > 6 && (
+                    {chronologyNodes.length > 6 && (
                       <TouchableOpacity
                         style={styles.rezkaToggleBtn}
                         onPress={() => setShowAllFranchise((v) => !v)}
@@ -1298,13 +1385,102 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
                         <Text style={styles.rezkaToggleBtnText}>
                           {showAllFranchise
                             ? 'Свернуть ▴'
-                            : `Показать все ${franchiseNodes.length} частей ▾`}
+                            : `Показать все ${chronologyNodes.length} частей ▾`}
                         </Text>
                       </TouchableOpacity>
                     )}
                   </View>
                 </>
               )}
+            </View>
+          )}
+
+          {/* Similar anime shelf */}
+          {similarAnime.length > 0 && (
+            <View style={styles.sectionCard}>
+              <View style={styles.similarHeaderRow}>
+                <Text style={styles.sectionTitle}>Похожие аниме</Text>
+                <View style={styles.similarArrows}>
+                  <TouchableOpacity
+                    style={styles.similarArrowBtn}
+                    onPress={() => {
+                      const nextX = Math.max(0, similarScrollXRef.current - 380);
+                      similarScrollRef.current?.scrollTo({ x: nextX, animated: true });
+                    }}
+                  >
+                    <Text style={styles.similarArrowText}>‹</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.similarArrowBtn}
+                    onPress={() => {
+                      const nextX = similarScrollXRef.current + 380;
+                      similarScrollRef.current?.scrollTo({ x: nextX, animated: true });
+                    }}
+                  >
+                    <Text style={styles.similarArrowText}>›</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+              <ScrollView
+                ref={similarScrollRef}
+                horizontal
+                nestedScrollEnabled
+                scrollEventThrottle={16}
+                onScroll={(e) => {
+                  similarScrollXRef.current = e.nativeEvent.contentOffset.x;
+                }}
+                showsHorizontalScrollIndicator={Platform.OS === 'web'}
+                contentContainerStyle={styles.similarRow}
+              >
+                {similarAnime.map((sim) => {
+                  const simPoster = customCovers[sim.malId] || sim.posterUrl;
+                  const kindLabel =
+                    sim.kind === 'movie'
+                      ? 'Фильм'
+                      : sim.kind === 'ova'
+                      ? 'OVA'
+                      : sim.kind === 'ona'
+                      ? 'ONA'
+                      : sim.kind === 'special'
+                      ? 'Спешл'
+                      : 'TV';
+                  return (
+                    <TouchableOpacity
+                      key={`sim-${sim.malId}`}
+                      style={styles.similarCard}
+                      activeOpacity={0.85}
+                      onPress={() => onSelectRelatedAnime?.(sim.malId, sim)}
+                    >
+                      <View style={styles.similarPosterWrap}>
+                        <Image
+                          source={{ uri: simPoster }}
+                          style={styles.similarPoster}
+                          resizeMode="cover"
+                        />
+                        {sim.score > 0 && (
+                          <View style={styles.similarScorePill}>
+                            <Text
+                              style={[
+                                styles.similarScoreText,
+                                { color: getRatingColor(sim.score) },
+                              ]}
+                            >
+                              ★ {sim.score.toFixed(1)}
+                            </Text>
+                          </View>
+                        )}
+                      </View>
+                      <Text numberOfLines={2} style={styles.similarTitle}>
+                        {sim.titleRu}
+                      </Text>
+                      <Text numberOfLines={1} style={styles.similarMeta}>
+                        <Text style={styles.similarYear}>{sim.year || '—'}</Text>
+                        {` • ${kindLabel}`}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
             </View>
           )}
 
@@ -1412,7 +1588,8 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
                   const subTitle =
                     ep.titleRu && ep.titleEn && ep.titleRu !== ep.titleEn ? ep.titleEn : '';
                   const dateLabel = formatRussianDate(ep.airDate);
-                  const canPlay = ep.episode <= totalEpisodes;
+                  const canPlay =
+                    ep.episode <= maxPlayableEp && !futureEpSet.has(ep.episode);
                   return (
                     <TouchableOpacity
                       key={`full-sched-${ep.episode}`}
@@ -2419,6 +2596,25 @@ const styles = StyleSheet.create({
     marginTop: 8,
     marginBottom: 8,
   },
+  epLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  voicedCountHint: {
+    color: '#C4B5FD',
+    fontSize: 11.5,
+    fontWeight: '600',
+    marginTop: 8,
+    marginBottom: 8,
+  },
+  epChipUnvoiced: {
+    opacity: 0.42,
+  },
+  epChipTextUnvoiced: {
+    color: COLORS.textMuted,
+  },
   watchChipsWrap: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -2670,5 +2866,87 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     textAlign: 'center',
     marginTop: 12,
+  },
+  similarHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  similarArrows: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  similarArrowBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  similarArrowText: {
+    color: COLORS.textPrimary,
+    fontSize: 18,
+    fontWeight: '700',
+    lineHeight: 20,
+    marginTop: -2,
+  },
+  similarRow: {
+    gap: 10,
+    paddingRight: 6,
+    paddingBottom: Platform.OS === 'web' ? 6 : 0,
+  },
+  similarCard: {
+    width: 118,
+  },
+  similarPosterWrap: {
+    position: 'relative',
+    width: 118,
+    height: 168,
+    borderRadius: 10,
+    overflow: 'hidden',
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  similarPoster: {
+    width: '100%',
+    height: '100%',
+  },
+  similarScorePill: {
+    position: 'absolute',
+    top: 6,
+    left: 6,
+    backgroundColor: 'rgba(8, 8, 13, 0.84)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    borderRadius: 5,
+    paddingHorizontal: 5,
+    paddingVertical: 1.5,
+  },
+  similarScoreText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+  },
+  similarTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 12,
+    fontWeight: '700',
+    lineHeight: 15.5,
+    marginTop: 6,
+  },
+  similarMeta: {
+    color: COLORS.textMuted,
+    fontSize: 10.5,
+    marginTop: 2,
+    fontWeight: '500',
+  },
+  similarYear: {
+    color: '#A78BFA',
+    fontWeight: '600',
   },
 });

@@ -1,4 +1,4 @@
-name: Build AniFlow Android APK
+name: Build & Release AniFlow Android APK
 
 on:
   workflow_dispatch:
@@ -7,6 +7,9 @@ on:
     paths:
       - 'mobile/**'
       - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -62,9 +65,34 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon || ./gradlew assembleRelease --no-daemon --refresh-dependencies
 
+      - name: Compute release tag and rename APK
+        id: meta
+        run: |
+          APP_VER=$(node -p "require('./app.json').expo.version")
+          TAG="v${APP_VER}-b${GITHUB_RUN_NUMBER}"
+          APK_NAME="AniFlow-${TAG}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "android/app/build/outputs/apk/release/${APK_NAME}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "app_ver=${APP_VER}" >> "$GITHUB_OUTPUT"
+
       - name: Upload AniFlow APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AniFlow-Android-APK
-          path: mobile/android/app/build/outputs/apk/release/app-release.apk
+          path: mobile/android/app/build/outputs/apk/release/${{ steps.meta.outputs.apk_name }}
           retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: AniFlow ${{ steps.meta.outputs.tag }}
+          body: |
+            Автоматическая сборка Android APK (armeabi-v7a + arm64-v8a).
+
+            **Установка:**
+            1. Скачайте `${{ steps.meta.outputs.apk_name }}` ниже.
+            2. Откройте файл на Android и разрешите установку из этого источника.
+          files: mobile/android/app/build/outputs/apk/release/${{ steps.meta.outputs.apk_name }}
+          make_latest: 'true'

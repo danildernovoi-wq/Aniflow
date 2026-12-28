@@ -3,6 +3,7 @@ import {
   AnimeItem,
   CoverQualityMode,
   EpisodeSource,
+  SavedTrack,
   ServerConfig,
   SubtitleTrack,
   UpscaleMode,
@@ -16,6 +17,8 @@ const KEYS = {
   FAVORITES: '@aniflow/favorites_v1',
   WATCH_HISTORY: '@aniflow/watch_history_v1',
   WATCHED_IDS: '@aniflow/watched_ids_v1',
+  SAVED_TRACKS: '@aniflow/saved_tracks_v1',
+  SEEN_THEME_IDS: '@aniflow/seen_theme_ids_v1',
   USER_RATINGS: '@aniflow/user_ratings_v1',
   PREFERRED_AUDIO: '@aniflow/preferred_audio_v1',
   PREFERRED_RU_STUDIO: '@aniflow/preferred_ru_studio_v1',
@@ -572,4 +575,46 @@ export async function saveCatalogCache(
   } catch {
     // Non-fatal storage error
   }
+}
+
+export async function loadSavedTracks(): Promise<SavedTrack[]> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.SAVED_TRACKS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SavedTrack[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveSavedTracks(tracks: SavedTrack[]): Promise<void> {
+  await AsyncStorage.setItem(KEYS.SAVED_TRACKS, JSON.stringify(tracks));
+}
+
+export async function toggleSavedTrack(track: SavedTrack): Promise<SavedTrack[]> {
+  const list = await loadSavedTracks();
+  const exists = list.some((t) => t.id === track.id);
+  const next = exists ? list.filter((t) => t.id !== track.id) : [track, ...list];
+  await saveSavedTracks(next);
+  return next;
+}
+
+export async function loadSeenThemeIds(): Promise<string[]> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.SEEN_THEME_IDS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function markThemeIdSeen(themeId: string): Promise<string[]> {
+  const list = await loadSeenThemeIds();
+  if (list.includes(themeId)) return list;
+  const next = [themeId, ...list].slice(0, 400);
+  await AsyncStorage.setItem(KEYS.SEEN_THEME_IDS, JSON.stringify(next));
+  return next;
 }

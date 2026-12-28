@@ -1,5 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  openSpotifyTrack,
+  openYandexMusicTrack,
+} from '../api/themeSongsClient';
+import {
   FlatList,
   Image,
   ScrollView,
@@ -11,13 +15,16 @@ import {
 import { resolveAnimePoster } from '../api/catalog';
 import { COLORS, formatTime, getRatingColor } from '../theme/colors';
 import { dedupeWatchHistoryByFranchise } from '../utils/franchiseSeasons';
-import { AnimeItem, CoverQualityMode, WatchProgress } from '../types/anime';
+import { AnimeItem, CoverQualityMode, SavedTrack, WatchProgress } from '../types/anime';
 
 interface LibraryScreenProps {
   favorites: AnimeItem[];
   watchedIds: Set<string>;
   watchHistory: Record<string, WatchProgress>;
   userRatings: Record<string, number>;
+  savedTracks?: SavedTrack[];
+  onToggleSavedTrack?: (track: SavedTrack) => void;
+  onOpenTrackAnime?: (malId: string) => void;
   coverQualityMode: CoverQualityMode;
   customCovers: Record<string, string>;
   onSelectAnime: (anime: AnimeItem) => void;
@@ -53,6 +60,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   watchedIds,
   watchHistory,
   userRatings,
+  savedTracks = [],
+  onToggleSavedTrack,
+  onOpenTrackAnime,
   coverQualityMode,
   customCovers,
   onSelectAnime,
@@ -63,7 +73,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   onToggleWatched,
   onRateAnime,
 }) => {
-  const [tab, setTab] = useState<'history' | 'favorites' | 'watched'>('history');
+  const [tab, setTab] = useState<'history' | 'favorites' | 'watched' | 'music'>('history');
   const [ratingFilter, setRatingFilter] = useState<'all' | 'unrated' | number>('all');
   const [editingRatingMalId, setEditingRatingMalId] = useState<string | null>(null);
 
@@ -289,9 +299,105 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             Просмотрено <Text style={styles.switchCount}>{watchedHistory.length}</Text>
           </Text>
         </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.switchTab, tab === 'music' && styles.switchTabActive]}
+          onPress={() => setTab('music')}
+        >
+          <Text style={[styles.switchText, tab === 'music' && styles.switchTextActive]}>
+            Музыка <Text style={styles.switchCount}>{savedTracks.length}</Text>
+          </Text>
+        </TouchableOpacity>
       </View>
 
-      {tab === 'history' ? (
+      {tab === 'music' ? (
+        <FlatList
+          data={savedTracks}
+          keyExtractor={(item) => item.id}
+          contentContainerStyle={styles.listContent}
+          renderItem={({ item }) => {
+            const thumb = item.coverUrl || customCovers[item.animeMalId] || '';
+            const spotifyLink =
+              item.spotifyUrl ||
+              `https://open.spotify.com/search/${encodeURIComponent(
+                `${item.artist} ${item.title}`.trim()
+              )}`;
+            return (
+              <View style={styles.trackRowCard}>
+                {thumb ? (
+                  <Image source={{ uri: thumb }} style={styles.trackThumb} />
+                ) : (
+                  <View style={[styles.trackThumb, styles.trackThumbPlaceholder]}>
+                    <Text style={styles.trackThumbNote}>♪</Text>
+                  </View>
+                )}
+                <View style={styles.trackBody}>
+                  <View style={styles.trackTitleRow}>
+                    <View style={styles.trackTypeBadge}>
+                      <Text style={styles.trackTypeText}>
+                        {item.type.toUpperCase()}
+                      </Text>
+                    </View>
+                    <Text numberOfLines={1} style={styles.trackTitle}>
+                      {item.title}
+                    </Text>
+                  </View>
+                  {item.artist ? (
+                    <Text numberOfLines={1} style={styles.trackArtist}>
+                      {item.artist}
+                    </Text>
+                  ) : null}
+                  <TouchableOpacity
+                    onPress={() => onOpenTrackAnime?.(item.animeMalId)}
+                    hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
+                  >
+                    <Text numberOfLines={1} style={styles.trackSource}>
+                      из «{item.animeTitle}» • Серия {item.episode}
+                    </Text>
+                  </TouchableOpacity>
+                  <View style={styles.trackActionsRow}>
+                    {item.yandexUrl === null ? (
+                      <View style={styles.trackMiniBtnDisabled}>
+                        <Text style={styles.trackMiniBtnDisabledText}>Нет в ЯМ</Text>
+                      </View>
+                    ) : (
+                      <TouchableOpacity
+                        style={styles.trackMiniBtn}
+                        onPress={() => {
+                          openYandexMusicTrack(item.yandexUrl, item.artist, item.title);
+                        }}
+                      >
+                        <Text style={styles.trackMiniBtnText}>Яндекс Музыка</Text>
+                      </TouchableOpacity>
+                    )}
+                    <TouchableOpacity
+                      style={[styles.trackMiniBtn, styles.trackSpotifyBtn]}
+                      onPress={() => {
+                        openSpotifyTrack(item.spotifyUrl, item.artist, item.title);
+                      }}
+                    >
+                      <Text style={styles.trackMiniBtnText}>Spotify</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+                <TouchableOpacity
+                  style={styles.deleteBtn}
+                  onPress={() => onToggleSavedTrack?.(item)}
+                >
+                  <Text style={styles.deleteBtnText}>✕</Text>
+                </TouchableOpacity>
+              </View>
+            );
+          }}
+          ListEmptyComponent={
+            <View style={styles.emptyBox}>
+              <Text style={styles.emptyTitle}>Закладки музыки пока пусты</Text>
+              <Text style={styles.emptySub}>
+                Во время опенинга или эндинга в плеере нажмите на карточку «Сейчас играет» и сохраните понравившийся трек сюда.
+              </Text>
+            </View>
+          }
+        />
+      ) : tab === 'history' ? (
         <FlatList
           data={activeHistory}
           keyExtractor={(item) => item.malId}
@@ -691,5 +797,106 @@ const styles = StyleSheet.create({
     fontSize: 13,
     textAlign: 'center',
     lineHeight: 19,
+  },
+  trackRowCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    marginBottom: 10,
+  },
+  trackThumb: {
+    width: 56,
+    height: 56,
+    borderRadius: 8,
+    backgroundColor: COLORS.bg,
+  },
+  trackThumbPlaceholder: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  trackThumbNote: {
+    color: COLORS.accent,
+    fontSize: 22,
+    fontWeight: '700',
+  },
+  trackBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 3,
+  },
+  trackTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  trackTypeBadge: {
+    backgroundColor: 'rgba(139, 92, 246, 0.2)',
+    borderWidth: 1,
+    borderColor: 'rgba(139, 92, 246, 0.55)',
+    borderRadius: 4,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+  },
+  trackTypeText: {
+    color: '#DDD6FE',
+    fontSize: 9.5,
+    fontWeight: '800',
+  },
+  trackTitle: {
+    flex: 1,
+    color: COLORS.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  trackArtist: {
+    color: COLORS.textSecondary,
+    fontSize: 12.5,
+  },
+  trackSource: {
+    color: '#C4B5FD',
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  trackActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 4,
+  },
+  trackMiniBtn: {
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  trackSpotifyBtn: {
+    borderColor: 'rgba(34, 197, 94, 0.45)',
+  },
+  trackMiniBtnText: {
+    color: COLORS.textPrimary,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  trackMiniBtnDisabled: {
+    backgroundColor: 'rgba(239, 68, 68, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.35)',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  trackMiniBtnDisabledText: {
+    color: '#FCA5A5',
+    fontSize: 11,
+    fontWeight: '600',
   },
 });

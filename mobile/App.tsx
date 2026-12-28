@@ -34,6 +34,7 @@ import {
   loadCustomCovers,
   loadCustomEpisodeLinks,
   loadFavorites,
+  loadSavedTracks,
   loadServerConfig,
   loadUserRatings,
   loadWatchedIds,
@@ -48,6 +49,7 @@ import {
   saveUserRating,
   saveWatchedIds,
   saveWatchProgressEntry,
+  toggleSavedTrack,
 } from './src/storage/appStorage';
 import { COLORS } from './src/theme/colors';
 import {
@@ -55,6 +57,7 @@ import {
   CoverQualityMode,
   EpisodeSource,
   FranchiseNode,
+  SavedTrack,
   ServerConfig,
   WatchProgress,
 } from './src/types/anime';
@@ -124,6 +127,7 @@ export default function App() {
 
   const [favorites, setFavorites] = useState<AnimeItem[]>([]);
   const [watchedIds, setWatchedIds] = useState<string[]>([]);
+  const [savedTracks, setSavedTracks] = useState<SavedTrack[]>([]);
   const [userRatings, setUserRatings] = useState<Record<string, number>>({});
   const [notifOpen, setNotifOpen] = useState<boolean>(false);
   const [newEpNotifs, setNewEpNotifs] = useState<
@@ -135,7 +139,7 @@ export default function App() {
       newCount: number;
     }>
   >([]);
-  const notifCheckedRef = useRef<string>('');
+  const notifLastCheckedAtRef = useRef<number>(0);
   const [watchHistory, setWatchHistory] = useState<Record<string, WatchProgress>>({});
   const [customLinks, setCustomLinks] = useState<Record<string, EpisodeSource>>({});
 
@@ -187,7 +191,7 @@ export default function App() {
 
   useEffect(() => {
     async function bootstrap() {
-      const [cfg, favs, hist, links, coverMode, savedCovers, watched, ratings] =
+      const [cfg, favs, hist, links, coverMode, savedCovers, watched, ratings, tracks] =
         await Promise.all([
           loadServerConfig(),
           loadFavorites(),
@@ -197,6 +201,7 @@ export default function App() {
           loadCustomCovers(),
           loadWatchedIds(),
           loadUserRatings(),
+          loadSavedTracks(),
         ]);
       setServerConfig(cfg);
       setNativeAnime4kMode(cfg.upscaleMode || 'eco');
@@ -207,6 +212,7 @@ export default function App() {
       setCustomCovers(savedCovers);
       setWatchedIds(watched);
       setUserRatings(ratings);
+      setSavedTracks(tracks);
       if (cfg.serverUrl) {
         refreshServerHealth(cfg);
       }
@@ -235,30 +241,54 @@ export default function App() {
     return new Set(watchedIds);
   }, [watchedIds]);
 
-  // Silently check tracked ongoing titles (favorites + watchHistory) for newly aired episodes
+  // Lazy-check tracked ongoing titles ONLY when user opens the bell modal (10 min cooldown, batches of 2)
+  // so startup and playback never spam Shikimori/AniList or clog Android's OkHttp connection pool.
   useEffect(() => {
+    if (!notifOpen) return;
+    if (Date.now() - notifLastCheckedAtRef.current < 10 * 60 * 1000) return;
+
     const candidateIds: string[] = [];
     const seen = new Set<string>();
     const knownById = new Map<string, AnimeItem>();
     for (const f of favorites) {
       if (!f?.malId || seen.has(f.malId) || watchedIdSet.has(f.malId)) continue;
-      if (f.status === 'ongoing' || !f.status) {
+      if (f.status === 'ongoing') {
         seen.add(f.malId);
         candidateIds.push(f.malId);
         knownById.set(f.malId, f);
       }
     }
-    for (const h of Object.values(watchHistory)) {
-      if (!h?.malId || seen.has(h.malId) || watchedIdSet.has(h.malId)) continue;
+    const recentHistory = Object.values(watchHistory)
+      .filter((h) => h?.malId && !seen.has(h.malId) && !watchedIdSet.has(h.malId))
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    for (const h of recentHistory) {
+      if (candidateIds.length >= 6) break;
       seen.add(h.malId);
       candidateIds.push(h.malId);
     }
-    const sig = candidateIds.slice(0, 12).join(',');
-    if (!sig || notifCheckedRef.current === sig) return;
-    notifCheckedRef.current = sig;
+
+    const slice = candidateIds.slice(0, 6);
+    if (slice.length === 0) return;
+    notifLastCheckedAtRef.current = Date.now();
 
     let cancelled = false;
     (async () => {
+      const fetched: Array<AnimeItem | null> = [];
+      for (let i = 0; i < slice.length; i += 2) {
+        if (cancelled) return;
+        const batch = slice.slice(i, i + 2);
+        const batchRes = await Promise.all(
+          batch.map(async (id) => {
+            try {
+              return await fetchAnimeByMalId(id);
+            } catch {
+              return knownById.get(id) || null;
+            }
+          })
+        );
+        fetched.push(...batchRes);
+      }
+      if (cancelled) return;
       const results: Array<{
         malId: string;
         anime: AnimeItem;
@@ -266,17 +296,6 @@ export default function App() {
         airedEp: number;
         newCount: number;
       }> = [];
-      const slice = candidateIds.slice(0, 12);
-      const fetched = await Promise.all(
-        slice.map(async (id) => {
-          try {
-            return await fetchAnimeByMalId(id);
-          } catch {
-            return knownById.get(id) || null;
-          }
-        })
-      );
-      if (cancelled) return;
       for (const a of fetched) {
         if (!a || a.status !== 'ongoing') continue;
         const aired = Math.max(0, a.episodesAired || 0);
@@ -303,7 +322,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [favorites, watchHistory, watchedIdSet, favoriteIds]);
+  }, [notifOpen, favorites, watchHistory, watchedIdSet, favoriteIds]);
 
   const handleChangeCoverQualityMode = useCallback(async (mode: CoverQualityMode) => {
     setCoverQualityMode(mode);
@@ -317,6 +336,11 @@ export default function App() {
     },
     []
   );
+
+  const handleToggleSavedTrack = useCallback(async (track: SavedTrack) => {
+    const next = await toggleSavedTrack(track);
+    setSavedTracks(next);
+  }, []);
 
   const handleToggleFavorite = useCallback(
     async (anime: AnimeItem) => {
@@ -397,10 +421,27 @@ export default function App() {
       franchiseInfo: FranchiseSeasonInfo,
       fallbackNode?: FranchiseNode
     ) => {
-      const full = await fetchAnimeByMalId(nextSeasonMalId);
+      let resolvedId = nextSeasonMalId;
+      if (resolvedId.startsWith('yani:')) {
+        try {
+          const r = await fetch(
+            `https://api.yani.tv/anime/${encodeURIComponent(resolvedId.slice('yani:'.length))}`,
+            { headers: { Accept: 'application/json', 'X-Application': 'aniflow' } }
+          );
+          if (r.ok) {
+            const j = await r.json();
+            if (j?.response?.remote_ids?.myanimelist_id) {
+              resolvedId = String(j.response.remote_ids.myanimelist_id);
+            }
+          }
+        } catch {}
+      }
+      const full = resolvedId.startsWith('yani:')
+        ? null
+        : await fetchAnimeByMalId(resolvedId);
       const nextAnime: AnimeItem = full || {
-        id: nextSeasonMalId,
-        malId: nextSeasonMalId,
+        id: resolvedId,
+        malId: resolvedId,
         titleRu: fallbackNode?.titleRu || franchiseInfo.franchiseTitle || `Anime #${nextSeasonMalId}`,
         titleEn: '',
         titleJp: '',
@@ -577,25 +618,107 @@ export default function App() {
   const handleSelectRelatedAnime = useCallback(
     async (malId: string, fallback?: Partial<AnimeItem>) => {
       const reqId = ++relatedAnimeReqRef.current;
-      const full = await fetchAnimeByMalId(malId);
+      let resolvedMalId = malId;
+      let yaniFallback: Partial<AnimeItem> | null = null;
+      if (resolvedMalId.startsWith('yani:')) {
+        const yId = resolvedMalId.slice('yani:'.length);
+        try {
+          const r = await fetch(`https://api.yani.tv/anime/${encodeURIComponent(yId)}`, {
+            headers: { Accept: 'application/json', 'X-Application': 'aniflow' },
+          });
+          if (r.ok) {
+            const j = await r.json();
+            const d = j?.response;
+            if (d) {
+              const realMal = d?.remote_ids?.myanimelist_id || d?.remote_ids?.shikimori_id;
+              if (realMal) resolvedMalId = String(realMal);
+              const posterRaw =
+                d?.poster?.fullsize ||
+                d?.poster?.huge ||
+                d?.poster?.big ||
+                d?.poster?.medium ||
+                '';
+              const posterUrl = posterRaw.startsWith('//')
+                ? `https:${posterRaw}`
+                : posterRaw;
+              const scoreRaw = Number(
+                d?.rating?.shikimori_rating ||
+                  d?.rating?.myanimelist_rating ||
+                  d?.rating?.average ||
+                  0
+              );
+              const totalEp = Number(d?.episodes?.count || 0);
+              const airedEp = Number(d?.episodes?.aired || totalEp || 1);
+              yaniFallback = {
+                titleRu: d?.title || fallback?.titleRu || '',
+                descriptionRu: d?.description ? String(d.description).trim() : '',
+                posterUrl: posterUrl || fallback?.posterUrl || '',
+                posterShikimoriHd: posterUrl || fallback?.posterShikimoriHd,
+                posterCompact: posterUrl || fallback?.posterCompact,
+                year: d?.year ? Number(d.year) : fallback?.year ?? null,
+                kind: String(d?.type?.alias || fallback?.kind || 'tv').toLowerCase(),
+                status:
+                  String(d?.anime_status?.alias || '').toLowerCase() === 'ongoing'
+                    ? 'ongoing'
+                    : 'released',
+                episodesTotal: totalEp || fallback?.episodesTotal || 12,
+                episodesAired: airedEp || fallback?.episodesAired || totalEp || 12,
+                genres: Array.isArray(d?.genres)
+                  ? d.genres.map((g: any) => g?.title).filter(Boolean)
+                  : fallback?.genres || [],
+                score: scoreRaw > 0 ? Number(scoreRaw.toFixed(1)) : fallback?.score || 0,
+              };
+            }
+          }
+        } catch {
+          // Keep fallback below if lookup fails
+        }
+        if (reqId !== relatedAnimeReqRef.current) return;
+      }
+      const full = resolvedMalId.startsWith('yani:')
+        ? null
+        : await fetchAnimeByMalId(resolvedMalId);
       if (reqId !== relatedAnimeReqRef.current) return;
-      const nextAnime: AnimeItem = full || {
-        id: malId,
-        malId,
-        titleRu: fallback?.titleRu || `Anime #${malId}`,
-        titleEn: fallback?.titleEn || '',
-        titleJp: fallback?.titleJp || '',
-        titleRomaji: fallback?.titleRomaji || '',
-        posterUrl: fallback?.posterUrl || '',
-        score: fallback?.score || 0,
-        year: fallback?.year ?? null,
-        kind: fallback?.kind || 'tv',
-        status: fallback?.status || 'released',
-        episodesTotal: fallback?.episodesTotal || 12,
-        episodesAired: fallback?.episodesAired || fallback?.episodesTotal || 12,
-        descriptionRu: fallback?.descriptionRu || '',
-        genres: fallback?.genres || [],
-      };
+      const mergedFallback = { ...(fallback || {}), ...(yaniFallback || {}) };
+      const hasCyr = (s?: string) => Boolean(s && /[а-яё]/i.test(s));
+      const nextAnime: AnimeItem = full
+        ? {
+            ...full,
+            titleRu:
+              hasCyr(mergedFallback.titleRu) && !hasCyr(full.titleRu)
+                ? (mergedFallback.titleRu as string)
+                : full.titleRu,
+            descriptionRu:
+              hasCyr(mergedFallback.descriptionRu) && !hasCyr(full.descriptionRu)
+                ? (mergedFallback.descriptionRu as string)
+                : full.descriptionRu,
+            genres:
+              Array.isArray(mergedFallback.genres) &&
+              mergedFallback.genres.some((g) => hasCyr(g)) &&
+              !full.genres.some((g) => hasCyr(g))
+                ? mergedFallback.genres
+                : full.genres,
+          }
+        : {
+            id: resolvedMalId,
+            malId: resolvedMalId,
+            titleRu: mergedFallback.titleRu || `Anime #${resolvedMalId}`,
+            titleEn: mergedFallback.titleEn || '',
+            titleJp: mergedFallback.titleJp || '',
+            titleRomaji: mergedFallback.titleRomaji || '',
+            posterUrl: mergedFallback.posterUrl || '',
+            posterShikimoriHd: mergedFallback.posterShikimoriHd,
+            posterCompact: mergedFallback.posterCompact,
+            score: mergedFallback.score || 0,
+            year: mergedFallback.year ?? null,
+            kind: mergedFallback.kind || 'tv',
+            status: mergedFallback.status || 'released',
+            episodesTotal: mergedFallback.episodesTotal || 12,
+            episodesAired:
+              mergedFallback.episodesAired || mergedFallback.episodesTotal || 12,
+            descriptionRu: mergedFallback.descriptionRu || '',
+            genres: mergedFallback.genres || [],
+          };
       setSelectedAnime(nextAnime);
       setDetailVisible(true);
     },
@@ -776,6 +899,11 @@ export default function App() {
             watchedIds={watchedIdSet}
             watchHistory={watchHistory}
             userRatings={userRatings}
+            savedTracks={savedTracks}
+            onToggleSavedTrack={handleToggleSavedTrack}
+            onOpenTrackAnime={(malId) => {
+              handleSelectRelatedAnime(malId);
+            }}
             coverQualityMode={coverQualityMode}
             customCovers={customCovers}
             onSelectAnime={handleOpenAnimeDetail}
@@ -876,6 +1004,8 @@ export default function App() {
         onClose={() => setPlayerVisible(false)}
         onChangeEpisode={handleChangeEpisodeInsidePlayer}
         onAdvanceToNextSeason={handleAdvanceToNextSeason}
+        savedTracks={savedTracks}
+        onToggleSavedTrack={handleToggleSavedTrack}
         onSaveProgress={handleSaveProgress}
         onSaveCustomSource={handleSaveCustomSource}
       />

@@ -1979,10 +1979,12 @@ async function fetchAnilibriaEpisodeOptionNode({ episode, titleRu, titleEn, titl
         }
       }
       if (!detail) continue;
-      const ep = (Array.isArray(detail?.episodes) ? detail.episodes : []).find(
+      const episodes = Array.isArray(detail?.episodes) ? detail.episodes : [];
+      const ep = episodes.find(
         (e) => Number(e?.ordinal) === episode
       );
       if (!ep) continue;
+      const alEpCount = episodes.length;
       const directVariants = [];
       if (ep.hls_1080) {
         directVariants.push({ quality: '1080p', height: 1080, url: ep.hls_1080, type: 'hls' });
@@ -2007,6 +2009,7 @@ async function fetchAnilibriaEpisodeOptionNode({ episode, titleRu, titleEn, titl
             maxHeight: Math.max(...directVariants.map((v) => v.height || 0)),
             isDub: false,
             priorityScore: cls.priorityScore,
+            ...(alEpCount > 0 ? { episodeCount: alEpCount } : {}),
           },
         ];
       }
@@ -2108,6 +2111,21 @@ function buildCvhEpisodeOptionsNode(malId, episode, items, classifyCtx) {
   if (!epMatches.length) return [];
   const season1 = epMatches.filter((it) => Number(it.season || 1) === 1);
   const chosen = season1.length > 0 ? season1 : epMatches;
+  const targetSeason = Number(chosen[0]?.season || 1);
+  const epSetsByStudio = new Map();
+  for (const it of items) {
+    if (!it || !it.vkId || /субтитр/i.test(String(it.voiceType || ''))) continue;
+    if (Number(it.season || 1) !== targetSeason) continue;
+    const epNum = Number(it.episode) || (it.episode == null ? 1 : 0);
+    if (epNum <= 0) continue;
+    const vt = String(it.voiceType || '').trim();
+    const rawStudio =
+      String(it.voiceStudio || '').trim() ||
+      (vt && !/неизвест/i.test(vt) ? `Озвучка (${vt})` : 'Озвучка CVH');
+    const sk = rawStudio.toLowerCase();
+    if (!epSetsByStudio.has(sk)) epSetsByStudio.set(sk, new Set());
+    epSetsByStudio.get(sk).add(epNum);
+  }
 
   return chosen.map((it) => {
     const vt = String(it.voiceType || '').trim();
@@ -2118,6 +2136,7 @@ function buildCvhEpisodeOptionsNode(malId, episode, items, classifyCtx) {
       ...classifyCtx,
       cvhVoiceType: vt,
     });
+    const cnt = epSetsByStudio.get(rawStudio.toLowerCase())?.size || 0;
     return {
       id: `cvh-${malId}-${it.vkId}`,
       studio: cls.studio,
@@ -2127,6 +2146,7 @@ function buildCvhEpisodeOptionsNode(malId, episode, items, classifyCtx) {
       isDub: cls.isDub,
       priorityScore: cls.priorityScore,
       maxHeight: 1080,
+      ...(cnt > 0 ? { episodeCount: cnt } : {}),
       _cvhVoiceTypeKnown: cls.cvhVoiceTypeKnown,
     };
   });
@@ -2519,6 +2539,19 @@ async function handleRuVoiceList(res, parsedUrl) {
       if (!vRes.ok) return { items: [], hasFullDub };
       const vJson = await vRes.json();
       const videos = Array.isArray(vJson?.response) ? vJson.response : [];
+      const epSetsByDub = new Map();
+      for (const v of videos) {
+        if (!v) continue;
+        const playerName = String(v.data?.player || '');
+        const rawDub = String(v.data?.dubbing || '').trim();
+        if (!/kodik/i.test(playerName)) continue;
+        if (!rawDub || /субтитр|\bsub\b|\bsubs\b/i.test(rawDub)) continue;
+        const num = String(v.number || '').trim();
+        if (!num) continue;
+        const dk = rawDub.toLowerCase();
+        if (!epSetsByDub.has(dk)) epSetsByDub.set(dk, new Set());
+        epSetsByDub.get(dk).add(num);
+      }
       const out = [];
       for (const v of videos) {
         if (!v || String(v.number) !== String(episode)) continue;
@@ -2527,11 +2560,13 @@ async function handleRuVoiceList(res, parsedUrl) {
         if (!/kodik/i.test(playerName)) continue;
         if (!rawDub || /субтитр|\bsub\b|\bsubs\b/i.test(rawDub)) continue;
         if (typeof v.iframe_url !== 'string' || !v.iframe_url) continue;
+        const cnt = epSetsByDub.get(rawDub.toLowerCase())?.size || 0;
         out.push({
           id: `kodik-${v.video_id || rawDub.toLowerCase().replace(/\s+/g, '-')}`,
           rawDubbing: rawDub,
           player: playerName,
           embedUrl: v.iframe_url.startsWith('//') ? `https:${v.iframe_url}` : v.iframe_url,
+          ...(cnt > 0 ? { episodeCount: cnt } : {}),
         });
       }
       return { items: out, hasFullDub };
@@ -2562,6 +2597,7 @@ async function handleRuVoiceList(res, parsedUrl) {
       embedUrl: item.embedUrl,
       isDub: cls.isDub,
       priorityScore: cls.priorityScore,
+      ...(item.episodeCount ? { episodeCount: item.episodeCount } : {}),
     };
   });
 
@@ -2658,6 +2694,9 @@ async function handleRuVoiceList(res, parsedUrl) {
       winner._cvhVoiceTypeKnown = true;
     }
 
+    const mergedEpCount = Math.max(winner.episodeCount || 0, loser.episodeCount || 0);
+    if (mergedEpCount > 0) winner.episodeCount = mergedEpCount;
+
     byStudio.set(k, winner);
   };
 
@@ -2669,6 +2708,10 @@ async function handleRuVoiceList(res, parsedUrl) {
       if (/subtitle|субтитр|\bsub\b|\bsubs\b/i.test(trName)) continue;
       const epLink = trData?.episodes?.[String(episode)]?.link;
       if (typeof epLink !== 'string' || !epLink) continue;
+      const aoTrEpCount =
+        trData?.episodes && typeof trData.episodes === 'object'
+          ? Object.keys(trData.episodes).length
+          : 0;
       const cleanName = trName.replace(/_TV$/i, '').trim();
       const cls = classifyAndScoreRuStudioNode(cleanName, classifyCtx);
       upsert({
@@ -2679,6 +2722,7 @@ async function handleRuVoiceList(res, parsedUrl) {
         embedUrl: epLink.startsWith('//') ? `https:${epLink}` : epLink,
         isDub: cls.isDub,
         priorityScore: cls.priorityScore,
+        ...(aoTrEpCount > 0 ? { episodeCount: aoTrEpCount } : {}),
       });
     }
   }
@@ -3373,11 +3417,187 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+const animeThemesCacheNode = new Map();
+const ymTrackCacheNode = new Map();
+
+function decodeHtmlEntitiesNode(raw) {
+  return String(raw || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .trim();
+}
+
+function parseMalEpRangesNode(raw) {
+  const m = String(raw || '').match(/eps?\s*([0-9,\s\-–]+)/i);
+  if (!m) return [];
+  const out = [];
+  for (const part of m[1].split(',')) {
+    const p = part.trim();
+    const rm = p.match(/^(\d+)\s*[-–]\s*(\d+)$/);
+    if (rm) {
+      const a = Number(rm[1]);
+      const b = Number(rm[2]);
+      if (a > 0 && b >= a) out.push([a, b]);
+      continue;
+    }
+    const single = Number(p);
+    if (Number.isInteger(single) && single > 0) out.push([single, single]);
+  }
+  return out;
+}
+
+async function handleAnimeThemes(res, parsedUrl) {
+  const malId = (parsedUrl.searchParams.get('malId') || '').trim();
+  if (!/^\d+$/.test(malId)) {
+    sendJson(res, 200, { items: [] });
+    return;
+  }
+  const cached = animeThemesCacheNode.get(malId);
+  if (cached && Date.now() - cached.ts < 24 * 60 * 60 * 1000) {
+    sendJson(res, 200, { items: cached.items });
+    return;
+  }
+  const r = await fetch(`https://myanimelist.net/anime/${encodeURIComponent(malId)}`, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!r.ok) {
+    sendJson(res, 200, { items: [] });
+    return;
+  }
+  const html = await r.text();
+  const parseBlock = (blockHtml, type) => {
+    const out = [];
+    const rowRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+    let m;
+    let idx = 0;
+    while ((m = rowRe.exec(blockHtml)) !== null) {
+      const row = m[1];
+      const titleM = row.match(/class="theme-song-title"[^>]*>([\s\S]*?)<\/span>/i);
+      if (!titleM) continue;
+      idx += 1;
+      let title = decodeHtmlEntitiesNode(titleM[1].replace(/<[^>]+>/g, ''));
+      title = title.replace(/^[""«»]+|[""«»]+$/g, '').trim();
+      if (!title) continue;
+      const artistM = row.match(/class="theme-song-artist"[^>]*>([\s\S]*?)<\/span>/i);
+      let artist = artistM
+        ? decodeHtmlEntitiesNode(artistM[1].replace(/<[^>]+>/g, '')).replace(/^by\s+/i, '').trim()
+        : '';
+      artist = artist.replace(/\s*\(eps?[^)]*\)\s*$/i, '').trim();
+      const epM = row.match(/class="theme-song-episode"[^>]*>([\s\S]*?)<\/span>/i);
+      const epRanges = epM ? parseMalEpRangesNode(epM[1].replace(/<[^>]+>/g, '')) : [];
+      const spotifyM = row.match(/value="(https:\/\/open\.spotify\.com\/track\/[^"]+)"/i);
+      out.push({
+        id: `${malId}:${type}:${idx}:${title.toLowerCase().replace(/[^a-z0-9а-я]+/gi, '-')}`,
+        type,
+        index: idx,
+        title,
+        artist,
+        epRanges,
+        ...(spotifyM ? { spotifyUrl: spotifyM[1] } : {}),
+      });
+    }
+    return out;
+  };
+  const opStart = html.indexOf('class="theme-songs js-theme-songs opnening"');
+  const edStart = html.indexOf('class="theme-songs js-theme-songs ending"');
+  const opBlock =
+    opStart >= 0
+      ? html.slice(opStart, edStart > opStart ? edStart : opStart + 25000)
+      : '';
+  const edBlock = edStart >= 0 ? html.slice(edStart, edStart + 25000) : '';
+  const items = [
+    ...(opBlock ? parseBlock(opBlock, 'op') : []),
+    ...(edBlock ? parseBlock(edBlock, 'ed') : []),
+  ];
+  animeThemesCacheNode.set(malId, { ts: Date.now(), items });
+  sendJson(res, 200, { items });
+}
+
+function normMusicMatchNode(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/[^a-z0-9а-яё]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function handleYandexMusicCheck(res, parsedUrl) {
+  const title = (parsedUrl.searchParams.get('title') || '').replace(/\([^)]*\)/g, '').trim();
+  const artist = (parsedUrl.searchParams.get('artist') || '').trim();
+  if (!title) {
+    sendJson(res, 200, { found: false, url: null });
+    return;
+  }
+  const key = `${artist.toLowerCase()}|${title.toLowerCase()}`;
+  const cached = ymTrackCacheNode.get(key);
+  if (cached && Date.now() - cached.ts < 12 * 60 * 60 * 1000) {
+    sendJson(res, 200, { found: cached.found, url: cached.url });
+    return;
+  }
+  const q = encodeURIComponent(`${artist} ${title}`.trim());
+  const r = await fetch(`https://api.music.yandex.net/search?text=${q}&type=track&page=0`, {
+    headers: { 'User-Agent': 'Yandex-Music-API', Accept: 'application/json' },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!r.ok) {
+    sendJson(res, 200, { found: false, url: null });
+    return;
+  }
+  const j = await r.json();
+  const hits = Array.isArray(j?.result?.tracks?.results) ? j.result.tracks.results : [];
+  const nt = normMusicMatchNode(title);
+  const na = normMusicMatchNode(artist);
+  const match = hits.find((h) => {
+    const ht = normMusicMatchNode(h?.title || '');
+    if (!ht || !nt || !(ht.includes(nt) || nt.includes(ht))) return false;
+    if (!na) return true;
+    const artists = Array.isArray(h?.artists) ? h.artists.map((a) => normMusicMatchNode(a?.name || '')) : [];
+    return artists.some((ha) => ha && (ha.includes(na) || na.includes(ha)));
+  });
+  const albumId = match?.albums?.[0]?.id;
+  const trackId = match?.id;
+  const payload =
+    match && trackId
+      ? {
+          found: true,
+          url: albumId
+            ? `https://music.yandex.ru/album/${albumId}/track/${trackId}`
+            : `https://music.yandex.ru/search?text=${q}`,
+        }
+      : { found: false, url: null };
+  ymTrackCacheNode.set(key, { ts: Date.now(), ...payload });
+  sendJson(res, 200, payload);
+}
+
   if (pathname === '/api/skip-times') {
     try {
       await handleSkipTimes(res, parsedUrl);
     } catch {
       if (!res.headersSent) sendJson(res, 200, { intervals: [] });
+    }
+    return;
+  }
+
+  if (pathname === '/api/anime-themes') {
+    try {
+      await handleAnimeThemes(res, parsedUrl);
+    } catch {
+      if (!res.headersSent) sendJson(res, 200, { items: [] });
+    }
+    return;
+  }
+
+  if (pathname === '/api/music/yandex-check') {
+    try {
+      await handleYandexMusicCheck(res, parsedUrl);
+    } catch {
+      if (!res.headersSent) sendJson(res, 200, { found: false, url: null });
     }
     return;
   }
