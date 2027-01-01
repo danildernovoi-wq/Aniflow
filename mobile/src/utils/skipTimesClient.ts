@@ -1,4 +1,9 @@
 import { Platform } from 'react-native';
+import {
+  getSharedYaniId,
+  getSharedYaniVideos,
+  setSharedYaniId,
+} from './ruVoiceResolver';
 
 export type SkipIntervalType = 'recap' | 'op' | 'ed';
 
@@ -97,12 +102,16 @@ function pickBestYaniPair(
   };
 }
 
-async function fetchJsonWithTimeout(url: string, timeoutMs = 5000): Promise<any | null> {
+async function fetchJsonWithTimeout(
+  url: string,
+  timeoutMs = 4500,
+  extraHeaders?: Record<string, string>
+): Promise<any | null> {
   const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
   try {
     const res = await fetch(url, {
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', ...(extraHeaders || {}) },
       ...(ac ? { signal: ac.signal } : {}),
     });
     if (!res.ok) return null;
@@ -130,42 +139,52 @@ async function fetchYaniSkipIntervals(params: {
   const numericMalId = Number(params.malId);
   if (!Number.isFinite(numericMalId) || numericMalId <= 0) return empty;
 
-  let yaniId = yaniSkipIdCache.get(params.malId) || '';
-  if (!yaniId) {
-    const queries = [params.titleEn, params.titleRu, params.titleRomaji]
-      .map((q) => String(q || '').trim())
-      .filter((q, idx, arr) => Boolean(q) && arr.indexOf(q) === idx);
+  // Instant zero-network path when ruVoiceResolver already fetched YummyAnime videos!
+  const sharedVideos = getSharedYaniVideos(params.malId);
+  let videos: any[] = sharedVideos || [];
 
-    for (const q of queries) {
-      const sJson = await fetchJsonWithTimeout(
-        `https://api.yani.tv/search?q=${encodeURIComponent(q)}`,
-        5000
-      );
-      const list = Array.isArray(sJson?.response) ? sJson.response : [];
-      const exact = list.find(
-        (it: any) => Number(it?.remote_ids?.myanimelist_id) === numericMalId
-      );
-      if (exact?.anime_id) {
-        yaniId = String(exact.anime_id);
-        yaniSkipIdCache.set(params.malId, yaniId);
-        break;
+  if (!videos.length) {
+    let yaniId =
+      getSharedYaniId(params.malId) || yaniSkipIdCache.get(params.malId) || '';
+    if (!yaniId) {
+      const queries = [params.titleRu, params.titleEn, params.titleRomaji]
+        .map((q) => String(q || '').trim())
+        .filter((q, idx, arr) => Boolean(q) && arr.indexOf(q) === idx)
+        .slice(0, 2);
+
+      for (const q of queries) {
+        const sJson = await fetchJsonWithTimeout(
+          `https://api.yani.tv/search?q=${encodeURIComponent(q)}`,
+          3500,
+          { 'X-Application': 'aniflow' }
+        );
+        const list = Array.isArray(sJson?.response) ? sJson.response : [];
+        const exact = list.find(
+          (it: any) => Number(it?.remote_ids?.myanimelist_id) === numericMalId
+        );
+        if (exact?.anime_id) {
+          yaniId = String(exact.anime_id);
+          yaniSkipIdCache.set(params.malId, yaniId);
+          setSharedYaniId(params.malId, yaniId);
+          break;
+        }
       }
     }
-  }
-  if (!yaniId) return empty;
+    if (!yaniId) return empty;
 
-  let videos: any[] = [];
-  const cachedVids = yaniVideosCache.get(yaniId);
-  if (cachedVids && Date.now() - cachedVids.ts < CACHE_TTL_MS) {
-    videos = cachedVids.videos;
-  } else {
-    const vJson = await fetchJsonWithTimeout(
-      `https://api.yani.tv/anime/${encodeURIComponent(yaniId)}/videos`,
-      6000
-    );
-    if (Array.isArray(vJson?.response)) {
-      videos = vJson.response;
-      yaniVideosCache.set(yaniId, { ts: Date.now(), videos });
+    const cachedVids = yaniVideosCache.get(yaniId);
+    if (cachedVids && Date.now() - cachedVids.ts < CACHE_TTL_MS) {
+      videos = cachedVids.videos;
+    } else {
+      const vJson = await fetchJsonWithTimeout(
+        `https://api.yani.tv/anime/${encodeURIComponent(yaniId)}/videos`,
+        4500,
+        { 'X-Application': 'aniflow' }
+      );
+      if (Array.isArray(vJson?.response)) {
+        videos = vJson.response;
+        yaniVideosCache.set(yaniId, { ts: Date.now(), videos });
+      }
     }
   }
   if (!videos.length) return empty;
@@ -207,7 +226,15 @@ async function fetchYaniSkipIntervals(params: {
   }
 
   const bestOp = pickBestYaniPair(opPairs, 'op');
-  const bestEd = pickBestYaniPair(edPairs, 'ed');
+  let cleanEdPairs = edPairs;
+  if (edPairs.length >= 2) {
+    const maxEdEnd = Math.max(...edPairs.map((p) => p.time + p.length));
+    if (maxEdEnd >= 1300) {
+      const filtered = edPairs.filter((p) => p.time + p.length >= maxEdEnd - 60);
+      if (filtered.length > 0) cleanEdPairs = filtered;
+    }
+  }
+  const bestEd = pickBestYaniPair(cleanEdPairs, 'ed');
 
   const op: SkipInterval | null = bestOp.pair
     ? {

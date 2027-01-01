@@ -419,7 +419,8 @@ export default function App() {
       nextSeasonMalId: string,
       nextSeasonNumber: number,
       franchiseInfo: FranchiseSeasonInfo,
-      fallbackNode?: FranchiseNode
+      fallbackNode?: FranchiseNode,
+      targetEpisode?: number
     ) => {
       let resolvedId = nextSeasonMalId;
       if (resolvedId.startsWith('yani:')) {
@@ -463,7 +464,9 @@ export default function App() {
           : nextAnime.episodesAired || nextAnime.episodesTotal || 12
       );
       let startEp = 1;
-      if (serverConfig.skipFillers) {
+      if (typeof targetEpisode === 'number' && targetEpisode >= 1) {
+        startEp = Math.min(total, Math.floor(targetEpisode));
+      } else if (serverConfig.skipFillers) {
         try {
           const meta = await fetchAnimeEpisodeMeta({
             malId: nextAnime.malId,

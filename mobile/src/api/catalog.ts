@@ -4,6 +4,7 @@ import {
   CoverOption,
   CoverQualityMode,
 } from '../types/anime';
+import { getSharedYaniId, setSharedYaniId } from '../utils/ruVoiceResolver';
 
 const SHIKIMORI_HOSTS = ['https://shikimori.io', 'https://shikimori.one'] as const;
 const YUMMY_API = 'https://api.yani.tv';
@@ -241,6 +242,7 @@ function mapShikimoriNode(item: any, baseHost: string = activeShikiHost): AnimeI
     status: item.status || 'released',
     episodesTotal,
     episodesAired,
+    durationMin: Number(item.duration) > 0 ? Number(item.duration) : null,
     descriptionRu: cleanBbCode(item.description),
     genres: Array.isArray(item.genres)
       ? item.genres.map((g: any) => g.russian || g.name).filter(Boolean)
@@ -288,6 +290,7 @@ async function fetchFromShikimori(
         status
         episodes
         episodesAired
+        duration
         airedOn {
           year
         }
@@ -643,6 +646,7 @@ export async function fetchAnimeByMalId(malId: string): Promise<AnimeItem | null
         status
         episodes
         episodesAired
+        duration
         airedOn { year }
         description
         genres { name russian }
@@ -652,10 +656,15 @@ export async function fetchAnimeByMalId(malId: string): Promise<AnimeItem | null
     }
   `;
 
-  const hosts =
-    activeShikiHost === SHIKIMORI_HOSTS[1]
-      ? [SHIKIMORI_HOSTS[1], SHIKIMORI_HOSTS[0]]
-      : [SHIKIMORI_HOSTS[0], SHIKIMORI_HOSTS[1]];
+  // When Shikimori is known unreachable/slow (RF fallback active), try only activeShikiHost with a tight 2s cap instead of stalling 9s across 2 hosts!
+  const shikiSlowOrBlocked =
+    activeCatalogSource === 'yummy' || activeCatalogSource === 'anilist';
+  const hosts = shikiSlowOrBlocked
+    ? [activeShikiHost]
+    : activeShikiHost === SHIKIMORI_HOSTS[1]
+    ? [SHIKIMORI_HOSTS[1], SHIKIMORI_HOSTS[0]]
+    : [SHIKIMORI_HOSTS[0], SHIKIMORI_HOSTS[1]];
+  const shikiTimeoutMs = shikiSlowOrBlocked ? 2000 : 3500;
 
   for (const host of hosts) {
     try {
@@ -666,7 +675,7 @@ export async function fetchAnimeByMalId(malId: string): Promise<AnimeItem | null
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ query, variables: { ids: malId } }),
         },
-        4500
+        shikiTimeoutMs
       );
       if (res.ok) {
         const json = await res.json();
@@ -674,7 +683,12 @@ export async function fetchAnimeByMalId(malId: string): Promise<AnimeItem | null
         if (item) {
           activeShikiHost = host;
           const mapped = mapShikimoriNode(item, host);
-          const ani = await fetchAniListCoversByMalIds([mapped.malId]);
+          const ani = await Promise.race([
+            fetchAniListCoversByMalIds([mapped.malId]),
+            new Promise<Record<string, AniListCoverEntry>>((resolve) =>
+              setTimeout(() => resolve({}), 2200)
+            ),
+          ]);
           const cover = ani[mapped.malId];
           return cover
             ? {
@@ -888,46 +902,61 @@ export async function fetchExternalRatings(params: {
     Accept: 'application/json',
     'X-Application': 'aniflow',
   };
-  const queries = [params.titleEn, params.titleRu, params.titleRomaji]
-    .map((q) => String(q || '').trim())
-    .filter((q, i, a) => Boolean(q) && a.indexOf(q) === i);
 
-  for (const q of queries) {
+  let resolvedYaniId = getSharedYaniId(key);
+  if (!resolvedYaniId) {
+    const queries = [params.titleRu, params.titleEn, params.titleRomaji]
+      .map((q) => String(q || '').trim())
+      .filter((q, i, a) => Boolean(q) && a.indexOf(q) === i)
+      .slice(0, 2);
+
+    for (const q of queries) {
+      try {
+        const sRes = await fetchWithTimeout(
+          `${YUMMY_API}/search?q=${encodeURIComponent(q)}`,
+          { headers },
+          3500
+        );
+        if (!sRes.ok) continue;
+        const sJson = await sRes.json();
+        const list = Array.isArray(sJson?.response) ? sJson.response : [];
+        if (!list.length) continue;
+        const matched =
+          (numMal > 0 &&
+            list.find((it: any) => Number(it?.remote_ids?.myanimelist_id) === numMal)) ||
+          list[0];
+        if (matched?.anime_id) {
+          resolvedYaniId = String(matched.anime_id);
+          setSharedYaniId(key, resolvedYaniId);
+          break;
+        }
+      } catch {
+        // Try next query
+      }
+    }
+  }
+
+  if (resolvedYaniId) {
     try {
-      const sRes = await fetchWithTimeout(
-        `${YUMMY_API}/search?q=${encodeURIComponent(q)}`,
-        { headers },
-        4500
-      );
-      if (!sRes.ok) continue;
-      const sJson = await sRes.json();
-      const list = Array.isArray(sJson?.response) ? sJson.response : [];
-      if (!list.length) continue;
-      const matched =
-        (numMal > 0 &&
-          list.find((it: any) => Number(it?.remote_ids?.myanimelist_id) === numMal)) ||
-        list[0];
-      const yaniId = matched?.anime_id;
-      if (!yaniId) continue;
-
       const dRes = await fetchWithTimeout(
-        `${YUMMY_API}/anime/${encodeURIComponent(String(yaniId))}`,
+        `${YUMMY_API}/anime/${encodeURIComponent(resolvedYaniId)}`,
         { headers },
-        4500
+        3500
       );
-      if (!dRes.ok) continue;
-      const dJson = await dRes.json();
-      const r = dJson?.response?.rating || {};
-      const kp = Number(r.kp_rating);
-      const imdb = Number(r.imdb_rating);
-      const data: ExternalRatings = {
-        kpRating: Number.isFinite(kp) && kp > 0 ? Number(kp.toFixed(1)) : null,
-        imdbRating: Number.isFinite(imdb) && imdb > 0 ? Number(imdb.toFixed(1)) : null,
-      };
-      externalRatingsCache.set(key, { ts: Date.now(), data });
-      return data;
+      if (dRes.ok) {
+        const dJson = await dRes.json();
+        const r = dJson?.response?.rating || {};
+        const kp = Number(r.kp_rating);
+        const imdb = Number(r.imdb_rating);
+        const data: ExternalRatings = {
+          kpRating: Number.isFinite(kp) && kp > 0 ? Number(kp.toFixed(1)) : null,
+          imdbRating: Number.isFinite(imdb) && imdb > 0 ? Number(imdb.toFixed(1)) : null,
+        };
+        externalRatingsCache.set(key, { ts: Date.now(), data });
+        return data;
+      }
     } catch {
-      // Try next query
+      // Fall through to empty
     }
   }
   return empty;

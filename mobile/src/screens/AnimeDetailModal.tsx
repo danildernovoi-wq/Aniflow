@@ -30,6 +30,9 @@ import { fetchServerEpisodes } from '../api/sourceClient';
 import { fetchAnimeFranchise } from '../api/franchiseClient';
 import { fetchSimilarAnime } from '../api/discoveryClient';
 import {
+  getPartEpisodeOffset,
+  GroupedSeason,
+  groupMainSeasonNodes,
   isMainSeasonNode,
   isWatchableChronologyNode,
 } from '../utils/franchiseSeasons';
@@ -118,7 +121,6 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
   const [serverEpisodes, setServerEpisodes] = useState<Record<number, ServerEpisodeSummary>>({});
   const [franchiseNodes, setFranchiseNodes] = useState<FranchiseNode[]>([]);
   const [loadingFranchise, setLoadingFranchise] = useState<boolean>(false);
-  const [showAllFranchise, setShowAllFranchise] = useState<boolean>(false);
   const [descExpanded, setDescExpanded] = useState<boolean>(false);
   const [selectedEp, setSelectedEp] = useState<number>(1);
   const [ruVoices, setRuVoices] = useState<RuVoiceOption[]>([]);
@@ -176,8 +178,34 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
   const [templateToEp, setTemplateToEp] = useState<string>('12');
   const [importStatusMsg, setImportStatusMsg] = useState<string>('');
   const [similarAnime, setSimilarAnime] = useState<AnimeItem[]>([]);
+  const [movieDurationMin, setMovieDurationMin] = useState<number | null>(null);
+  const [epRangeIdx, setEpRangeIdx] = useState<number>(0);
+  const pendingPartEpRef = useRef<{ malId: string; ep: number } | null>(null);
   const similarScrollRef = useRef<any>(null);
   const similarScrollXRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!visible || !anime?.malId || anime.kind !== 'movie') {
+      setMovieDurationMin(null);
+      return;
+    }
+    if (anime.durationMin && anime.durationMin > 0) {
+      setMovieDurationMin(anime.durationMin);
+      return;
+    }
+    let cancelled = false;
+    setMovieDurationMin(null);
+    fetchAnimeByMalId(anime.malId)
+      .then((full) => {
+        if (!cancelled && full?.durationMin && full.durationMin > 0) {
+          setMovieDurationMin(full.durationMin);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, anime?.malId, anime?.kind, anime?.durationMin]);
 
   useEffect(() => {
     if (!visible || !anime?.malId) {
@@ -250,7 +278,6 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     async function loadFranchise() {
       if (!visible || !anime?.malId) {
         setFranchiseNodes([]);
-        setShowAllFranchise(false);
         return;
       }
       const alreadyInCurrent = franchiseNodesRef.current.some(
@@ -258,7 +285,6 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
       );
       if (!alreadyInCurrent) {
         setLoadingFranchise(true);
-        setShowAllFranchise(false);
       }
       try {
         const nodes = await fetchAnimeFranchise(anime.malId, serverConfig.serverUrl, {
@@ -324,7 +350,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
       anime.kind !== 'movie' && Array.isArray(episodeMeta?.episodes)
         ? episodeMeta.episodes.length
         : 0;
-    return Math.min(1000, Math.max(1, baseCount, maxServerEp, maxCustomEpisodeNum, metaEpCount));
+    return Math.min(5000, Math.max(1, baseCount, maxServerEp, maxCustomEpisodeNum, metaEpCount));
   }, [anime, serverEpisodes, maxCustomEpisodeNum, episodeMeta]);
 
   const todayIso = useMemo(() => {
@@ -365,6 +391,39 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
 
   const maxPlayableEp = episodeNumbers.length > 0 ? episodeNumbers[episodeNumbers.length - 1] : 1;
 
+  const EP_PAGE_SIZE = 100;
+  const epRanges = useMemo(() => {
+    if (episodeNumbers.length <= 120) return [];
+    const out: Array<{ label: string; items: number[] }> = [];
+    for (let i = 0; i < episodeNumbers.length; i += EP_PAGE_SIZE) {
+      const slice = episodeNumbers.slice(i, i + EP_PAGE_SIZE);
+      if (slice.length > 0) {
+        out.push({
+          label: `${slice[0]}–${slice[slice.length - 1]}`,
+          items: slice,
+        });
+      }
+    }
+    return out;
+  }, [episodeNumbers]);
+
+  useEffect(() => {
+    if (epRanges.length === 0) {
+      setEpRangeIdx(0);
+      return;
+    }
+    const foundIdx = epRanges.findIndex((r) => r.items.includes(selectedEp));
+    if (foundIdx >= 0) {
+      setEpRangeIdx(foundIdx);
+    }
+  }, [anime?.malId, selectedEp, epRanges]);
+
+  const visibleEpisodeNumbers = useMemo(() => {
+    if (epRanges.length === 0) return episodeNumbers;
+    const safeIdx = Math.min(Math.max(0, epRangeIdx), epRanges.length - 1);
+    return epRanges[safeIdx].items;
+  }, [episodeNumbers, epRanges, epRangeIdx]);
+
   useEffect(() => {
     if (selectedEp > maxPlayableEp) {
       setSelectedEp(maxPlayableEp);
@@ -404,14 +463,63 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     return franchiseNodes.filter((n) => isMainSeasonNode(n, anime?.malId));
   }, [franchiseNodes, anime?.malId]);
 
-  const currentSeasonIdx = useMemo(() => {
-    if (!anime) return -1;
-    return seasonNodes.findIndex((n) => n.malId === anime.malId);
-  }, [seasonNodes, anime?.malId]);
+  const groupedSeasons = useMemo<GroupedSeason[]>(() => {
+    return groupMainSeasonNodes(franchiseNodes, anime?.malId);
+  }, [franchiseNodes, anime?.malId]);
 
-  const hasMultiSeasons = seasonNodes.length >= 2 && currentSeasonIdx >= 0;
-  const currentSeasonNumber = currentSeasonIdx >= 0 ? currentSeasonIdx + 1 : 1;
-  const rootSeasonMalId = hasMultiSeasons ? seasonNodes[0].malId : null;
+  const currentGroupIdx = useMemo(() => {
+    if (!anime) return -1;
+    return groupedSeasons.findIndex((g) => g.parts.some((p) => p.malId === anime.malId));
+  }, [groupedSeasons, anime?.malId]);
+
+  const currentGroup = currentGroupIdx >= 0 ? groupedSeasons[currentGroupIdx] : null;
+  const partEpOffset = useMemo(() => {
+    if (!anime || !currentGroup) return 0;
+    return getPartEpisodeOffset(currentGroup, anime.malId);
+  }, [anime?.malId, currentGroup]);
+
+  const unifiedSeasonEpisodes = useMemo(() => {
+    if (!anime || !currentGroup || currentGroup.parts.length < 2) return null;
+    const out: Array<{
+      globalEp: number;
+      localEp: number;
+      part: FranchiseNode;
+      isCurrentPart: boolean;
+    }> = [];
+    let offset = 0;
+    for (const part of currentGroup.parts) {
+      const isCur = part.malId === anime.malId;
+      if (isCur) {
+        for (const epNum of episodeNumbers) {
+          out.push({
+            globalEp: offset + epNum,
+            localEp: epNum,
+            part,
+            isCurrentPart: true,
+          });
+        }
+        offset += Math.max(totalEpisodes, Number(part.episodesTotal || 0), 1);
+      } else {
+        const partCount = Math.max(0, Number(part.episodesTotal || 0));
+        if (part.status !== 'anons' && partCount > 0) {
+          for (let epNum = 1; epNum <= partCount; epNum++) {
+            out.push({
+              globalEp: offset + epNum,
+              localEp: epNum,
+              part,
+              isCurrentPart: false,
+            });
+          }
+        }
+        offset += Math.max(partCount, 1);
+      }
+    }
+    return out.length > 0 ? out : null;
+  }, [anime, currentGroup, episodeNumbers, totalEpisodes]);
+
+  const hasMultiSeasons = groupedSeasons.length >= 2 && currentGroupIdx >= 0;
+  const currentSeasonNumber = currentGroup ? currentGroup.seasonNumber : 1;
+  const rootSeasonMalId = hasMultiSeasons ? groupedSeasons[0].primaryNode.malId : null;
 
   useEffect(() => {
     if (!visible || !anime || !rootSeasonMalId) {
@@ -458,15 +566,17 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     return [...eps].sort((a, b) => b.episode - a.episode);
   }, [episodeMeta]);
 
-  const reversedFranchiseNodes = useMemo(() => {
-    return [...chronologyNodes].reverse();
-  }, [chronologyNodes]);
-
   useEffect(() => {
     if (!visible || !anime) return;
     let cancelled = false;
     setDescExpanded(false);
-    setSelectedEp(savedProgress?.episode ? Math.max(1, savedProgress.episode) : 1);
+    const pendingPart = pendingPartEpRef.current;
+    if (pendingPart && pendingPart.malId === anime.malId) {
+      pendingPartEpRef.current = null;
+      setSelectedEp(Math.max(1, pendingPart.ep));
+    } else {
+      setSelectedEp(savedProgress?.episode ? Math.max(1, savedProgress.episode) : 1);
+    }
     const targetEp = savedProgress?.episode || 1;
     const cachedVoices = getCachedRuVoiceOptions(anime.malId, targetEp);
     if (cachedVoices) {
@@ -636,12 +746,6 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
     });
   };
 
-  const franchiseBaseTitle =
-    anime.titleRu.split(':')[0].split('/')[0].trim() || anime.titleRu;
-  const visibleFranchiseList = showAllFranchise
-    ? reversedFranchiseNodes
-    : reversedFranchiseNodes.slice(0, 6);
-
   const cardAnime = displayAnime || anime;
   const activePosterUrl = resolveAnimePoster(anime, coverQualityMode, customCovers);
   const hasCustomCover = Boolean(customCovers[anime.malId]);
@@ -802,10 +906,26 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
             <View style={styles.statDivider} />
             <View style={styles.statCol}>
               <Text style={styles.statValue}>
-                {hasMultiSeasons ? seasonNodes.length : `${totalEpisodes} эп.`}
+                {hasMultiSeasons
+                  ? groupedSeasons.length
+                  : cardAnime.kind === 'movie' && totalEpisodes <= 1
+                  ? (() => {
+                      const mins = movieDurationMin || cardAnime.durationMin;
+                      if (!mins || mins <= 0) return '—';
+                      const h = Math.floor(mins / 60);
+                      const m = mins % 60;
+                      if (h > 0 && m > 0) return `${h} ч ${m} мин`;
+                      if (h > 0) return `${h} ч`;
+                      return `${m} мин`;
+                    })()
+                  : `${totalEpisodes} эп.`}
               </Text>
               <Text style={styles.statLabel}>
-                {hasMultiSeasons ? 'Сезонов' : 'Эпизодов'}
+                {hasMultiSeasons
+                  ? 'Сезонов'
+                  : cardAnime.kind === 'movie' && totalEpisodes <= 1
+                  ? 'Длительность'
+                  : 'Эпизодов'}
               </Text>
             </View>
             <View style={styles.statDivider} />
@@ -864,14 +984,14 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
               <>
                 <Text style={styles.watchSubLabel}>ВЫБЕРИТЕ СЕЗОН:</Text>
                 <View style={styles.watchChipsWrap}>
-                  {seasonNodes.map((node, idx) => {
-                    const isActive = node.malId === anime.malId;
-                    const isSwitching = switchingSeasonId === node.malId;
+                  {groupedSeasons.map((group) => {
+                    const isActive = group.parts.some((p) => p.malId === anime.malId);
+                    const isSwitching = group.parts.some((p) => switchingSeasonId === p.malId);
                     return (
                       <TouchableOpacity
-                        key={`season-${node.malId}`}
+                        key={`season-group-${group.primaryNode.malId}`}
                         style={[styles.watchChip, isActive && styles.watchChipActive]}
-                        onPress={() => handleSelectSeason(node)}
+                        onPress={() => handleSelectSeason(group.primaryNode)}
                         disabled={isActive}
                       >
                         <View style={styles.epChipInnerRow}>
@@ -881,7 +1001,7 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
                               isActive && styles.watchChipTextActive,
                             ]}
                           >
-                            Сезон {idx + 1}
+                            Сезон {group.seasonNumber}
                           </Text>
                           {isSwitching && (
                             <ActivityIndicator size="small" color={COLORS.accent} />
@@ -894,7 +1014,9 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
                 <Text numberOfLines={1} style={styles.seasonCaptionText}>
                   {anime.titleRu}
                   {anime.year ? ` · ${anime.year}` : ''}
-                  {` · ${totalEpisodes} эп.`}
+                  {currentGroup && currentGroup.totalEpisodes > 0 && currentGroup.parts.length > 1
+                    ? ` · ${currentGroup.totalEpisodes} эп.`
+                    : ` · ${totalEpisodes} эп.`}
                 </Text>
               </>
             )}
@@ -1001,43 +1123,119 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
                       </Text>
                     )}
                   </View>
-                  <View style={styles.watchChipsWrap}>
-                    {episodeNumbers.map((epNum) => {
-                      const isSelected = selectedEp === epNum;
-                      const isSaved = savedProgress?.episode === epNum;
-                      const isFiller = fillerSet.has(epNum);
-                      const isUnvoiced = voicedCount > 0 && epNum > voicedCount;
-                      return (
-                        <TouchableOpacity
-                          key={epNum}
-                          style={[
-                            styles.epChip,
-                            isFiller && styles.epChipFiller,
-                            isSaved && styles.epChipSaved,
-                            isUnvoiced && styles.epChipUnvoiced,
-                            isSelected && styles.epChipActive,
-                          ]}
-                          onPress={() => setSelectedEp(epNum)}
-                        >
-                          <View style={styles.epChipInnerRow}>
+                  {epRanges.length > 1 && (
+                    <ScrollView
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      contentContainerStyle={{ gap: 6, paddingBottom: 10 }}
+                    >
+                      {epRanges.map((rng, idx) => {
+                        const activeRng = idx === Math.min(epRangeIdx, epRanges.length - 1);
+                        return (
+                          <TouchableOpacity
+                            key={`rng-${rng.label}`}
+                            style={[styles.watchChip, activeRng && styles.watchChipActive]}
+                            onPress={() => setEpRangeIdx(idx)}
+                          >
                             <Text
                               style={[
-                                styles.epChipText,
-                                isUnvoiced && styles.epChipTextUnvoiced,
-                                isSelected && styles.epChipTextActive,
+                                styles.watchChipText,
+                                activeRng && styles.watchChipTextActive,
                               ]}
                             >
-                              Серия {epNum}
+                              {rng.label}
                             </Text>
-                            {isFiller && (
-                              <View style={styles.fillerBadge}>
-                                <Text style={styles.fillerBadgeText}>F</Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </ScrollView>
+                  )}
+                  <View style={styles.watchChipsWrap}>
+                    {unifiedSeasonEpisodes && epRanges.length === 0
+                      ? unifiedSeasonEpisodes.map((entry) => {
+                          const isSelected = entry.isCurrentPart && selectedEp === entry.localEp;
+                          const isSaved = entry.isCurrentPart && savedProgress?.episode === entry.localEp;
+                          const isFiller = entry.isCurrentPart && fillerSet.has(entry.localEp);
+                          const isUnvoiced =
+                            entry.isCurrentPart && voicedCount > 0 && entry.localEp > voicedCount;
+                          return (
+                            <TouchableOpacity
+                              key={`u-${entry.part.malId}-${entry.localEp}`}
+                              style={[
+                                styles.epChip,
+                                isFiller && styles.epChipFiller,
+                                isSaved && styles.epChipSaved,
+                                isUnvoiced && styles.epChipUnvoiced,
+                                isSelected && styles.epChipActive,
+                              ]}
+                              onPress={() => {
+                                if (entry.isCurrentPart) {
+                                  setSelectedEp(entry.localEp);
+                                } else {
+                                  pendingPartEpRef.current = {
+                                    malId: entry.part.malId,
+                                    ep: entry.localEp,
+                                  };
+                                  handleSelectSeason(entry.part);
+                                }
+                              }}
+                            >
+                              <View style={styles.epChipInnerRow}>
+                                <Text
+                                  style={[
+                                    styles.epChipText,
+                                    isUnvoiced && styles.epChipTextUnvoiced,
+                                    isSelected && styles.epChipTextActive,
+                                  ]}
+                                >
+                                  Серия {entry.globalEp}
+                                </Text>
+                                {isFiller && (
+                                  <View style={styles.fillerBadge}>
+                                    <Text style={styles.fillerBadgeText}>F</Text>
+                                  </View>
+                                )}
                               </View>
-                            )}
-                          </View>
-                        </TouchableOpacity>
-                      );
-                    })}
+                            </TouchableOpacity>
+                          );
+                        })
+                      : visibleEpisodeNumbers.map((epNum) => {
+                          const isSelected = selectedEp === epNum;
+                          const isSaved = savedProgress?.episode === epNum;
+                          const isFiller = fillerSet.has(epNum);
+                          const isUnvoiced = voicedCount > 0 && epNum > voicedCount;
+                          const displayNum = partEpOffset + epNum;
+                          return (
+                            <TouchableOpacity
+                              key={epNum}
+                              style={[
+                                styles.epChip,
+                                isFiller && styles.epChipFiller,
+                                isSaved && styles.epChipSaved,
+                                isUnvoiced && styles.epChipUnvoiced,
+                                isSelected && styles.epChipActive,
+                              ]}
+                              onPress={() => setSelectedEp(epNum)}
+                            >
+                              <View style={styles.epChipInnerRow}>
+                                <Text
+                                  style={[
+                                    styles.epChipText,
+                                    isUnvoiced && styles.epChipTextUnvoiced,
+                                    isSelected && styles.epChipTextActive,
+                                  ]}
+                                >
+                                  Серия {displayNum}
+                                </Text>
+                                {isFiller && (
+                                  <View style={styles.fillerBadge}>
+                                    <Text style={styles.fillerBadgeText}>F</Text>
+                                  </View>
+                                )}
+                              </View>
+                            </TouchableOpacity>
+                          );
+                        })}
                   </View>
                 </>
               );
@@ -1050,11 +1248,11 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
               <Text style={styles.resumeBtnText}>
                 {savedProgress && savedProgress.episode === selectedEp && savedProgress.positionSec > 5
                   ? hasMultiSeasons
-                    ? `Продолжить · Сезон ${currentSeasonNumber}, Серия ${selectedEp} (${formatTime(savedProgress.positionSec)})`
-                    : `Продолжить · Серия ${selectedEp} (${formatTime(savedProgress.positionSec)})`
+                    ? `Продолжить · Сезон ${currentSeasonNumber}, Серия ${partEpOffset + selectedEp} (${formatTime(savedProgress.positionSec)})`
+                    : `Продолжить · Серия ${partEpOffset + selectedEp} (${formatTime(savedProgress.positionSec)})`
                   : hasMultiSeasons
-                  ? `Смотреть · Сезон ${currentSeasonNumber}, Серия ${selectedEp}`
-                  : `Смотреть · Серия ${selectedEp}`}
+                  ? `Смотреть · Сезон ${currentSeasonNumber}, Серия ${partEpOffset + selectedEp}`
+                  : `Смотреть · Серия ${partEpOffset + selectedEp}`}
               </Text>
             </TouchableOpacity>
           </View>
@@ -1308,87 +1506,6 @@ export const AnimeDetailModal: React.FC<AnimeDetailModalProps> = ({
                     >
                       <Text style={styles.timelineArrowText}>›</Text>
                     </TouchableOpacity>
-                  </View>
-
-                  {/* Part B: Reverse-Chronological Numbered List (HDRezka style) */}
-                  <View style={styles.rezkaListWrap}>
-                    <Text style={styles.rezkaListHeading}>
-                      Все аниме «{franchiseBaseTitle}»
-                    </Text>
-
-                    {visibleFranchiseList.map((node, listIdx) => {
-                      const num = chronologyNodes.length - listIdx;
-                      const isCurrent = node.malId === anime.malId;
-                      const showKindTag =
-                        Boolean(node.kind) &&
-                        !node.kind.toLowerCase().includes('тв') &&
-                        !node.kind.toLowerCase().includes('tv');
-
-                      return (
-                        <TouchableOpacity
-                          key={`list-${node.malId}`}
-                          activeOpacity={isCurrent ? 1 : 0.75}
-                          style={[
-                            styles.rezkaRow,
-                            isCurrent && styles.rezkaRowCurrent,
-                          ]}
-                          onPress={() => handleOpenFranchiseNode(node)}
-                        >
-                          <Text
-                            style={[
-                              styles.rezkaRowNum,
-                              isCurrent && styles.rezkaRowNumCurrent,
-                            ]}
-                          >
-                            {num}
-                          </Text>
-
-                          <View style={styles.rezkaRowMid}>
-                            <Text
-                              numberOfLines={2}
-                              style={[
-                                styles.rezkaRowTitle,
-                                isCurrent && styles.rezkaRowTitleCurrent,
-                              ]}
-                            >
-                              {node.titleRu}
-                              {showKindTag ? ` [${node.kind}]` : ''}
-                            </Text>
-                            {isCurrent && (
-                              <View style={styles.rezkaHerePill}>
-                                <Text style={styles.rezkaHerePillText}>
-                                  ВЫ ЗДЕСЬ
-                                </Text>
-                              </View>
-                            )}
-                          </View>
-
-                          <View style={styles.rezkaRowRight}>
-                            <Text style={styles.rezkaRowYear}>
-                              {node.year ? `${node.year} год` : '—'}
-                            </Text>
-                            {node.score > 0 && (
-                              <Text style={styles.rezkaRowScore}>
-                                {node.score.toFixed(2)} ★
-                              </Text>
-                            )}
-                          </View>
-                        </TouchableOpacity>
-                      );
-                    })}
-
-                    {chronologyNodes.length > 6 && (
-                      <TouchableOpacity
-                        style={styles.rezkaToggleBtn}
-                        onPress={() => setShowAllFranchise((v) => !v)}
-                      >
-                        <Text style={styles.rezkaToggleBtnText}>
-                          {showAllFranchise
-                            ? 'Свернуть ▴'
-                            : `Показать все ${chronologyNodes.length} частей ▾`}
-                        </Text>
-                      </TouchableOpacity>
-                    )}
                   </View>
                 </>
               )}
@@ -2380,98 +2497,6 @@ const styles = StyleSheet.create({
     color: COLORS.textMuted,
     fontSize: 10,
     marginTop: 2,
-  },
-  rezkaListWrap: {
-    marginTop: 12,
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.border,
-  },
-  rezkaListHeading: {
-    color: COLORS.textPrimary,
-    fontSize: 14,
-    fontWeight: '800',
-    marginBottom: 8,
-  },
-  rezkaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 10,
-    paddingHorizontal: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(255, 255, 255, 0.05)',
-    borderRadius: 8,
-    gap: 10,
-  },
-  rezkaRowCurrent: {
-    backgroundColor: 'rgba(139, 92, 246, 0.14)',
-    borderColor: 'rgba(139, 92, 246, 0.35)',
-    borderWidth: 1,
-  },
-  rezkaRowNum: {
-    width: 30,
-    color: COLORS.textSecondary,
-    fontSize: 14,
-    fontWeight: '800',
-    textAlign: 'center',
-  },
-  rezkaRowNumCurrent: {
-    color: '#C4B5FD',
-  },
-  rezkaRowMid: {
-    flex: 1,
-    gap: 4,
-  },
-  rezkaRowTitle: {
-    color: COLORS.textPrimary,
-    fontSize: 13,
-    fontWeight: '600',
-    lineHeight: 17,
-  },
-  rezkaRowTitleCurrent: {
-    color: '#EDE9FE',
-    fontWeight: '800',
-  },
-  rezkaHerePill: {
-    alignSelf: 'flex-start',
-    backgroundColor: COLORS.accent,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 5,
-  },
-  rezkaHerePillText: {
-    color: '#FFFFFF',
-    fontSize: 9,
-    fontWeight: '900',
-  },
-  rezkaRowRight: {
-    alignItems: 'flex-end',
-    minWidth: 64,
-  },
-  rezkaRowYear: {
-    color: COLORS.textMuted,
-    fontSize: 11.5,
-    fontWeight: '600',
-  },
-  rezkaRowScore: {
-    color: '#A3E635',
-    fontSize: 11.5,
-    fontWeight: '700',
-    marginTop: 2,
-  },
-  rezkaToggleBtn: {
-    marginTop: 10,
-    backgroundColor: COLORS.surfaceElevated,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    paddingVertical: 10,
-    borderRadius: 10,
-    alignItems: 'center',
-  },
-  rezkaToggleBtnText: {
-    color: '#C4B5FD',
-    fontSize: 12.5,
-    fontWeight: '700',
   },
   iconActionBtn: {
     width: 42,

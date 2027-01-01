@@ -8,8 +8,12 @@ export interface AnimeOnLoginModalProps {
 
 export interface AnimeOnStreamSnifferProps {
   pageUrl: string;
+  malId?: string;
+  aoAnimeId?: string;
+  trackName?: string;
   episode: number;
   requestKey: number;
+  active?: boolean;
   expanded?: boolean;
   onCloseExpanded?: () => void;
   onStatus?: (statusText: string) => void;

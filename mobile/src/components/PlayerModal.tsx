@@ -61,6 +61,8 @@ import {
   FranchiseSeasonInfo,
   getFranchiseSeasonInfo,
   getMainSeasonNodes,
+  getPartEpisodeOffset,
+  groupMainSeasonNodes,
 } from '../utils/franchiseSeasons';
 import { COLORS, formatTime } from '../theme/colors';
 import {
@@ -78,8 +80,10 @@ import {
   WatchProgress,
 } from '../types/anime';
 import {
+  CensorshipProbeResult,
   fetchRuVoiceOptions,
   normalizeStudioKey,
+  probeEpisodeCensorship,
   resolveRuVoiceStreamVariants,
 } from '../utils/ruVoiceResolver';
 import {
@@ -140,7 +144,8 @@ interface PlayerModalProps {
     nextSeasonMalId: string,
     nextSeasonNumber: number,
     franchiseInfo: FranchiseSeasonInfo,
-    fallbackNode?: FranchiseNode
+    fallbackNode?: FranchiseNode,
+    targetEpisode?: number
   ) => void;
   savedTracks?: SavedTrack[];
   onToggleSavedTrack?: (track: SavedTrack) => void;
@@ -290,6 +295,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const handleSelectRuVoiceRef = useRef<
     ((option: RuVoiceOption, preservePos?: boolean, persistChoice?: boolean) => Promise<void>) | null
   >(null);
+  const handleSwitchAudioRef = useRef<((nextAudio: string) => Promise<void>) | null>(null);
   const userExplicitAudioEpRef = useRef<string>('');
   const triedFallbacksRef = useRef<Map<string, Set<'ao' | 'ru_direct' | 'kodik'>>>(new Map());
   const activeRuStageRef = useRef<'ru_direct' | 'kodik'>('ru_direct');
@@ -302,9 +308,13 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     pageUrl: string;
     trackName: string;
     fallbackOption: RuVoiceOption;
+    active: boolean;
     expanded: boolean;
     requestKey: number;
   } | null>(null);
+  const aoSnifferReqRef = useRef(aoSnifferReq);
+  aoSnifferReqRef.current = aoSnifferReq;
+  const aoMountedMalIdRef = useRef<string>('');
   const [aoResolved, setAoResolved] = useState<AnimeOnResolved | null>(null);
   const aoResolvedEpTagRef = useRef<string>('');
   const lastAoUrlByMalRef = useRef<Map<string, { episode: number; hlsUrl: string }>>(new Map());
@@ -330,9 +340,21 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     url: string | null;
   }>({ trackId: '', loading: false, found: false, url: null });
   const [skipAutoVisible, setSkipAutoVisible] = useState<boolean>(false);
+  const [epDrawerRangeIdx, setEpDrawerRangeIdx] = useState<number>(0);
+  const [censorshipProbe, setCensorshipProbe] = useState<CensorshipProbeResult | null>(null);
+  const [censorshipBannerOpen, setCensorshipBannerOpen] = useState<boolean>(false);
+  const censorshipShownKeyRef = useRef<string>('');
+  const censorshipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [dubPeekBookmark, setDubPeekBookmark] = useState<{
+    option: RuVoiceOption;
+    returnTimeSec: number;
+    studioLabel: string;
+    peekEndSec: number;
+    autoReturn: boolean;
+  } | null>(null);
   const skipAutoKeyRef = useRef<string>('');
   const skipAutoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const aoResolving = Boolean(aoSnifferReq && !aoSnifferReq.expanded);
+  const aoResolving = Boolean(aoSnifferReq && aoSnifferReq.active && !aoSnifferReq.expanded);
 
   const playerErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -816,6 +838,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   useEffect(() => {
     if (!visible) {
       initializedEpKeyRef.current = '';
+      aoMountedMalIdRef.current = '';
+      setAoSnifferReq(null);
       return;
     }
     const epKey = `${anime?.malId || ''}:${episode}`;
@@ -848,7 +872,14 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     triedFallbacksRef.current.clear();
     activeRuStageRef.current = 'ru_direct';
     lastAoFallbackOptRef.current = null;
-    setAoSnifferReq(null);
+    const nextMalId = anime?.malId || '';
+    if (aoMountedMalIdRef.current !== nextMalId) {
+      aoMountedMalIdRef.current = nextMalId;
+      setAoSnifferReq(null);
+    } else {
+      // Keep warm AnimeOn WebView mounted across episodes for instant in-place switching
+      setAoSnifferReq((prev) => (prev ? { ...prev, active: false, expanded: false } : null));
+    }
     setAoResolved(null);
     aoResolvedEpTagRef.current = '';
     setAoMasterParsed(null);
@@ -857,6 +888,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setAoTrackName(null);
     setAoStatusText('');
     setSkipIntervals([]);
+    setEpDrawerRangeIdx(Math.max(0, Math.floor((Math.max(1, episode) - 1) / 100)));
     skipAutoKeyRef.current = '';
     setSkipAutoVisible(false);
     if (skipAutoTimerRef.current) {
@@ -875,6 +907,14 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setResumePositionSec(startPos);
     setCurrentTimeSec(startPos);
     setDurationSec(0);
+    setCensorshipProbe(null);
+    setCensorshipBannerOpen(false);
+    setDubPeekBookmark(null);
+    censorshipShownKeyRef.current = '';
+    if (censorshipTimerRef.current) {
+      clearTimeout(censorshipTimerRef.current);
+      censorshipTimerRef.current = null;
+    }
     setSubtitleOffsetSec(startOffset);
     setPlaying(true);
 
@@ -1014,7 +1054,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     if (
       (selectedAudio === 'RU' &&
         (ruVoiceLoading || resolvingRuStreamId !== null || ruAutoResolvingRef.current)) ||
-      (selectedAudio === 'AO' && (aoResolving || Boolean(aoSnifferReq)))
+      (selectedAudio === 'AO' && (aoResolving || Boolean(aoSnifferReq?.active)))
     ) {
       return;
     }
@@ -1463,10 +1503,13 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     if (!currentStreamUri || isEmbedMode || skipIntervals.length === 0) return null;
     return (
       skipIntervals.find(
-        (it) => currentTimeSec >= it.startTime && currentTimeSec < it.endTime - 1.5
+        (it) =>
+          !(durationSec > 300 && it.startTime >= durationSec - 8) &&
+          currentTimeSec >= it.startTime &&
+          currentTimeSec < it.endTime - 1.5
       ) || null
     );
-  }, [currentStreamUri, isEmbedMode, skipIntervals, currentTimeSec]);
+  }, [currentStreamUri, isEmbedMode, skipIntervals, currentTimeSec, durationSec]);
 
   // Lazy-fetch OP/ED theme song names & direct Spotify links (delayed 2.8s so playback starts first!)
   useEffect(() => {
@@ -1610,12 +1653,73 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             setSeasonList([]);
           }
         });
-    }, 2500);
+    }, 150);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
   }, [visible, anime?.malId, anime?.titleRu, serverUrl]);
+
+  const groupedSeasons = useMemo(
+    () => groupMainSeasonNodes(seasonList, anime?.malId),
+    [seasonList, anime?.malId]
+  );
+
+  const currentSeasonGroup = useMemo(() => {
+    if (!anime) return null;
+    return groupedSeasons.find((g) => g.parts.some((p) => p.malId === anime.malId)) || null;
+  }, [groupedSeasons, anime?.malId]);
+
+  const partEpOffset = useMemo(() => {
+    if (!anime || !currentSeasonGroup) return 0;
+    return getPartEpisodeOffset(currentSeasonGroup, anime.malId);
+  }, [anime?.malId, currentSeasonGroup]);
+
+  const unifiedDrawerEpisodes = useMemo(() => {
+    if (!anime || !currentSeasonGroup || currentSeasonGroup.parts.length < 2) return null;
+    const out: Array<{
+      globalEp: number;
+      localEp: number;
+      part: FranchiseNode;
+      isCurrentPart: boolean;
+    }> = [];
+    let offset = 0;
+    for (const part of currentSeasonGroup.parts) {
+      const isCur = part.malId === anime.malId;
+      if (isCur) {
+        const count = Math.max(1, totalEpisodes);
+        for (let epNum = 1; epNum <= count; epNum++) {
+          out.push({
+            globalEp: offset + epNum,
+            localEp: epNum,
+            part,
+            isCurrentPart: true,
+          });
+        }
+        offset += Math.max(count, Number(part.episodesTotal || 0));
+      } else {
+        const partCount = Math.max(0, Number(part.episodesTotal || 0));
+        if (part.status !== 'anons' && partCount > 0) {
+          for (let epNum = 1; epNum <= partCount; epNum++) {
+            out.push({
+              globalEp: offset + epNum,
+              localEp: epNum,
+              part,
+              isCurrentPart: false,
+            });
+          }
+        }
+        offset += Math.max(partCount, 1);
+      }
+    }
+    return out.length > 0 ? out : null;
+  }, [anime, currentSeasonGroup, totalEpisodes]);
+
+  const unifiedTotalEpisodes =
+    unifiedDrawerEpisodes && unifiedDrawerEpisodes.length > 0
+      ? unifiedDrawerEpisodes.length
+      : totalEpisodes;
+  const displayEpNumber = partEpOffset + episode;
 
   const currentEpMeta = useMemo(() => {
     return episodeMeta?.episodes?.find((e) => e.episode === episode) || null;
@@ -1783,7 +1887,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             setActiveSource(mergedCached);
           }
           ruAutoResolvingRef.current = false;
-          setAoSnifferReq(null);
+          setAoSnifferReq((prev) => (prev ? { ...prev, active: false, expanded: false } : null));
           if (persistChoice) {
             persistCurrentProgress(nowPos, durationSec, 'RU', subtitleOffsetSec);
           }
@@ -1791,12 +1895,16 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         }
 
         setAoStatusText('Подключаем AnimeOn 2.0 (1080p)…');
+        const curReq = aoSnifferReqRef.current;
+        const reuseKey =
+          curReq && curReq.pageUrl === option.aoPageUrl ? curReq.requestKey : Date.now();
         setAoSnifferReq({
           pageUrl: option.aoPageUrl!,
           trackName: option.aoTrackName!,
           fallbackOption: option,
+          active: true,
           expanded: false,
-          requestKey: Date.now(),
+          requestKey: reuseKey,
         });
         if (persistChoice) {
           persistCurrentProgress(nowPos, durationSec, 'RU', subtitleOffsetSec);
@@ -1806,7 +1914,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
 
       // Direct AniLibria 1080p / CVH 1080p / Kodik 720p (zero WebView!)
       const reqEpTag = `${anime.malId}:${episode}`;
-      setAoSnifferReq(null);
+      setAoSnifferReq((prev) => (prev ? { ...prev, active: false, expanded: false } : null));
       setSelectedRuVoiceId(option.id);
       setSelectedAudio('RU');
       setResolvingRuStreamId(option.id);
@@ -1849,12 +1957,18 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             clearPlayerErrorNow();
             setPlaying(true);
             setAoStatusText('CVH только 720p — пробуем AnimeOn 2.0 (1080p)…');
+            const curReqCvh = aoSnifferReqRef.current;
+            const reuseKeyCvh =
+              curReqCvh && curReqCvh.pageUrl === option.aoPageUrl
+                ? curReqCvh.requestKey
+                : Date.now();
             setAoSnifferReq({
               pageUrl: option.aoPageUrl,
               trackName: option.aoTrackName,
               fallbackOption: fbWithVariants,
+              active: true,
               expanded: false,
-              requestKey: Date.now(),
+              requestKey: reuseKeyCvh,
             });
             if (persistChoice) {
               persistCurrentProgress(nowPos, durationSec, 'RU', subtitleOffsetSec);
@@ -2040,12 +2154,18 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         setSelectedAudio('AO');
         setPlaying(true);
         setAoStatusText('Основной поток не открылся — пробуем AnimeOn 2.0 (1080p)…');
+        const curReqFb = aoSnifferReqRef.current;
+        const reuseKeyFb =
+          curReqFb && curReqFb.pageUrl === activeOpt.aoPageUrl
+            ? curReqFb.requestKey
+            : Date.now();
         setAoSnifferReq({
           pageUrl: activeOpt.aoPageUrl,
           trackName: activeOpt.aoTrackName,
           fallbackOption: activeOpt,
+          active: true,
           expanded: false,
-          requestKey: Date.now(),
+          requestKey: reuseKeyFb,
         });
         return true;
       }
@@ -2085,7 +2205,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         if (aoDupRetryEpRef.current !== reqEpTag) {
           aoDupRetryEpRef.current = reqEpTag;
           setAoStatusText(`Повторный запрос серии ${episode}…`);
-          setAoSnifferReq((prev) => (prev ? { ...prev, requestKey: Date.now() } : null));
+          setAoSnifferReq((prev) => (prev ? { ...prev, active: true, requestKey: Date.now() } : null));
           return;
         }
       }
@@ -2129,8 +2249,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       if (selectedAudioRef.current === 'AO') {
         setPlaying(true);
       }
-      // Now safely unmount the hidden WebView
-      setAoSnifferReq(null);
+      // Keep the warm AnimeOn WebView alive (idle & silenced) for instant next-episode switching
+      setAoSnifferReq((prev) => (prev ? { ...prev, active: false, expanded: false } : null));
 
       // Optional background 1080p master-playlist filter (5s timeout, never blocks playback startup)
       let parsedMaster: ParsedHlsMaster | null = null;
@@ -2426,6 +2546,195 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     };
   }, [visible, anime?.malId, episode, anime?.titleRu, anime?.titleEn, anime?.titleRomaji, serverUrl]);
 
+  // Background HLS #EXTINF duration probe (runs ONLY after playback starts and only if episode looks shorter or drawer is open)
+  useEffect(() => {
+    if (!visible || !anime || ruVoiceOptions.length === 0) return;
+    if (selectedAudio !== 'RU' && selectedAudio !== 'AO') return;
+    if (durationSec <= 300) return;
+    if (durationSec >= 1415 && activeDrawer !== 'ru_voice') return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      probeEpisodeCensorship({
+        malId: anime.malId,
+        episode,
+        options: ruVoiceOptions,
+        titleRu: anime.titleRu,
+        titleEn: anime.titleEn,
+        titleRomaji: anime.titleRomaji,
+        year: anime.year,
+        serverUrl,
+      })
+        .then((res) => {
+          if (!cancelled) setCensorshipProbe(res);
+        })
+        .catch(() => {});
+    }, 400);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    visible,
+    anime?.malId,
+    episode,
+    ruVoiceOptions,
+    selectedAudio,
+    durationSec,
+    activeDrawer,
+    anime?.titleRu,
+    anime?.titleEn,
+    anime?.titleRomaji,
+    anime?.year,
+    serverUrl,
+  ]);
+
+  const activeRuOptForCensorship = useMemo(
+    () => ruVoiceOptions.find((o) => o.id === selectedRuVoiceId) || null,
+    [ruVoiceOptions, selectedRuVoiceId]
+  );
+
+  const censorshipInfo = useMemo(() => {
+    const isRuVoicePlaying =
+      (selectedAudio === 'RU' || selectedAudio === 'AO') &&
+      Boolean(activeRuOptForCensorship) &&
+      !activeRuOptForCensorship?.isOriginalJp;
+    const uncutReferenceSec =
+      (censorshipProbe?.uncutDurationSec || 0) > 300
+        ? censorshipProbe!.uncutDurationSec
+        : Math.max(
+            aoResolved?.durationSec || 0,
+            ...skipIntervals.map((it) => it.endTime || 0)
+          );
+    const effectiveActiveDur =
+      durationSec > 300
+        ? durationSec
+        : (activeRuOptForCensorship &&
+            censorshipProbe?.durationsByOptionId?.[activeRuOptForCensorship.id]) ||
+          0;
+    const rawDiffSec =
+      isRuVoicePlaying &&
+      effectiveActiveDur >= 500 &&
+      uncutReferenceSec > effectiveActiveDur
+        ? Math.round(uncutReferenceSec - effectiveActiveDur)
+        : 0;
+    const cutDiffSec = rawDiffSec > 5 ? rawDiffSec : 0;
+    const shouldAutoBanner = cutDiffSec > 20;
+    const uncutDubOpt =
+      censorshipProbe?.uncutDubOptionId &&
+      censorshipProbe.uncutDubOptionId !== activeRuOptForCensorship?.id
+        ? ruVoiceOptions.find((o) => o.id === censorshipProbe.uncutDubOptionId) || null
+        : null;
+    const jpCvhOpt = ruVoiceOptions.find((o) => o.isOriginalJp && o.jpSourceKind === 'cvh') || null;
+    const jpAoOpt =
+      Platform.OS !== 'web' && animeonLoggedIn
+        ? ruVoiceOptions.find((o) => o.isOriginalJp && o.jpSourceKind === 'animeon') || null
+        : null;
+    const jpKodikSubOpt =
+      ruVoiceOptions.find((o) => o.isOriginalJp && o.jpSourceKind === 'kodik_sub') || null;
+    const hasAnikotoJp = availableAudioKeys.includes('JP');
+    const bestUncutJpKind: 'anikoto' | 'cvh' | 'animeon' | 'kodik_sub' | null = hasAnikotoJp
+      ? 'anikoto'
+      : jpCvhOpt
+        ? 'cvh'
+        : jpAoOpt
+          ? 'animeon'
+          : jpKodikSubOpt
+            ? 'kodik_sub'
+            : null;
+    return {
+      isRuVoicePlaying,
+      uncutReferenceSec,
+      effectiveActiveDur,
+      cutDiffSec,
+      shouldAutoBanner,
+      uncutDubOpt,
+      jpCvhOpt,
+      jpAoOpt,
+      jpKodikSubOpt,
+      hasAnikotoJp,
+      bestUncutJpKind,
+    };
+  }, [
+    selectedAudio,
+    activeRuOptForCensorship,
+    censorshipProbe,
+    aoResolved?.durationSec,
+    skipIntervals,
+    durationSec,
+    ruVoiceOptions,
+    animeonLoggedIn,
+    availableAudioKeys,
+  ]);
+
+  const handlePeekUncutScene = useCallback(
+    async (keepBookmark: boolean) => {
+      const kind = censorshipInfo.bestUncutJpKind;
+      if (!kind || !anime) return;
+      const nowPos = isEmbedMode
+        ? currentTimeSec
+        : videoRef.current?.getCurrentTime() ?? currentTimeSec;
+      const seekPos = Math.max(0, nowPos - (keepBookmark ? 5 : 0));
+      if (keepBookmark && activeRuOptForCensorship) {
+        setDubPeekBookmark({
+          option: activeRuOptForCensorship,
+          returnTimeSec: nowPos,
+          studioLabel: activeRuOptForCensorship.studio,
+          peekEndSec: seekPos + Math.max(8, censorshipInfo.cutDiffSec) + 4,
+          autoReturn: true,
+        });
+      } else {
+        setDubPeekBookmark(null);
+      }
+      if (censorshipTimerRef.current) {
+        clearTimeout(censorshipTimerRef.current);
+        censorshipTimerRef.current = null;
+      }
+      setCensorshipBannerOpen(false);
+      setActiveDrawer('none');
+      setResumePositionSec(seekPos);
+      if (kind === 'kodik_sub' && censorshipInfo.jpKodikSubOpt) {
+        setSubtitlesEnabled(false);
+        await handleSelectRuVoiceRef.current?.(censorshipInfo.jpKodikSubOpt, false, !keepBookmark);
+      } else if (kind === 'cvh' && censorshipInfo.jpCvhOpt) {
+        setSubtitlesEnabled(true);
+        await handleSelectRuVoiceRef.current?.(censorshipInfo.jpCvhOpt, false, !keepBookmark);
+      } else if (kind === 'animeon' && censorshipInfo.jpAoOpt) {
+        setSubtitlesEnabled(true);
+        await handleSelectRuVoiceRef.current?.(censorshipInfo.jpAoOpt, false, !keepBookmark);
+      } else if (kind === 'anikoto') {
+        setSubtitlesEnabled(true);
+        if (keepBookmark) {
+          ruAutoResolvingRef.current = false;
+          setAoSnifferReq(null);
+          setPlayerError(null);
+          setSelectedAudio('JP');
+        } else {
+          await handleSwitchAudioRef.current?.('JP');
+        }
+      }
+    },
+    [censorshipInfo, anime, isEmbedMode, currentTimeSec, activeRuOptForCensorship]
+  );
+
+  const handleReturnFromPeekToDub = useCallback(async () => {
+    const bm = dubPeekBookmark;
+    if (!bm) return;
+    setDubPeekBookmark(null);
+    setResumePositionSec(bm.returnTimeSec);
+    setActiveDrawer('none');
+    await handleSelectRuVoiceRef.current?.(bm.option, false, false);
+  }, [dubPeekBookmark]);
+
+  useEffect(() => {
+    if (!dubPeekBookmark || !dubPeekBookmark.autoReturn || !playing) return;
+    if (
+      currentTimeSec >= dubPeekBookmark.peekEndSec &&
+      currentTimeSec > dubPeekBookmark.returnTimeSec
+    ) {
+      handleReturnFromPeekToDub();
+    }
+  }, [dubPeekBookmark, currentTimeSec, playing, handleReturnFromPeekToDub]);
+
   const handleClose = async () => {
     setIsSpeed2x(false);
     if (seekCommitTimerRef.current) clearTimeout(seekCommitTimerRef.current);
@@ -2468,6 +2777,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
     setSubtitleOffsetSec(nextOffset);
     persistCurrentProgress(nowPos, durationSec, nextAudio, nextOffset);
   };
+  handleSwitchAudioRef.current = handleSwitchAudio;
 
   const handleSwitchQuality = (nextQuality: string) => {
     if (nextQuality === selectedQuality) return;
@@ -2950,7 +3260,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             ? ' • 1080p'
             : '';
       activeVoiceLabel = activeRuOpt.isOriginalJp
-        ? `🇯🇵 Оригинал (${activeRuOpt.jpSourceKind === 'animeon' ? 'AnimeOn 2.0' : 'CVH'})${qualitySuffix}`
+        ? activeRuOpt.jpSourceKind === 'kodik_sub'
+          ? `🇯🇵 Оригинал (RU сабы)${qualitySuffix}`
+          : `🇯🇵 Оригинал (${activeRuOpt.jpSourceKind === 'animeon' ? 'AnimeOn 2.0' : 'CVH'})${qualitySuffix}`
         : activeRuOpt.isDub
           ? `🎙 ${activeRuOpt.studio} (Дубляж)${qualitySuffix}`
           : `🎙 ${activeRuOpt.studio}${qualitySuffix}`;
@@ -3017,6 +3329,28 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           </Text>
         </TouchableOpacity>
 
+        {censorshipInfo.cutDiffSec > 5 && (
+          <TouchableOpacity
+            style={[
+              styles.pill,
+              styles.pillCensorship,
+              censorshipBannerOpen && styles.pillCensorshipActive,
+            ]}
+            onPress={(e) => {
+              e.stopPropagation?.();
+              if (censorshipTimerRef.current) {
+                clearTimeout(censorshipTimerRef.current);
+                censorshipTimerRef.current = null;
+              }
+              setCensorshipBannerOpen((v) => !v);
+            }}
+          >
+            <Text style={styles.pillCensorshipText}>
+              ✂ -{formatTime(censorshipInfo.cutDiffSec)}
+            </Text>
+          </TouchableOpacity>
+        )}
+
         {activeThemeSong && (
           <TouchableOpacity
             style={[
@@ -3070,7 +3404,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           {anime.titleRu}
         </Text>
         <View style={styles.epMetaRow}>
-          <Text style={styles.epSubtitle}>Серия {episode}</Text>
+          <Text style={styles.epSubtitle}>Серия {displayEpNumber}</Text>
           {currentEpMeta?.titleRu || currentEpMeta?.titleEn ? (
             <Text numberOfLines={1} style={styles.epTitleInline}>
               {currentEpMeta.titleRu || currentEpMeta.titleEn}
@@ -3096,7 +3430,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         }}
       >
         <Text style={styles.epListBtnText}>
-          ☰ Серии ({episode}/{totalEpisodes})
+          ☰ Серии ({displayEpNumber}/{unifiedTotalEpisodes})
         </Text>
       </TouchableOpacity>
 
@@ -3313,12 +3647,18 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         {/* On-demand fallback AnimeOn 2.0 WebView (ONLY for studios lacking 1080p in AniLibria & CVH) */}
         {visible && Platform.OS !== 'web' && animeonLoggedIn && aoSnifferReq ? (
           <AnimeOnStreamSniffer
-            key={`${anime?.malId || ''}-${episode}-${aoSnifferReq.requestKey}`}
+            key={`ao-${anime?.malId || ''}-${aoSnifferReq.requestKey}`}
             pageUrl={aoSnifferReq.pageUrl}
+            malId={anime?.malId}
+            aoAnimeId={aoSnifferReq.fallbackOption?.aoAnimeId}
+            trackName={aoSnifferReq.trackName}
             episode={episode}
             requestKey={aoSnifferReq.requestKey}
+            active={aoSnifferReq.active}
             expanded={aoSnifferReq.expanded}
-            onCloseExpanded={() => setAoSnifferReq(null)}
+            onCloseExpanded={() =>
+              setAoSnifferReq((prev) => (prev ? { ...prev, active: false, expanded: false } : null))
+            }
             onStatus={(txt) => setAoStatusText(txt)}
             onResolved={handleAoResolved}
             onError={handleAoError}
@@ -3942,6 +4282,139 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           </Pressable>
         )}
 
+        {/* Compact on-tap card when user clicks the ✂ -MM:SS pill (NEVER auto-opens or auto-switches) */}
+        {censorshipInfo.cutDiffSec > 5 &&
+          censorshipBannerOpen &&
+          !screenLocked &&
+          !isEmbedMode &&
+          activeDrawer === 'none' && (
+            <View
+              style={[
+                styles.censorshipCard,
+                {
+                  top: controlsVisible ? 68 : 16,
+                  left: androidLandPadLeft,
+                  right: androidLandPadRight,
+                },
+              ]}
+            >
+              <View style={styles.censorshipHeaderRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.censorshipTitle}>
+                    ✂ -{formatTime(censorshipInfo.cutDiffSec)} ({formatTime(censorshipInfo.effectiveActiveDur)} / {formatTime(censorshipInfo.uncutReferenceSec)})
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  style={styles.censorshipCloseBtn}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  onPress={(e) => {
+                    e.stopPropagation?.();
+                    if (censorshipTimerRef.current) {
+                      clearTimeout(censorshipTimerRef.current);
+                      censorshipTimerRef.current = null;
+                    }
+                    setCensorshipBannerOpen(false);
+                  }}
+                >
+                  <Text style={styles.censorshipCloseText}>✕</Text>
+                </TouchableOpacity>
+              </View>
+              <View style={styles.censorshipActionsRow}>
+                {censorshipInfo.uncutDubOpt && (
+                  <TouchableOpacity
+                    style={[styles.censorshipBtn, styles.censorshipBtnDub]}
+                    onPress={(e) => {
+                      e.stopPropagation?.();
+                      setCensorshipBannerOpen(false);
+                      setDubPeekBookmark(null);
+                      handleSelectRuVoiceRef.current?.(censorshipInfo.uncutDubOpt!, true, true);
+                    }}
+                  >
+                    <Text style={styles.censorshipBtnText}>
+                      🎙 {censorshipInfo.uncutDubOpt.studio}
+                    </Text>
+                  </TouchableOpacity>
+                )}
+                {censorshipInfo.bestUncutJpKind && (
+                  <>
+                    <TouchableOpacity
+                      style={[styles.censorshipBtn, styles.censorshipBtnAccent]}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        handlePeekUncutScene(true);
+                      }}
+                    >
+                      <Text style={styles.censorshipBtnText}>
+                        ✂ JP + сабы
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.censorshipBtn}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        handlePeekUncutScene(false);
+                      }}
+                    >
+                      <Text style={styles.censorshipBtnText}>🇯🇵 Вся серия JP</Text>
+                    </TouchableOpacity>
+                  </>
+                )}
+              </View>
+            </View>
+          )}
+
+        {/* Floating Return-to-Dub Pill while peeking an uncut scene in JP + RU subs */}
+        {dubPeekBookmark && !screenLocked && activeDrawer === 'none' && (() => {
+          const remSec = Math.max(0, Math.ceil(dubPeekBookmark.peekEndSec - currentTimeSec));
+          return (
+            <View
+              style={[
+                styles.peekReturnWrap,
+                {
+                  top: controlsVisible ? 68 : 16,
+                  right: androidLandPadRight,
+                },
+              ]}
+            >
+              <TouchableOpacity
+                style={styles.peekReturnBtn}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  handleReturnFromPeekToDub();
+                }}
+              >
+                <Text style={styles.peekReturnText}>
+                  {dubPeekBookmark.autoReturn && remSec > 0
+                    ? `↩ В дубляж (${formatTime(dubPeekBookmark.returnTimeSec)}) · авто ${formatTime(remSec)}`
+                    : `↩ В дубляж ${dubPeekBookmark.studioLabel} (${formatTime(dubPeekBookmark.returnTimeSec)})`}
+                </Text>
+              </TouchableOpacity>
+              {dubPeekBookmark.autoReturn && (
+                <TouchableOpacity
+                  style={styles.peekDismissBtn}
+                  hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                  onPress={(e) => {
+                    e.stopPropagation?.();
+                    setDubPeekBookmark((prev) => (prev ? { ...prev, autoReturn: false } : null));
+                  }}
+                >
+                  <Text style={styles.peekStopAutoText}>Стоп авто</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                style={styles.peekDismissBtn}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  setDubPeekBookmark(null);
+                }}
+              >
+                <Text style={styles.peekReturnText}>✕</Text>
+              </TouchableOpacity>
+            </View>
+          );
+        })()}
+
         {/* Now Playing OP/ED Card (auto-shows ONCE per unique song ID, reopen anytime via ♪ chip after CC Сабы) */}
         {activeThemeSong && nowPlayingPopupVisible && !screenLocked && !isEmbedMode && (
           <View
@@ -4457,26 +4930,26 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           <View style={styles.drawer}>
             <View style={styles.drawerHeader}>
               <Text style={styles.drawerTitle}>
-                {seasonList.length >= 2 && seasonInfo
-                  ? `Сезон ${seasonInfo.currentSeasonNumber} · Выбор серии (${totalEpisodes})`
-                  : `Выбор серии (${totalEpisodes})`}
+                {groupedSeasons.length >= 2 && seasonInfo
+                  ? `Сезон ${seasonInfo.currentSeasonNumber} · Выбор серии (${unifiedTotalEpisodes})`
+                  : `Выбор серии (${unifiedTotalEpisodes})`}
               </Text>
               <TouchableOpacity onPress={() => setActiveDrawer('none')}>
                 <Text style={styles.drawerClose}>Закрыть ✕</Text>
               </TouchableOpacity>
             </View>
-            {seasonList.length >= 2 && onAdvanceToNextSeason && seasonInfo && (
+            {seasonList.length >= 2 && onAdvanceToNextSeason && seasonInfo && groupedSeasons.length >= 2 && (
               <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
                 contentContainerStyle={styles.seasonDrawerRow}
                 style={styles.seasonDrawerScroll}
               >
-                {seasonList.map((node, idx) => {
-                  const isCurrentSeason = node.malId === anime?.malId;
+                {groupedSeasons.map((group) => {
+                  const isCurrentSeason = group.parts.some((p) => p.malId === anime?.malId);
                   return (
                     <TouchableOpacity
-                      key={`player-season-${node.malId}`}
+                      key={`player-season-g-${group.primaryNode.malId}`}
                       style={[
                         styles.seasonDrawerChip,
                         isCurrentSeason && styles.seasonDrawerChipActive,
@@ -4488,7 +4961,12 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                         setCurrentTimeSec(0);
                         lastSavedSecRef.current = 0;
                         setPlaying(true);
-                        onAdvanceToNextSeason(node.malId, idx + 1, seasonInfo, node);
+                        onAdvanceToNextSeason(
+                          group.primaryNode.malId,
+                          group.seasonNumber,
+                          seasonInfo,
+                          group.primaryNode
+                        );
                       }}
                     >
                       <Text
@@ -4497,49 +4975,145 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                           isCurrentSeason && styles.seasonDrawerChipTextActive,
                         ]}
                       >
-                        Сезон {idx + 1}
+                        Сезон {group.seasonNumber}
                       </Text>
                     </TouchableOpacity>
                   );
                 })}
               </ScrollView>
             )}
-            <ScrollView style={styles.drawerScroll}>
-              <View style={styles.epDrawerGrid}>
-                {Array.from({ length: totalEpisodes }, (_, i) => i + 1).map((epNum) => {
-                  const active = epNum === episode;
-                  const isFiller = fillerSet.has(epNum);
-                  return (
-                    <TouchableOpacity
-                      key={epNum}
-                      style={[
-                        styles.epDrawerItem,
-                        isFiller && styles.epDrawerItemFiller,
-                        active && styles.epDrawerItemActive,
-                      ]}
-                      onPress={() => {
-                        setActiveDrawer('none');
-                        if (epNum !== episode) onChangeEpisode(epNum);
-                      }}
-                    >
-                      <View style={styles.epDrawerItemRow}>
+            {totalEpisodes > 120 && !unifiedDrawerEpisodes && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.seasonDrawerRow}
+                style={styles.seasonDrawerScroll}
+              >
+                {Array.from(
+                  { length: Math.ceil(totalEpisodes / 100) },
+                  (_, rIdx) => {
+                    const fromEp = rIdx * 100 + 1;
+                    const toEp = Math.min(totalEpisodes, (rIdx + 1) * 100);
+                    const maxIdx = Math.max(0, Math.ceil(totalEpisodes / 100) - 1);
+                    const activeRng = rIdx === Math.min(epDrawerRangeIdx, maxIdx);
+                    return (
+                      <TouchableOpacity
+                        key={`pl-rng-${fromEp}`}
+                        style={[
+                          styles.seasonDrawerChip,
+                          activeRng && styles.seasonDrawerChipActive,
+                        ]}
+                        onPress={() => setEpDrawerRangeIdx(rIdx)}
+                      >
                         <Text
                           style={[
-                            styles.epDrawerItemText,
-                            active && styles.epDrawerItemTextActive,
+                            styles.seasonDrawerChipText,
+                            activeRng && styles.seasonDrawerChipTextActive,
                           ]}
                         >
-                          Серия {epNum}
+                          {fromEp}–{toEp}
                         </Text>
-                        {isFiller && (
-                          <View style={styles.epFillerMiniBadge}>
-                            <Text style={styles.epFillerMiniBadgeText}>F</Text>
+                      </TouchableOpacity>
+                    );
+                  }
+                )}
+              </ScrollView>
+            )}
+            <ScrollView style={styles.drawerScroll}>
+              <View style={styles.epDrawerGrid}>
+                {unifiedDrawerEpisodes && unifiedTotalEpisodes <= 120
+                  ? unifiedDrawerEpisodes.map((entry) => {
+                      const active = entry.isCurrentPart && entry.localEp === episode;
+                      const isFiller = entry.isCurrentPart && fillerSet.has(entry.localEp);
+                      return (
+                        <TouchableOpacity
+                          key={`pl-u-${entry.part.malId}-${entry.localEp}`}
+                          style={[
+                            styles.epDrawerItem,
+                            isFiller && styles.epDrawerItemFiller,
+                            active && styles.epDrawerItemActive,
+                          ]}
+                          onPress={() => {
+                            setActiveDrawer('none');
+                            if (entry.isCurrentPart) {
+                              if (entry.localEp !== episode) onChangeEpisode(entry.localEp);
+                            } else if (onAdvanceToNextSeason && seasonInfo && currentSeasonGroup) {
+                              setResumePositionSec(0);
+                              setCurrentTimeSec(0);
+                              lastSavedSecRef.current = 0;
+                              setPlaying(true);
+                              onAdvanceToNextSeason(
+                                entry.part.malId,
+                                currentSeasonGroup.seasonNumber,
+                                seasonInfo,
+                                entry.part,
+                                entry.localEp
+                              );
+                            }
+                          }}
+                        >
+                          <View style={styles.epDrawerItemRow}>
+                            <Text
+                              style={[
+                                styles.epDrawerItemText,
+                                active && styles.epDrawerItemTextActive,
+                              ]}
+                            >
+                              Серия {entry.globalEp}
+                            </Text>
+                            {isFiller && (
+                              <View style={styles.epFillerMiniBadge}>
+                                <Text style={styles.epFillerMiniBadgeText}>F</Text>
+                              </View>
+                            )}
                           </View>
-                        )}
-                      </View>
-                    </TouchableOpacity>
-                  );
-                })}
+                        </TouchableOpacity>
+                      );
+                    })
+                  : (() => {
+                      const maxIdx = Math.max(0, Math.ceil(totalEpisodes / 100) - 1);
+                      const safeIdx = totalEpisodes > 120 ? Math.min(epDrawerRangeIdx, maxIdx) : 0;
+                      const fromEp = totalEpisodes > 120 ? safeIdx * 100 + 1 : 1;
+                      const toEp =
+                        totalEpisodes > 120
+                          ? Math.min(totalEpisodes, (safeIdx + 1) * 100)
+                          : totalEpisodes;
+                      const count = Math.max(0, toEp - fromEp + 1);
+                      return Array.from({ length: count }, (_, i) => fromEp + i);
+                    })().map((epNum) => {
+                      const active = epNum === episode;
+                      const isFiller = fillerSet.has(epNum);
+                      return (
+                        <TouchableOpacity
+                          key={epNum}
+                          style={[
+                            styles.epDrawerItem,
+                            isFiller && styles.epDrawerItemFiller,
+                            active && styles.epDrawerItemActive,
+                          ]}
+                          onPress={() => {
+                            setActiveDrawer('none');
+                            if (epNum !== episode) onChangeEpisode(epNum);
+                          }}
+                        >
+                          <View style={styles.epDrawerItemRow}>
+                            <Text
+                              style={[
+                                styles.epDrawerItemText,
+                                active && styles.epDrawerItemTextActive,
+                              ]}
+                            >
+                              Серия {epNum}
+                            </Text>
+                            {isFiller && (
+                              <View style={styles.epFillerMiniBadge}>
+                                <Text style={styles.epFillerMiniBadgeText}>F</Text>
+                              </View>
+                            )}
+                          </View>
+                        </TouchableOpacity>
+                      );
+                    })}
               </View>
             </ScrollView>
           </View>
@@ -4551,18 +5125,23 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
           const ruOtherOptions = ruVoiceOptions.filter((o) => !o.isOriginalJp && !o.isDub);
           const jpCvhOpt = ruVoiceOptions.find((o) => o.isOriginalJp && o.jpSourceKind === 'cvh');
           const jpAoOpt = ruVoiceOptions.find((o) => o.isOriginalJp && o.jpSourceKind === 'animeon');
+          const jpKodikSubOpt = ruVoiceOptions.find(
+            (o) => o.isOriginalJp && o.jpSourceKind === 'kodik_sub'
+          );
           const hasEn = availableAudioKeys.includes('EN');
           const hasJp = availableAudioKeys.includes('JP');
           const aoFallbackOpt =
             Platform.OS !== 'web' && animeonLoggedIn
               ? ruVoiceOptions.find((o) => Boolean(o.aoTrackName && o.aoPageUrl))
               : undefined;
+          const refDurDrawer = censorshipInfo.uncutReferenceSec;
+          const cutDiffDrawer = censorshipInfo.cutDiffSec;
 
           return (
             <View style={styles.drawer}>
               <View style={styles.drawerHeader}>
                 <Text style={styles.drawerTitle}>
-                  🎙 Озвучка • Серия {episode}
+                  🎙 Озвучка • Серия {displayEpNumber}
                 </Text>
                 <TouchableOpacity onPress={() => setActiveDrawer('none')}>
                   <Text style={styles.drawerClose}>Закрыть ✕</Text>
@@ -4587,12 +5166,17 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                       style={[styles.aoStatusBtn, styles.aoStatusBtnAccent]}
                       onPress={() => {
                         setActiveDrawer('none');
+                        const curReqManual = aoSnifferReqRef.current;
                         setAoSnifferReq({
                           pageUrl: aoFallbackOpt.aoPageUrl!,
                           trackName: aoFallbackOpt.aoTrackName!,
                           fallbackOption: aoFallbackOpt,
+                          active: true,
                           expanded: true,
-                          requestKey: Date.now(),
+                          requestKey:
+                            curReqManual && curReqManual.pageUrl === aoFallbackOpt.aoPageUrl
+                              ? curReqManual.requestKey
+                              : Date.now(),
                         });
                       }}
                     >
@@ -4600,6 +5184,41 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                     </TouchableOpacity>
                   </View>
                 )}
+
+                {/* Compact bar shown ONLY when the active stream is shorter than full length */}
+                {censorshipInfo.isRuVoicePlaying && cutDiffDrawer > 5 && (() => {
+                  const hasJpOrSub = Boolean(censorshipInfo.bestUncutJpKind);
+                  const hasUncutDub = Boolean(censorshipInfo.uncutDubOpt);
+                  return (
+                    <View style={[styles.aoStatusBar, styles.censorshipDrawerBar]}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.aoStatusBarTitle}>
+                          ✂ -{formatTime(cutDiffDrawer)} ({formatTime(censorshipInfo.effectiveActiveDur)} / {formatTime(refDurDrawer)})
+                        </Text>
+                      </View>
+                      {hasUncutDub && censorshipInfo.uncutDubOpt && (
+                        <TouchableOpacity
+                          style={[styles.aoStatusBtn, styles.aoStatusBtnAccent]}
+                          onPress={() => {
+                            setActiveDrawer('none');
+                            setDubPeekBookmark(null);
+                            handleSelectRuVoice(censorshipInfo.uncutDubOpt!, true, true);
+                          }}
+                        >
+                          <Text style={styles.aoStatusBtnText}>{censorshipInfo.uncutDubOpt.studio}</Text>
+                        </TouchableOpacity>
+                      )}
+                      {hasJpOrSub && (
+                        <TouchableOpacity
+                          style={[styles.aoStatusBtn, !hasUncutDub && styles.aoStatusBtnAccent]}
+                          onPress={() => handlePeekUncutScene(true)}
+                        >
+                          <Text style={styles.aoStatusBtnText}>JP + Сабы</Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                  );
+                })()}
 
                 {/* 1. РУССКИЙ ДУБЛЯЖ */}
                 {ruDubOptions.length > 0 && (
@@ -4636,6 +5255,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                                 ? `${opt.player} (720p) • AnimeOn 1080p на Android`
                                 : `${opt.player} (720p) • войдите в AnimeOn (1080p)`
                               : opt.player;
+                        const optDur = censorshipProbe?.durationsByOptionId?.[opt.id] || 0;
+                        const optIsCut =
+                          optDur > 300 && refDurDrawer > 600 && refDurDrawer - optDur > 5;
                         return (
                           <TouchableOpacity
                             key={opt.id}
@@ -4648,6 +5270,11 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                               <Text style={styles.ruVoicePlayerText}>{subLabel}</Text>
                             </View>
                             <View style={styles.ruVoiceBadges}>
+                              {optIsCut && (
+                                <View style={styles.cutBadge}>
+                                  <Text style={styles.cutBadgeText}>✂ {formatTime(optDur)}</Text>
+                                </View>
+                              )}
                               {has1080 && (
                                 <View style={styles.hdBadge}>
                                   <Text style={styles.hdBadgeText}>1080p</Text>
@@ -4689,8 +5316,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                   </View>
                 )}
 
-                {/* 3. ЯПОНСКИЙ ОРИГИНАЛ (Anikoto + CVH 1080p + AnimeOn 2.0 1080p) */}
-                {(hasJp || Boolean(jpCvhOpt) || Boolean(jpAoOpt)) && (
+                {/* 3. ЯПОНСКИЙ ОРИГИНАЛ (Anikoto + CVH 1080p + AnimeOn 2.0 1080p + Kodik RU сабы) */}
+                {(hasJp || Boolean(jpCvhOpt) || Boolean(jpAoOpt) || Boolean(jpKodikSubOpt)) && (
                   <View style={styles.voiceSection}>
                     <Text style={styles.voiceSectionTitle}>🇯🇵 ОРИГИНАЛ</Text>
                     <View style={styles.ruVoiceList}>
@@ -4787,6 +5414,36 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                           </View>
                         </TouchableOpacity>
                       )}
+                      {jpKodikSubOpt && (
+                        <TouchableOpacity
+                          style={[
+                            styles.ruVoiceRow,
+                            selectedAudio === 'RU' && selectedRuVoiceId === jpKodikSubOpt.id && styles.ruVoiceRowActive,
+                          ]}
+                          disabled={Boolean(resolvingRuStreamId)}
+                          onPress={async () => {
+                            if (anime) {
+                              userExplicitAudioEpRef.current = `${anime.malId}:${episode}`;
+                              preferredAudioRef.current = 'JP';
+                              savePreferredAudioForAnime(anime.malId, 'JP').catch(() => {});
+                            }
+                            setSubtitlesEnabled(false);
+                            await handleSelectRuVoice(jpKodikSubOpt, true, false);
+                          }}
+                        >
+                          <View style={styles.ruVoiceRowMeta}>
+                            <Text style={styles.ruVoiceStudioText}>{jpKodikSubOpt.studio}</Text>
+                            <Text style={styles.ruVoicePlayerText}>Kodik HLS</Text>
+                          </View>
+                          <View style={styles.ruVoiceBadges}>
+                            {resolvingRuStreamId === jpKodikSubOpt.id ? (
+                              <ActivityIndicator size="small" color="#FFFFFF" />
+                            ) : selectedAudio === 'RU' && selectedRuVoiceId === jpKodikSubOpt.id ? (
+                              <Text style={styles.ruVoiceActiveMark}>✓</Text>
+                            ) : null}
+                          </View>
+                        </TouchableOpacity>
+                      )}
                     </View>
                   </View>
                 )}
@@ -4832,6 +5489,9 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                                   ? `${opt.player} (720p) • AnimeOn 1080p на Android`
                                   : `${opt.player} (720p) • войдите в AnimeOn (1080p)`
                                 : opt.player;
+                          const optDur = censorshipProbe?.durationsByOptionId?.[opt.id] || 0;
+                          const optIsCut =
+                            optDur > 300 && refDurDrawer > 600 && refDurDrawer - optDur > 5;
                           return (
                             <TouchableOpacity
                               key={opt.id}
@@ -4844,6 +5504,11 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                                 <Text style={styles.ruVoicePlayerText}>{subLabel}</Text>
                               </View>
                               <View style={styles.ruVoiceBadges}>
+                                {optIsCut && (
+                                  <View style={styles.cutBadge}>
+                                    <Text style={styles.cutBadgeText}>✂ {formatTime(optDur)}</Text>
+                                  </View>
+                                )}
                                 {has1080 && (
                                   <View style={styles.hdBadge}>
                                     <Text style={styles.hdBadgeText}>1080p</Text>
@@ -6266,5 +6931,142 @@ const styles = StyleSheet.create({
   },
   nowPlayingBtnMissingText: {
     color: '#FCA5A5',
+  },
+  pillCensorship: {
+    backgroundColor: 'rgba(245, 158, 11, 0.2)',
+    borderColor: 'rgba(245, 158, 11, 0.72)',
+  },
+  pillCensorshipActive: {
+    backgroundColor: 'rgba(245, 158, 11, 0.36)',
+  },
+  pillCensorshipText: {
+    color: '#FDE68A',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  censorshipCard: {
+    position: 'absolute',
+    maxWidth: 520,
+    backgroundColor: 'rgba(17, 15, 24, 0.94)',
+    borderWidth: 1,
+    borderColor: 'rgba(245, 158, 11, 0.65)',
+    borderRadius: 12,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    gap: 8,
+    zIndex: 34,
+  },
+  censorshipHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  censorshipTitle: {
+    color: '#FDE68A',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  censorshipSub: {
+    color: '#CBD5E1',
+    fontSize: 11.5,
+    marginTop: 2,
+  },
+  censorshipCloseBtn: {
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+  },
+  censorshipCloseText: {
+    color: '#CBD5E1',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  censorshipActionsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 7,
+  },
+  censorshipBtn: {
+    backgroundColor: 'rgba(255, 255, 255, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.22)',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  censorshipBtnDub: {
+    backgroundColor: 'rgba(139, 92, 246, 0.4)',
+    borderColor: COLORS.accent,
+  },
+  censorshipBtnAccent: {
+    backgroundColor: 'rgba(245, 158, 11, 0.28)',
+    borderColor: 'rgba(245, 158, 11, 0.8)',
+  },
+  censorshipBtnText: {
+    color: '#FFFFFF',
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  censorshipDrawerBar: {
+    backgroundColor: 'rgba(245, 158, 11, 0.14)',
+    borderColor: 'rgba(245, 158, 11, 0.65)',
+  },
+  peekReturnWrap: {
+    position: 'absolute',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(139, 92, 246, 0.92)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.3)',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    zIndex: 34,
+  },
+  peekReturnBtn: {
+    paddingRight: 4,
+  },
+  peekDismissBtn: {
+    paddingLeft: 4,
+    borderLeftWidth: 1,
+    borderLeftColor: 'rgba(255, 255, 255, 0.28)',
+  },
+  peekReturnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  peekStopAutoText: {
+    color: '#EDE9FE',
+    fontSize: 11,
+    fontWeight: '700',
+    paddingHorizontal: 3,
+  },
+  uncutBadge: {
+    backgroundColor: 'rgba(34, 197, 94, 0.2)',
+    borderWidth: 1,
+    borderColor: 'rgba(34, 197, 94, 0.65)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 5,
+  },
+  uncutBadgeText: {
+    color: '#86EFAC',
+    fontSize: 9.5,
+    fontWeight: '900',
+    letterSpacing: 0.3,
+  },
+  cutBadge: {
+    backgroundColor: 'rgba(245, 158, 11, 0.22)',
+    borderWidth: 1,
+    borderColor: 'rgba(245, 158, 11, 0.72)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 5,
+  },
+  cutBadgeText: {
+    color: '#FDE68A',
+    fontSize: 10,
+    fontWeight: '800',
   },
 });

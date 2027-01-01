@@ -168,34 +168,61 @@ async function fetchFillerEpisodesDirect(
 async function translateTitlesBatchDirect(titles: string[]): Promise<string[]> {
   if (!titles.length) return [];
   const out = [...titles];
-  const CHUNK = 35;
+  const CHUNK = 30;
+  const tasks: Array<Promise<void>> = [];
+
   for (let i = 0; i < titles.length; i += CHUNK) {
-    const slice = titles.slice(i, i + CHUNK).map((t) => String(t || '').replace(/\r?\n/g, ' ').trim());
+    const startIdx = i;
+    const slice = titles
+      .slice(startIdx, startIdx + CHUNK)
+      .map((t) => String(t || '').replace(/\r?\n/g, ' ').trim());
     const joined = slice.join('\n');
     if (!joined.trim()) continue;
-    try {
-      const r = await fetchWithTimeout(
-        `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ru&dt=t&q=${encodeURIComponent(joined)}`,
-        { headers: { Accept: 'application/json' } },
-        5000
-      );
-      if (!r.ok) continue;
-      const j = await r.json();
-      const fullText = Array.isArray(j?.[0])
-        ? j[0].map((seg: any) => (seg && seg[0] ? String(seg[0]) : '')).join('')
-        : '';
-      const lines = fullText.split('\n');
-      if (lines.length === slice.length) {
-        for (let k = 0; k < slice.length; k++) {
-          const translated = String(lines[k] || '').trim();
-          if (translated) out[i + k] = translated;
+    tasks.push(
+      (async () => {
+        try {
+          const r = await fetchWithTimeout(
+            `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ru&dt=t&q=${encodeURIComponent(joined)}`,
+            { headers: { Accept: 'application/json' } },
+            2800
+          );
+          if (!r.ok) return;
+          const j = await r.json();
+          const fullText = Array.isArray(j?.[0])
+            ? j[0].map((seg: any) => (seg && seg[0] ? String(seg[0]) : '')).join('')
+            : '';
+          const lines = fullText.split('\n');
+          if (lines.length === slice.length) {
+            for (let k = 0; k < slice.length; k++) {
+              const translated = String(lines[k] || '').trim();
+              if (translated) out[startIdx + k] = translated;
+            }
+          }
+        } catch {
+          // Keep original English titles on failure
         }
-      }
-    } catch {
-      // Keep original English titles on failure
-    }
+      })()
+    );
   }
+
+  await Promise.all(tasks);
   return out;
+}
+
+function applyKnownFillers(meta: AnimeEpisodeMeta): AnimeEpisodeMeta {
+  const known = getKnownFillerEpisodes(meta.malId);
+  if (!known || known.length === 0) return meta;
+  const mergedSet = new Set<number>([...(meta.fillerEpisodes || []), ...known]);
+  const mergedList = Array.from(mergedSet).sort((a, b) => a - b);
+  const episodes = (meta.episodes || []).map((e) => ({
+    ...e,
+    isFiller: mergedSet.has(e.episode),
+  }));
+  return {
+    ...meta,
+    fillerEpisodes: mergedList,
+    episodes,
+  };
 }
 
 export async function fetchAnimeEpisodeMeta(params: {
@@ -207,12 +234,12 @@ export async function fetchAnimeEpisodeMeta(params: {
   serverUrl?: string;
 }): Promise<AnimeEpisodeMeta> {
   const cleanMalId = String(params.malId || '').trim();
-  const empty: AnimeEpisodeMeta = {
+  const empty: AnimeEpisodeMeta = applyKnownFillers({
     malId: cleanMalId,
     totalPlanned: Math.max(0, Number(params.totalEpisodes || 0)),
     episodes: [],
     fillerEpisodes: [],
-  };
+  });
   if (!cleanMalId) return empty;
 
   const cached = episodeMetaCache.get(cleanMalId);
@@ -233,12 +260,12 @@ export async function fetchAnimeEpisodeMeta(params: {
       if (r.ok) {
         const j = await r.json();
         if (j && Array.isArray(j.episodes)) {
-          const data: AnimeEpisodeMeta = {
+          const data: AnimeEpisodeMeta = applyKnownFillers({
             malId: cleanMalId,
             totalPlanned: Number(j.totalPlanned || params.totalEpisodes || j.episodes.length || 0),
             episodes: j.episodes as EpisodeMetaEntry[],
             fillerEpisodes: Array.isArray(j.fillerEpisodes) ? j.fillerEpisodes : [],
-          };
+          });
           episodeMetaCache.set(cleanMalId, { ts: Date.now(), data });
           return data;
         }

@@ -6,6 +6,30 @@ const ruVoiceListCache = new Map<string, { ts: number; options: RuVoiceOption[] 
 const ruVoiceInFlight = new Map<string, Promise<RuVoiceOption[]>>();
 const RU_VOICE_CACHE_TTL_MS = 15 * 60 * 1000;
 const RU_VOICE_EMPTY_TTL_MS = 90 * 1000;
+const SOURCE_META_CACHE_TTL_MS = 10 * 60 * 1000;
+const anilibriaReleaseCache = new Map<string, { ts: number; detail: any | null }>();
+const animeonInfoCache = new Map<string, { ts: number; info: any | null }>();
+const yaniVideosCache = new Map<string, { ts: number; videos: any[]; hasFullDub: boolean }>();
+
+export function getSharedYaniId(malId: string): string {
+  return yaniIdCache.get(String(malId || '').trim()) || '';
+}
+
+export function setSharedYaniId(malId: string, yaniId: string): void {
+  const k = String(malId || '').trim();
+  const v = String(yaniId || '').trim();
+  if (k && v) yaniIdCache.set(k, v);
+}
+
+export function getSharedYaniVideos(malId: string): any[] | null {
+  const k = String(malId || '').trim();
+  if (!k) return null;
+  const cached = yaniVideosCache.get(k);
+  if (cached && Date.now() - cached.ts < SOURCE_META_CACHE_TTL_MS) {
+    return cached.videos;
+  }
+  return null;
+}
 
 export function getCachedRuVoiceOptions(
   malId: string,
@@ -132,10 +156,10 @@ async function fetchYaniHasFullDubNative(malId: string, yaniId: string): Promise
     return yaniFullDubCache.get(key) === true;
   }
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 2500) : null;
   try {
     const r = await fetch(`https://api.yani.tv/anime/${encodeURIComponent(String(yaniId))}`, {
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', 'X-Application': 'aniflow' },
       ...(ctrl ? { signal: ctrl.signal } : {}),
     });
     if (!r.ok) {
@@ -193,7 +217,7 @@ export async function fetchIsOfficialRuLicense(malId: string): Promise<boolean> 
     const res = await fetchWithTimeout(
       `https://shikimori.io/api/animes/${encodeURIComponent(key)}`,
       { headers: { Accept: 'application/json', 'User-Agent': 'AniFlow/1.0' } },
-      2500
+      1800
     );
     if (!res.ok) {
       officialRuLicenseCache.set(key, false);
@@ -211,12 +235,19 @@ export async function fetchIsOfficialRuLicense(malId: string): Promise<boolean> 
   }
 }
 
+const UNCENSORED_TAG_RE = /без\s*цензур|uncensored|\bbd\b|blu-?ray/i;
+const CENSORED_TAG_RE = /цензур|censored|\btv\b.*ценз/i;
+const OFFICIAL_DUB_PARTNER_RE =
+  /\bdeep\b|wakanim|crunchyroll|дубляжная|force\s*media|flarrow|реанимедиа|reanimedia|red\s*head\s*sound|\brhs\b|пифагор|мосфильм|невафильм|кинопоиск|амедиатека/i;
+const HYBRID_CONNECTOR_RE = /(?:\s*(?:&|\+|\/)\s*|\s+(?:x|х|и|feat\.?|with)\s+)/i;
+
 export function classifyAndScoreRuStudio(
   rawDubbing: string,
   ctx?: RuStudioClassifyContext
 ): {
   studio: string;
   isDub: boolean;
+  isUncensoredDub: boolean;
   priorityScore: number;
   cvhVoiceTypeKnown?: boolean;
 } {
@@ -233,6 +264,8 @@ export function classifyAndScoreRuStudio(
     /amazing\s*dubbing|anilibria|анилибрия|anidub|dream\s*cast|shiza|anistar|animevost|animedia|onwave|anibaza|anifilm|anirise|anilot|anifame|aniplague|kansai|youkai|dubclub|tvshows|\b2x2\b|\bjam\b|winmedia|hdrezka|bebradub|fumodub|freedub|kriodub|2d-dub|nomi\s*dub|бубняж|комната\s*диди|кладбище\s*топовых/i.test(
       raw
     );
+  const isHybridOfficialDub =
+    OFFICIAL_DUB_PARTNER_RE.test(raw) && HYBRID_CONNECTOR_RE.test(raw) && isKnownVoiceover;
   const isAlwaysDubStudio =
     /flarrow|crunchyroll|реанимедиа|reanimedia|мосфильм|невафильм|пифагор|red\s*head\s*sound|\brhs\b|force\s*media|дубляжная|\bdeep\b|рудуб|rudub|кириллица|искусство\s*дубляжа|св-дубль|арк-тв/i.test(
       raw
@@ -248,11 +281,16 @@ export function classifyAndScoreRuStudio(
     isDub = true;
     cvhVoiceTypeKnown = true;
   } else if (/многоголос|закадр|одноголос|двухголос|любительск/i.test(cvhType)) {
-    isDub = isExplicitDub;
+    isDub = isExplicitDub || isHybridOfficialDub;
     cvhVoiceTypeKnown = true;
   } else {
-    isDub = isExplicitDub || (!isKnownVoiceover && (isAlwaysDubStudio || isStudioBandDub || isAmberDub));
+    isDub =
+      isExplicitDub ||
+      isHybridOfficialDub ||
+      (!isKnownVoiceover && (isAlwaysDubStudio || isStudioBandDub || isAmberDub));
   }
+
+  const isUncensoredDub = Boolean(isDub && (isHybridOfficialDub || UNCENSORED_TAG_RE.test(raw)));
 
   let score = 100;
   if (isDub) {
@@ -261,6 +299,7 @@ export function classifyAndScoreRuStudio(
     else if (/flarrow|реанимедиа|reanimedia/i.test(raw)) score = 1150;
     else if (/crunchyroll/i.test(raw)) score = 1130;
     else if (/red\s*head\s*sound|\brhs\b|мосфильм|невафильм|пифагор/i.test(raw)) score = 1110;
+    else if (isHybridOfficialDub) score = 1105;
     else if (/\bamber\b|амбер/i.test(raw)) score = 1095;
     else if (/дубляжная|force\s*media|\bdeep\b/i.test(raw)) score = 1080;
     else score = 1020;
@@ -291,7 +330,10 @@ export function classifyAndScoreRuStudio(
     }
   }
 
-  return { studio, isDub, priorityScore: score, cvhVoiceTypeKnown };
+  if (UNCENSORED_TAG_RE.test(raw)) score += 35;
+  else if (CENSORED_TAG_RE.test(raw)) score -= 35;
+
+  return { studio, isDub, isUncensoredDub, priorityScore: score, cvhVoiceTypeKnown };
 }
 
 function getApiBase(serverUrl?: string): string {
@@ -333,12 +375,17 @@ function scoreAnilibriaCandidate(
         bestTextScore = Math.max(bestTextScore, 100);
         continue;
       }
-      if (c.startsWith(q + ' ') || q.startsWith(c + ' ')) {
+      const cWordsArr = c.split(' ').filter((w) => w.length >= 2);
+      if (c.startsWith(q + ' ') && qWords.length >= 2) {
         bestTextScore = Math.max(bestTextScore, 65);
         continue;
       }
-      if (qWords.length > 0) {
-        const cWords = new Set(c.split(' ').filter((w) => w.length >= 2));
+      if (q.startsWith(c + ' ') && cWordsArr.length >= 2) {
+        bestTextScore = Math.max(bestTextScore, 65);
+        continue;
+      }
+      if (qWords.length >= 2) {
+        const cWords = new Set(cWordsArr);
         let hits = 0;
         for (const w of qWords) {
           if (cWords.has(w)) hits += 1;
@@ -346,7 +393,7 @@ function scoreAnilibriaCandidate(
         const ratio = hits / qWords.length;
         if (hits === qWords.length) {
           bestTextScore = Math.max(bestTextScore, 75);
-        } else if (ratio >= 0.75 && qWords.length >= 2) {
+        } else if (ratio >= 0.75) {
           bestTextScore = Math.max(bestTextScore, 50);
         }
       }
@@ -365,16 +412,65 @@ function scoreAnilibriaCandidate(
 }
 
 async function fetchAnilibriaEpisodeOption(params: {
+  malId?: string;
   episode: number;
   titleRu?: string;
   titleEn?: string;
   titleRomaji?: string;
   year?: number | null;
 }): Promise<RuVoiceOption[]> {
+  const buildResultFromDetail = (detail: any): RuVoiceOption[] => {
+    if (!detail) return [];
+    const relId = detail.id;
+    const episodes = Array.isArray(detail?.episodes) ? detail.episodes : [];
+    const alEpCount = episodes.length;
+    const ep = episodes.find((e: any) => Number(e?.ordinal) === params.episode);
+    if (!ep) return [];
+    const directVariants: VideoStreamVariant[] = [];
+    if (ep.hls_1080) {
+      directVariants.push({ quality: '1080p', height: 1080, url: ep.hls_1080, type: 'hls' });
+    }
+    if (ep.hls_720) {
+      directVariants.push({ quality: '720p', height: 720, url: ep.hls_720, type: 'hls' });
+    }
+    if (ep.hls_480) {
+      directVariants.push({ quality: '480p', height: 480, url: ep.hls_480, type: 'hls' });
+    }
+    if (directVariants.length === 0) return [];
+    const cls = classifyAndScoreRuStudio('Озвучка AniLibria');
+    const has1080 = directVariants.some((v) => (v.height || 0) >= 1080);
+    return [
+      {
+        id: `anilibria-${relId}-${params.episode}`,
+        studio: cls.studio,
+        rawDubbing: 'Озвучка AniLibria',
+        player: has1080 ? 'AniLibria 1080p HLS' : 'AniLibria HLS',
+        embedUrl: `direct:${directVariants[0].url}`,
+        directVariants,
+        maxHeight: Math.max(...directVariants.map((v) => v.height || 0)),
+        isDub: false,
+        priorityScore: cls.priorityScore,
+        ...(alEpCount > 0 ? { episodeCount: alEpCount } : {}),
+      },
+    ];
+  };
+
   const queries = [params.titleRu, params.titleEn, params.titleRomaji]
     .map((q) => (q || '').trim())
-    .filter((q, i, a) => Boolean(q) && a.indexOf(q) === i);
+    .filter((q, i, a) => Boolean(q) && a.indexOf(q) === i)
+    .slice(0, 2);
+  const relCacheKey =
+    String(params.malId || '').trim() || normalizeMatchTitle(queries[0] || '');
+
+  if (relCacheKey) {
+    const cachedRel = anilibriaReleaseCache.get(relCacheKey);
+    if (cachedRel && Date.now() - cachedRel.ts < SOURCE_META_CACHE_TTL_MS) {
+      return buildResultFromDetail(cachedRel.detail);
+    }
+  }
+
   const bases = getOrderedAnilibriaBases();
+  let anySearchResponded = false;
 
   for (const q of queries) {
     let searchBase: string | null = null;
@@ -384,7 +480,7 @@ async function fetchAnilibriaEpisodeOption(params: {
         const sRes = await fetchWithTimeout(
           `${base}/app/search/releases?query=${encodeURIComponent(q)}`,
           { headers: { Accept: 'application/json' } },
-          4500
+          3200
         );
         if (!sRes.ok) {
           if (sRes.status >= 500) continue;
@@ -392,6 +488,7 @@ async function fetchAnilibriaEpisodeOption(params: {
         }
         const parsed = await sRes.json();
         if (Array.isArray(parsed)) {
+          anySearchResponded = true;
           searchBase = base;
           activeAnilibriaBase = base;
           list = parsed;
@@ -421,7 +518,7 @@ async function fetchAnilibriaEpisodeOption(params: {
           const dRes = await fetchWithTimeout(
             `${base}/anime/releases/${encodeURIComponent(String(relId))}`,
             { headers: { Accept: 'application/json' } },
-            4500
+            3200
           );
           if (!dRes.ok) {
             if (dRes.status >= 500) continue;
@@ -435,41 +532,18 @@ async function fetchAnilibriaEpisodeOption(params: {
         }
       }
       if (!detail) continue;
-      const episodes = Array.isArray(detail?.episodes) ? detail.episodes : [];
-      const alEpCount = episodes.length;
-      const ep = episodes.find((e: any) => Number(e?.ordinal) === params.episode);
-      if (!ep) continue;
-      const directVariants: VideoStreamVariant[] = [];
-      if (ep.hls_1080) {
-        directVariants.push({ quality: '1080p', height: 1080, url: ep.hls_1080, type: 'hls' });
+      if (relCacheKey) {
+        anilibriaReleaseCache.set(relCacheKey, { ts: Date.now(), detail });
       }
-      if (ep.hls_720) {
-        directVariants.push({ quality: '720p', height: 720, url: ep.hls_720, type: 'hls' });
-      }
-      if (ep.hls_480) {
-        directVariants.push({ quality: '480p', height: 480, url: ep.hls_480, type: 'hls' });
-      }
-      if (directVariants.length > 0) {
-        const cls = classifyAndScoreRuStudio('Озвучка AniLibria');
-        const has1080 = directVariants.some((v) => (v.height || 0) >= 1080);
-        return [
-          {
-            id: `anilibria-${relId}-${params.episode}`,
-            studio: cls.studio,
-            rawDubbing: 'Озвучка AniLibria',
-            player: has1080 ? 'AniLibria 1080p HLS' : 'AniLibria HLS',
-            embedUrl: `direct:${directVariants[0].url}`,
-            directVariants,
-            maxHeight: Math.max(...directVariants.map((v) => v.height || 0)),
-            isDub: false,
-            priorityScore: cls.priorityScore,
-            ...(alEpCount > 0 ? { episodeCount: alEpCount } : {}),
-          },
-        ];
-      }
+      const built = buildResultFromDetail(detail);
+      if (built.length > 0) return built;
+      return [];
     } catch {
       // Ignore fallback errors
     }
+  }
+  if (relCacheKey && anySearchResponded) {
+    anilibriaReleaseCache.set(relCacheKey, { ts: Date.now(), detail: null });
   }
   return [];
 }
@@ -496,7 +570,7 @@ async function fetchCvhPlaylistNative(malId: string): Promise<any[]> {
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
         },
       },
-      5000
+      4000
     );
     if (!res.ok || res.status === 204) {
       cvhPlaylistCache.set(key, { ts: Date.now(), items: [] });
@@ -611,6 +685,7 @@ function buildCvhEpisodeOptionsNative(
       player: 'CVH 1080p',
       embedUrl: `cvh:${it.vkId}`,
       isDub: cls.isDub,
+      isUncensoredDub: cls.isUncensoredDub,
       priorityScore: cls.priorityScore,
       maxHeight: 1080,
       ...(cnt > 0 ? { episodeCount: cnt } : {}),
@@ -796,19 +871,75 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
   const fetchYaniNative = async (): Promise<{
     items: Array<{ id: string; rawDubbing: string; player: string; embedUrl: string; episodeCount?: number }>;
     hasFullDub: boolean;
+    bestSub?: { rawDubbing: string; embedUrl: string; score: number };
   }> => {
+    const parseYaniVideos = (videos: any[], hasFullDub: boolean) => {
+      const epSetsByDub = new Map<string, Set<string>>();
+      for (const v of videos) {
+        if (!v) continue;
+        const playerName = String(v.data?.player || '');
+        const rawDub = String(v.data?.dubbing || '').trim();
+        if (!/kodik/i.test(playerName)) continue;
+        if (!rawDub || /субтитр|\bsub\b|\bsubs\b/i.test(rawDub)) continue;
+        const num = String(v.number || '').trim();
+        if (!num) continue;
+        const dk = rawDub.toLowerCase();
+        let set = epSetsByDub.get(dk);
+        if (!set) {
+          set = new Set<string>();
+          epSetsByDub.set(dk, set);
+        }
+        set.add(num);
+      }
+      const out: Array<{ id: string; rawDubbing: string; player: string; embedUrl: string; episodeCount?: number }> = [];
+      let bestSub: { rawDubbing: string; embedUrl: string; score: number } | undefined;
+      for (const v of videos) {
+        if (!v || String(v.number) !== String(params.episode)) continue;
+        const playerName = String(v.data?.player || '');
+        const rawDub = String(v.data?.dubbing || '').trim();
+        if (!/kodik/i.test(playerName)) continue;
+        if (typeof v.iframe_url !== 'string' || !v.iframe_url) continue;
+        const normUrl = v.iframe_url.startsWith('//') ? `https:${v.iframe_url}` : v.iframe_url;
+        if (/субтитр|\bsub\b|\bsubs\b/i.test(rawDub)) {
+          const sc = /crunchyroll/i.test(rawDub) ? 2 : 1;
+          if (!bestSub || sc > bestSub.score) {
+            bestSub = { rawDubbing: rawDub, embedUrl: normUrl, score: sc };
+          }
+          continue;
+        }
+        if (!rawDub) continue;
+        const cnt = epSetsByDub.get(rawDub.toLowerCase())?.size || 0;
+        out.push({
+          id: `kodik-${v.video_id || rawDub.toLowerCase().replace(/\s+/g, '-')}`,
+          rawDubbing: rawDub,
+          player: playerName,
+          embedUrl: normUrl,
+          ...(cnt > 0 ? { episodeCount: cnt } : {}),
+        });
+      }
+      return { items: out, hasFullDub, bestSub };
+    };
+
+    if (params.malId) {
+      const cachedVideos = yaniVideosCache.get(params.malId);
+      if (cachedVideos && Date.now() - cachedVideos.ts < SOURCE_META_CACHE_TTL_MS) {
+        return parseYaniVideos(cachedVideos.videos, cachedVideos.hasFullDub);
+      }
+    }
+
     let yaniId = params.malId ? yaniIdCache.get(params.malId) || '' : '';
     if (!yaniId) {
       const queries = [params.titleRu, params.titleEn, params.titleRomaji]
         .map((q) => (q || '').trim())
-        .filter((q, i, a) => Boolean(q) && a.indexOf(q) === i);
+        .filter((q, i, a) => Boolean(q) && a.indexOf(q) === i)
+        .slice(0, 2);
 
       for (const q of queries) {
         try {
           const sRes = await fetchWithTimeout(
             `https://api.yani.tv/search?q=${encodeURIComponent(q)}`,
-            { headers: { Accept: 'application/json' } },
-            5000
+            { headers: { Accept: 'application/json', 'X-Application': 'aniflow' } },
+            3500
           );
           if (!sRes.ok) continue;
           const sJson = await sRes.json();
@@ -831,103 +962,68 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
       const [vRes, hasFullDub] = await Promise.all([
         fetchWithTimeout(
           `https://api.yani.tv/anime/${encodeURIComponent(yaniId)}/videos`,
-          { headers: { Accept: 'application/json' } },
-          5000
+          { headers: { Accept: 'application/json', 'X-Application': 'aniflow' } },
+          4000
         ),
         fetchYaniHasFullDubNative(params.malId, yaniId),
       ]);
       if (!vRes.ok) return { items: [], hasFullDub };
       const vJson = await vRes.json();
       const videos = Array.isArray(vJson?.response) ? vJson.response : [];
-      const epSetsByDub = new Map<string, Set<string>>();
-      for (const v of videos) {
-        if (!v) continue;
-        const playerName = String(v.data?.player || '');
-        const rawDub = String(v.data?.dubbing || '').trim();
-        if (!/kodik/i.test(playerName)) continue;
-        if (!rawDub || /субтитр|\bsub\b|\bsubs\b/i.test(rawDub)) continue;
-        const num = String(v.number || '').trim();
-        if (!num) continue;
-        const dk = rawDub.toLowerCase();
-        let set = epSetsByDub.get(dk);
-        if (!set) {
-          set = new Set<string>();
-          epSetsByDub.set(dk, set);
-        }
-        set.add(num);
+      if (params.malId) {
+        yaniVideosCache.set(params.malId, { ts: Date.now(), videos, hasFullDub });
       }
-      const out: Array<{ id: string; rawDubbing: string; player: string; embedUrl: string; episodeCount?: number }> = [];
-      for (const v of videos) {
-        if (!v || String(v.number) !== String(params.episode)) continue;
-        const playerName = String(v.data?.player || '');
-        const rawDub = String(v.data?.dubbing || '').trim();
-        if (!/kodik/i.test(playerName)) continue;
-        if (!rawDub || /субтитр|\bsub\b|\bsubs\b/i.test(rawDub)) continue;
-        if (typeof v.iframe_url !== 'string' || !v.iframe_url) continue;
-        const cnt = epSetsByDub.get(rawDub.toLowerCase())?.size || 0;
-        out.push({
-          id: `kodik-${v.video_id || rawDub.toLowerCase().replace(/\s+/g, '-')}`,
-          rawDubbing: rawDub,
-          player: playerName,
-          embedUrl: v.iframe_url.startsWith('//') ? `https:${v.iframe_url}` : v.iframe_url,
-          ...(cnt > 0 ? { episodeCount: cnt } : {}),
-        });
-      }
-      return { items: out, hasFullDub };
+      return parseYaniVideos(videos, hasFullDub);
     } catch {
       return { items: [], hasFullDub: false };
     }
   };
 
   const fetchAnimeOnNative = async (): Promise<{
-    kodikItems: Array<{ cleanName: string; player: string; embedUrl: string }>;
+    kodikItems: Array<{ cleanName: string; player: string; embedUrl: string; episodeCount?: number }>;
+    aoAnimeId: string;
     aoPageUrl: string;
     aoSelfHostedMap: Map<string, string>;
     aoJpTrackName: string;
+    bestKodikSub?: { rawDubbing: string; embedUrl: string; score: number };
   }> => {
     const empty = {
       kodikItems: [],
+      aoAnimeId: '',
       aoPageUrl: '',
       aoSelfHostedMap: new Map<string, string>(),
       aoJpTrackName: '',
+      bestKodikSub: undefined as { rawDubbing: string; embedUrl: string; score: number } | undefined,
     };
     if (!params.malId) return empty;
-    let res: Response | null = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const r = await fetchWithTimeout(
-          `https://animeon.cc/api/anime/${encodeURIComponent(params.malId)}`,
-          {
-            headers: {
-              Accept: 'application/json',
-              'User-Agent':
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
-            },
-          },
-          6500
-        );
-        if (r.ok || (r.status >= 400 && r.status < 500)) {
-          res = r;
-          break;
-        }
-      } catch {
-        // Retry once for transient RF/VPN latency spikes
-      }
-    }
-    try {
-      if (!res || !res.ok) return empty;
-      const info = await res.json();
-      const kodikItems: Array<{ cleanName: string; player: string; embedUrl: string }> = [];
+
+    const parseAoInfo = (info: any) => {
+      if (!info) return empty;
+      const aoAnimeId = typeof info?.id === 'string' ? info.id.trim() : '';
+      const kodikItems: Array<{ cleanName: string; player: string; embedUrl: string; episodeCount?: number }> = [];
+      let bestKodikSub: { rawDubbing: string; embedUrl: string; score: number } | undefined;
       if (info?.translations && typeof info.translations === 'object') {
         for (const [trName, trData] of Object.entries<any>(info.translations)) {
-          if (/subtitle|субтитр|\bsub\b|\bsubs\b/i.test(trName)) continue;
           const epLink = trData?.episodes?.[String(params.episode)]?.link;
           if (typeof epLink !== 'string' || !epLink) continue;
+          const normLink = epLink.startsWith('//') ? `https:${epLink}` : epLink;
+          if (/subtitle|субтитр|\bsub\b|\bsubs\b/i.test(trName)) {
+            const sc = /crunchyroll/i.test(trName) ? 2 : 1;
+            if (!bestKodikSub || sc > bestKodikSub.score) {
+              bestKodikSub = { rawDubbing: trName, embedUrl: normLink, score: sc };
+            }
+            continue;
+          }
+          const epCnt =
+            trData?.episodes && typeof trData.episodes === 'object'
+              ? Object.keys(trData.episodes).length
+              : 0;
           const cleanName = trName.replace(/_TV$/i, '').trim();
           kodikItems.push({
             cleanName,
             player: 'Kodik',
-            embedUrl: epLink.startsWith('//') ? `https:${epLink}` : epLink,
+            embedUrl: normLink,
+            ...(epCnt > 0 ? { episodeCount: epCnt } : {}),
           });
         }
       }
@@ -972,7 +1068,46 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
         }
       }
 
-      return { kodikItems, aoPageUrl, aoSelfHostedMap, aoJpTrackName };
+      return { kodikItems, aoAnimeId, aoPageUrl, aoSelfHostedMap, aoJpTrackName, bestKodikSub };
+    };
+
+    const cachedInfo = animeonInfoCache.get(params.malId);
+    if (cachedInfo && Date.now() - cachedInfo.ts < SOURCE_META_CACHE_TTL_MS) {
+      return parseAoInfo(cachedInfo.info);
+    }
+
+    let res: Response | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const r = await fetchWithTimeout(
+          `https://animeon.cc/api/anime/${encodeURIComponent(params.malId)}`,
+          {
+            headers: {
+              Accept: 'application/json',
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+            },
+          },
+          attempt === 0 ? 4000 : 3500
+        );
+        if (r.ok || (r.status >= 400 && r.status < 500)) {
+          res = r;
+          break;
+        }
+      } catch {
+        // Retry once for transient RF/VPN latency spikes
+      }
+    }
+    try {
+      if (!res || !res.ok) {
+        if (res && res.status >= 400 && res.status < 500) {
+          animeonInfoCache.set(params.malId, { ts: Date.now(), info: null });
+        }
+        return empty;
+      }
+      const info = await res.json();
+      animeonInfoCache.set(params.malId, { ts: Date.now(), info });
+      return parseAoInfo(info);
     } catch {
       return empty;
     }
@@ -980,6 +1115,7 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
 
   const [alOpts, cvhItems, aoData, yaniData, isOfficialRuLicense] = await Promise.all([
     fetchAnilibriaEpisodeOption({
+      malId: params.malId,
       episode: params.episode,
       titleRu: params.titleRu,
       titleEn: params.titleEn,
@@ -1006,7 +1142,9 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
       player: item.player,
       embedUrl: item.embedUrl,
       isDub: cls.isDub,
+      isUncensoredDub: cls.isUncensoredDub,
       priorityScore: cls.priorityScore,
+      ...(item.episodeCount ? { episodeCount: item.episodeCount } : {}),
     };
   });
   const yaniOpts: RuVoiceOption[] = (yaniData?.items || []).map((item) => {
@@ -1018,6 +1156,7 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
       player: item.player,
       embedUrl: item.embedUrl,
       isDub: cls.isDub,
+      isUncensoredDub: cls.isUncensoredDub,
       priorityScore: cls.priorityScore,
       ...(item.episodeCount ? { episodeCount: item.episodeCount } : {}),
     };
@@ -1056,8 +1195,13 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
         ? opt.embedUrl
         : undefined);
 
-    const winner: TaggedOption = nextRank > existingRank ? { ...opt } : { ...existing };
-    const loser: TaggedOption = nextRank > existingRank ? existing : opt;
+    const existingUncensored = UNCENSORED_TAG_RE.test(existing.rawDubbing || '');
+    const nextUncensored = UNCENSORED_TAG_RE.test(opt.rawDubbing || '');
+    const pickNext =
+      nextRank > existingRank ||
+      (nextRank === existingRank && nextUncensored && !existingUncensored);
+    const winner: TaggedOption = pickNext ? { ...opt } : { ...existing };
+    const loser: TaggedOption = pickNext ? existing : opt;
 
     if (!winner.fallbackEmbedUrl && winner.embedUrl.startsWith('cvh:')) {
       const fb = loser === existing ? existingKodikFallback : nextKodikFallback;
@@ -1066,6 +1210,7 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
 
     if (loser._cvhVoiceTypeKnown && !winner._cvhVoiceTypeKnown) {
       winner.isDub = loser.isDub;
+      winner.isUncensoredDub = loser.isUncensoredDub;
       winner.priorityScore = loser.priorityScore;
       winner._cvhVoiceTypeKnown = true;
     }
@@ -1090,6 +1235,7 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
         if (getRank(existing) < 3) {
           existing.aoTrackName = trackName;
           existing.aoPageUrl = aoData.aoPageUrl;
+          if (aoData.aoAnimeId) existing.aoAnimeId = aoData.aoAnimeId;
           existing.maxHeight = Math.max(existing.maxHeight || 0, 1080);
         }
       } else {
@@ -1101,10 +1247,12 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
           player: 'AnimeOn 2.0 (1080p)',
           embedUrl: '',
           isDub: cls.isDub,
+          isUncensoredDub: cls.isUncensoredDub,
           priorityScore: cls.priorityScore,
           maxHeight: 1080,
           aoTrackName: trackName,
           aoPageUrl: aoData.aoPageUrl,
+          ...(aoData.aoAnimeId ? { aoAnimeId: aoData.aoAnimeId } : {}),
         });
       }
     }
@@ -1134,6 +1282,31 @@ async function fetchRuVoiceOptionsNativeImpl(params: {
       maxHeight: 1080,
       aoTrackName: aoData.aoJpTrackName,
       aoPageUrl: aoData.aoPageUrl,
+      ...(aoData.aoAnimeId ? { aoAnimeId: aoData.aoAnimeId } : {}),
+    });
+  }
+  const bestKodikSub =
+    !aoData.bestKodikSub
+      ? yaniData?.bestSub
+      : !yaniData?.bestSub
+        ? aoData.bestKodikSub
+        : aoData.bestKodikSub.score >= yaniData.bestSub.score
+          ? aoData.bestKodikSub
+          : yaniData.bestSub;
+  if (bestKodikSub?.embedUrl) {
+    sorted.push({
+      id: `kodik-jp-sub-${params.malId}-${params.episode}`,
+      studio: /crunchyroll/i.test(bestKodikSub.rawDubbing)
+        ? 'Японский оригинал (RU сабы Crunchyroll)'
+        : 'Японский оригинал (RU сабы)',
+      rawDubbing: bestKodikSub.rawDubbing,
+      player: 'Kodik HLS',
+      embedUrl: bestKodikSub.embedUrl,
+      isDub: false,
+      isOriginalJp: true,
+      jpSourceKind: 'kodik_sub',
+      priorityScore: 9997,
+      maxHeight: 720,
     });
   }
 
@@ -1370,4 +1543,187 @@ export async function resolveRuVoiceStreamUrl(
   const variants = await resolveRuVoiceStreamVariants(option, { serverUrl });
   if (!variants.length) return null;
   return { url: variants[0].url, quality: variants[0].quality };
+}
+
+export interface CensorshipProbeResult {
+  uncutDurationSec: number;
+  durationsByOptionId: Record<string, number>;
+  uncutDubOptionId: string | null;
+}
+
+const censorshipProbeCache = new Map<string, { ts: number; result: CensorshipProbeResult }>();
+const censorshipProbeInFlight = new Map<string, Promise<CensorshipProbeResult>>();
+const CENSORSHIP_PROBE_TTL_MS = 15 * 60 * 1000;
+const hlsDurCacheNative = new Map<string, { ts: number; dur: number }>();
+
+async function fetchHlsDurationSecNative(
+  m3u8Url: string,
+  headers?: Record<string, string>
+): Promise<number> {
+  if (!m3u8Url || !/^https?:\/\//i.test(m3u8Url)) return 0;
+  const cached = hlsDurCacheNative.get(m3u8Url);
+  if (cached && Date.now() - cached.ts < 30 * 60 * 1000) return cached.dur;
+  try {
+    const reqInit: RequestInit = headers && Object.keys(headers).length > 0 ? { headers } : {};
+    const r = await fetchWithTimeout(m3u8Url, reqInit, 4500);
+    if (!r.ok) return 0;
+    let txt = await r.text();
+    if (txt.includes('#EXT-X-STREAM-INF')) {
+      const subLine = txt
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => Boolean(l) && !l.startsWith('#'));
+      if (!subLine) return 0;
+      const subUrl = new URL(subLine, m3u8Url).href;
+      const r2 = await fetchWithTimeout(subUrl, reqInit, 4500);
+      if (!r2.ok) return 0;
+      txt = await r2.text();
+    }
+    let total = 0;
+    const re = /#EXTINF:([\d.]+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(txt)) !== null) {
+      const v = parseFloat(m[1]);
+      if (Number.isFinite(v) && v > 0) total += v;
+    }
+    const rounded = Math.round(total);
+    if (rounded > 0) {
+      hlsDurCacheNative.set(m3u8Url, { ts: Date.now(), dur: rounded });
+    }
+    return rounded;
+  } catch {
+    return 0;
+  }
+}
+
+export async function probeEpisodeCensorship(params: {
+  malId: string;
+  episode: number;
+  options: RuVoiceOption[];
+  titleRu?: string;
+  titleEn?: string;
+  titleRomaji?: string;
+  year?: number | null;
+  serverUrl?: string;
+}): Promise<CensorshipProbeResult> {
+  const empty: CensorshipProbeResult = {
+    uncutDurationSec: 0,
+    durationsByOptionId: {},
+    uncutDubOptionId: null,
+  };
+  const cleanMalId = String(params.malId || '').trim();
+  const cleanEp = Math.max(1, params.episode || 1);
+  if (!cleanMalId) return empty;
+  const cacheKey = `${cleanMalId}:${cleanEp}`;
+  const cached = censorshipProbeCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < CENSORSHIP_PROBE_TTL_MS) {
+    return cached.result;
+  }
+  const inflight = censorshipProbeInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const run = (async (): Promise<CensorshipProbeResult> => {
+    const apiBase = getApiBase(params.serverUrl);
+    if (apiBase) {
+      try {
+        const qs = new URLSearchParams({
+          malId: cleanMalId,
+          episode: String(cleanEp),
+          titleRu: params.titleRu || '',
+          titleEn: params.titleEn || '',
+          titleRomaji: params.titleRomaji || '',
+          year: params.year ? String(params.year) : '',
+        });
+        const res = await fetchWithTimeout(`${apiBase}/api/ru-voice/censorship-check?${qs.toString()}`, {}, 12000);
+        if (res.ok) {
+          const j = await res.json();
+          const result: CensorshipProbeResult = {
+            uncutDurationSec: Number(j?.uncutDurationSec || 0),
+            durationsByOptionId:
+              j?.durationsByOptionId && typeof j.durationsByOptionId === 'object'
+                ? j.durationsByOptionId
+                : {},
+            uncutDubOptionId: typeof j?.uncutDubOptionId === 'string' ? j.uncutDubOptionId : null,
+          };
+          if (result.uncutDurationSec > 0 || Object.keys(result.durationsByOptionId).length > 0) {
+            censorshipProbeCache.set(cacheKey, { ts: Date.now(), result });
+          }
+          return result;
+        }
+      } catch {
+        if (Platform.OS === 'web') return empty;
+      }
+    }
+
+    if (Platform.OS === 'web') return empty;
+
+    const opts = Array.isArray(params.options) ? params.options : [];
+    const hasPlayableDirect = (o: RuVoiceOption) =>
+      Boolean(o.embedUrl) || (Array.isArray(o.directVariants) && o.directVariants.length > 0);
+    const refOpts: RuVoiceOption[] = [];
+    const jpRef =
+      opts.find((o) => o.isOriginalJp && o.jpSourceKind === 'kodik_sub' && hasPlayableDirect(o)) ||
+      opts.find((o) => o.isOriginalJp && o.jpSourceKind === 'cvh' && hasPlayableDirect(o));
+    if (jpRef) refOpts.push(jpRef);
+    const fanRef = opts.find(
+      (o) =>
+        !o.isOriginalJp &&
+        !o.isDub &&
+        hasPlayableDirect(o) &&
+        !/anilibria|анилибрия|aniliberty/i.test(`${o.studio} ${o.rawDubbing}`) &&
+        /dream\s*cast|anidub|\bjam\b|animevost|animaunt|fumodub/i.test(`${o.studio} ${o.rawDubbing}`)
+    );
+    if (fanRef && !refOpts.some((x) => x.id === fanRef.id)) refOpts.push(fanRef);
+
+    const dubOpts = opts.filter((o) => !o.isOriginalJp && o.isDub && hasPlayableDirect(o)).slice(0, 4);
+    const targets: RuVoiceOption[] = [];
+    for (const o of [...refOpts, ...dubOpts]) {
+      if (!targets.some((x) => x.id === o.id)) targets.push(o);
+    }
+    const capped = targets.slice(0, 4);
+    const durationsByOptionId: Record<string, number> = {};
+    await Promise.all(
+      capped.map(async (opt) => {
+        try {
+          const vars = await resolveRuVoiceStreamVariants(opt, {
+            serverUrl: params.serverUrl,
+            malId: cleanMalId,
+            episode: cleanEp,
+          });
+          const pick = vars.find((v) => v.type !== 'mp4' && /\.m3u8/i.test(v.url)) || vars[0];
+          if (!pick?.url) return;
+          const d = await fetchHlsDurationSecNative(pick.url, pick.headers);
+          if (d > 60) durationsByOptionId[opt.id] = d;
+        } catch {}
+      })
+    );
+
+    const jpDur = jpRef ? (durationsByOptionId[jpRef.id] || 0) : 0;
+    const fanDur = fanRef ? (durationsByOptionId[fanRef.id] || 0) : 0;
+    const uncutDurationSec = jpDur > 300 ? jpDur : (fanDur > 300 ? fanDur : 0);
+
+    let uncutDubOptionId: string | null = null;
+    if (uncutDurationSec >= 600) {
+      const sortedDubs = [...dubOpts].sort((a, b) => (b.priorityScore || 0) - (a.priorityScore || 0));
+      const fullDub = sortedDubs.find((o) => {
+        const d = durationsByOptionId[o.id] || 0;
+        return d >= uncutDurationSec - 5;
+      });
+      if (fullDub) uncutDubOptionId = fullDub.id;
+    }
+
+    const result: CensorshipProbeResult = { uncutDurationSec, durationsByOptionId, uncutDubOptionId };
+    if (uncutDurationSec > 0 || Object.keys(durationsByOptionId).length > 0) {
+      censorshipProbeCache.set(cacheKey, { ts: Date.now(), result });
+    }
+    return result;
+  })();
+
+  censorshipProbeInFlight.set(cacheKey, run);
+  run.finally(() => {
+    if (censorshipProbeInFlight.get(cacheKey) === run) {
+      censorshipProbeInFlight.delete(cacheKey);
+    }
+  });
+  return run;
 }

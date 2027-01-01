@@ -59,6 +59,66 @@ export function getMainSeasonNodes(
   return nodes.filter((n) => isMainSeasonNode(n, currentMalId));
 }
 
+export function isContinuationPartTitle(title: string): boolean {
+  const t = String(title || '').trim();
+  if (!t) return false;
+  if (/(?:^|[\s.:,\-–])(?:часть|part|cour|кур)\s*(?:[2-9]|ii|iii|iv)\b/i.test(t)) {
+    return true;
+  }
+  if (/\b(?:2nd|3rd|4th)\s*(?:cour|part)\b/i.test(t)) {
+    return true;
+  }
+  if (/заключительная\s+глава|final\s+chapters?/i.test(t)) {
+    return true;
+  }
+  return false;
+}
+
+export interface GroupedSeason {
+  seasonNumber: number;
+  primaryNode: FranchiseNode;
+  parts: FranchiseNode[];
+  totalEpisodes: number;
+}
+
+export function groupMainSeasonNodes(
+  nodes: FranchiseNode[],
+  currentMalId?: string
+): GroupedSeason[] {
+  const mainSeasons = getMainSeasonNodes(nodes, currentMalId);
+  const groups: GroupedSeason[] = [];
+
+  for (const node of mainSeasons) {
+    if (groups.length > 0 && isContinuationPartTitle(node.titleRu)) {
+      groups[groups.length - 1].parts.push(node);
+    } else {
+      groups.push({
+        seasonNumber: groups.length + 1,
+        primaryNode: node,
+        parts: [node],
+        totalEpisodes: 0,
+      });
+    }
+  }
+
+  for (const g of groups) {
+    g.totalEpisodes = g.parts.reduce(
+      (sum, p) => sum + Math.max(0, Number(p.episodesTotal || 0)),
+      0
+    );
+  }
+  return groups;
+}
+
+export function getPartEpisodeOffset(group: GroupedSeason, malId: string): number {
+  let offset = 0;
+  for (const p of group.parts) {
+    if (p.malId === malId) return offset;
+    offset += Math.max(1, Number(p.episodesTotal || 0));
+  }
+  return 0;
+}
+
 export interface FranchiseSeasonInfo {
   franchiseKey: string;
   franchiseTitle: string;
@@ -74,9 +134,11 @@ export function getFranchiseSeasonInfo(
   fallbackTitle: string
 ): FranchiseSeasonInfo {
   const mainSeasons = getMainSeasonNodes(nodes, currentMalId);
-  const idx = mainSeasons.findIndex((n) => n.malId === currentMalId);
+  const flatIdx = mainSeasons.findIndex((n) => n.malId === currentMalId);
+  const grouped = groupMainSeasonNodes(nodes, currentMalId);
+  const curGroup = grouped.find((g) => g.parts.some((p) => p.malId === currentMalId));
 
-  if (mainSeasons.length === 0 || idx < 0) {
+  if (mainSeasons.length === 0 || flatIdx < 0 || !curGroup) {
     return {
       franchiseKey: `m-${currentMalId}`,
       franchiseTitle: fallbackTitle,
@@ -89,15 +151,18 @@ export function getFranchiseSeasonInfo(
 
   const root = mainSeasons[0];
   const rootTitle = (root.titleRu || fallbackTitle).trim() || fallbackTitle;
-  const nextNode = idx + 1 < mainSeasons.length ? mainSeasons[idx + 1] : null;
+  const nextNode = flatIdx + 1 < mainSeasons.length ? mainSeasons[flatIdx + 1] : null;
+  const nextGroup = nextNode
+    ? grouped.find((g) => g.parts.some((p) => p.malId === nextNode.malId))
+    : undefined;
 
   return {
     franchiseKey: `f-${root.malId}`,
     franchiseTitle: rootTitle,
-    currentSeasonNumber: idx + 1,
-    totalSeasons: mainSeasons.length,
+    currentSeasonNumber: curGroup.seasonNumber,
+    totalSeasons: grouped.length,
     nextNode,
-    nextSeasonNumber: nextNode ? idx + 2 : null,
+    nextSeasonNumber: nextGroup ? nextGroup.seasonNumber : null,
   };
 }
 

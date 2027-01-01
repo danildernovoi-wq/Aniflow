@@ -23,6 +23,18 @@ const LOGIN_POLL_JS = `
   function check() {
     if (sent) return;
     try {
+      var rawAuth = window.localStorage && window.localStorage.getItem('auth-cache-v1');
+      if (rawAuth) {
+        var parsed = JSON.parse(rawAuth);
+        if (parsed && parsed.user && parsed.user.id) {
+          sent = true;
+          var uLabel = parsed.user.username || parsed.user.email || 'Аккаунт AnimeOn';
+          window.ReactNativeWebView && window.ReactNativeWebView.postMessage(
+            JSON.stringify({ type: 'animeon-auth', loggedIn: true, label: uLabel })
+          );
+          return;
+        }
+      }
       var el = document.querySelector('[aria-label^="Меню аккаунта"]');
       if (el) {
         sent = true;
@@ -34,7 +46,7 @@ const LOGIN_POLL_JS = `
     } catch (e) {}
   }
   check();
-  setInterval(check, 1200);
+  setInterval(check, 900);
 })();
 true;
 `;
@@ -45,7 +57,6 @@ const SNIFFER_BEFORE_LOAD_JS = `
   if (window.__aniflowAoHooked) return;
   window.__aniflowAoHooked = true;
   window.__aniflowAoResolvedEp = 0;
-  window.__aniflowEpConfirmedFor = 0;
 
   function post(payload) {
     try {
@@ -92,7 +103,7 @@ const SNIFFER_BEFORE_LOAD_JS = `
   function isBlockedMediaUrl(url) {
     if (window.__aniflowExpanded) return false;
     if (!url || typeof url !== 'string') return false;
-    if (url.indexOf('/api/playback/resolve') !== -1 || url.indexOf('animeon.cc/api/') !== -1) {
+    if (url.indexOf('/api/playback/') !== -1 || url.indexOf('animeon.cc/api/') !== -1) {
       return false;
     }
     return /\\.animeon\\.cloud\\//i.test(url);
@@ -123,18 +134,6 @@ const SNIFFER_BEFORE_LOAD_JS = `
         v.pause();
       });
     } catch (e) {}
-    setTimeout(function() {
-      if (window.__aniflowExpanded) return;
-      try {
-        document.querySelectorAll('video, audio').forEach(function(v) {
-          v.muted = true;
-          v.volume = 0;
-          v.pause();
-          v.removeAttribute('src');
-          if (typeof v.load === 'function') v.load();
-        });
-      } catch (e) {}
-    }, 250);
   }
 
   function handleResolvePayload(status, json, reqEp) {
@@ -145,18 +144,7 @@ const SNIFFER_BEFORE_LOAD_JS = `
         0;
       var targetEp = Number(window.__aniflowTargetEp) || 0;
       if (epNum > 0 && targetEp > 0 && epNum !== targetEp) {
-        if (!window.__aniflowExpanded) {
-          silenceAndReleaseVideos();
-        }
-        return;
-      }
-      if (
-        epNum === 0 &&
-        targetEp > 0 &&
-        !window.__aniflowExpanded &&
-        window.__aniflowEpConfirmedFor !== targetEp
-      ) {
-        silenceAndReleaseVideos();
+        if (!window.__aniflowExpanded) silenceAndReleaseVideos();
         return;
       }
       var finalEp = epNum || targetEp || 0;
@@ -173,10 +161,8 @@ const SNIFFER_BEFORE_LOAD_JS = `
           episode_duration: typeof json.episode_duration === 'number' ? json.episode_duration : 0,
         },
       });
-      if (!window.__aniflowExpanded) {
-        silenceAndReleaseVideos();
-      }
-    } else if (status >= 400) {
+      if (!window.__aniflowExpanded) silenceAndReleaseVideos();
+    } else if (status >= 400 && window.__aniflowExpanded) {
       post({
         type: 'animeon-resolve-error',
         episode: Number(reqEp) || 0,
@@ -187,17 +173,16 @@ const SNIFFER_BEFORE_LOAD_JS = `
   }
 
   var origFetch = window.fetch;
+  window.__aniflowOrigFetch = origFetch;
   if (typeof origFetch === 'function') {
     window.fetch = function(input, init) {
       var url = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
       if (isBlockedMediaUrl(url)) {
         return Promise.resolve(new Response('', { status: 204 }));
       }
-      var isResolve = url.indexOf('/api/playback/resolve') !== -1;
+      var isInternalDirect = Boolean(init && init.__aniflowInternal);
+      var isResolve = !isInternalDirect && url.indexOf('/api/playback/resolve') !== -1;
       var reqEp = isResolve ? extractReqEpisode(init && init.body, url) : 0;
-      if (isResolve) {
-        post({ type: 'animeon-status', text: 'Запрос 1080p потока AnimeOn 2.0…' });
-      }
       var p = origFetch.apply(this, arguments);
       if (isResolve) {
         p.then(function(resp) {
@@ -205,252 +190,336 @@ const SNIFFER_BEFORE_LOAD_JS = `
             var st = resp.status;
             resp.clone().json().then(function(data) {
               handleResolvePayload(st, data, reqEp);
-            }).catch(function() {
-              handleResolvePayload(st, null, reqEp);
-            });
+            }).catch(function() {});
           } catch (e) {}
-        }).catch(function() {
-          post({ type: 'animeon-resolve-error', episode: reqEp, status: 0, code: 'network' });
-        });
+        }).catch(function() {});
       }
       return p;
     };
   }
 
-  var origOpen = XMLHttpRequest.prototype.open;
-  var origSend = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.open = function(method, url) {
-    this.__aniflowAoUrl = typeof url === 'string' ? url : '';
-    return origOpen.apply(this, arguments);
-  };
-  XMLHttpRequest.prototype.send = function(body) {
-    var xhr = this;
-    if (isBlockedMediaUrl(xhr.__aniflowAoUrl)) {
-      return;
+  // Install fast direct in-WebView API resolver (bypasses 113 Next.js chunks & fragile DOM clicking!)
+  window.__aniflowDirectEngine = (function() {
+    var cachedToken = '';
+    var cachedTokenExp = 0;
+    var cachedFp = '';
+    var fpRegisteredFor = '';
+    var animeInfoCache = {};
+    var activeRunId = 0;
+
+    function parseJwtExp(tok) {
+      try {
+        var parts = String(tok || '').split('.');
+        if (parts.length !== 3) return 0;
+        var b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        while (b64.length % 4) b64 += '=';
+        var j = JSON.parse(atob(b64));
+        return typeof j.exp === 'number' ? j.exp : 0;
+      } catch (e) {
+        return 0;
+      }
     }
-    if (xhr.__aniflowAoUrl && xhr.__aniflowAoUrl.indexOf('/api/playback/resolve') !== -1) {
-      var reqEp = extractReqEpisode(body, xhr.__aniflowAoUrl);
-      post({ type: 'animeon-status', text: 'Запрос 1080p потока AnimeOn 2.0…' });
-      xhr.addEventListener('load', function() {
-        try {
-          var data = JSON.parse(xhr.responseText || '{}');
-          handleResolvePayload(xhr.status, data, reqEp);
-        } catch (e) {
-          handleResolvePayload(xhr.status, null, reqEp);
-        }
+
+    function rawFetch(url, opts) {
+      var fn = window.__aniflowOrigFetch || window.fetch;
+      var nextOpts = Object.assign({ credentials: 'include', __aniflowInternal: true }, opts || {});
+      return fn.call(window, url, nextOpts);
+    }
+
+    async function ensureAccessToken(forceRefresh) {
+      var nowSec = Math.floor(Date.now() / 1000);
+      if (!forceRefresh && cachedToken && (!cachedTokenExp || cachedTokenExp - nowSec > 30)) {
+        return { ok: true, token: cachedToken };
+      }
+      var headers = { 'Content-Type': 'application/json' };
+      if (cachedToken) headers.Authorization = 'Bearer ' + cachedToken;
+      var r = await rawFetch('/api/auth/session', {
+        method: 'POST',
+        headers: headers,
       });
+      if (r.status === 401 || r.status === 403) {
+        cachedToken = '';
+        cachedTokenExp = 0;
+        return { ok: false, authError: true };
+      }
+      if (!r.ok) {
+        return { ok: false, authError: false };
+      }
+      var j = await r.json();
+      var tok = (j && typeof j.access_token === 'string') ? j.access_token : '';
+      if (!tok) {
+        return { ok: false, authError: true };
+      }
+      cachedToken = tok;
+      cachedTokenExp = parseJwtExp(tok) || (nowSec + 600);
+      return { ok: true, token: tok };
     }
-    return origSend.apply(this, arguments);
-  };
+
+    function makeHexFp(forceNew) {
+      if (!forceNew && cachedFp && cachedFp.length === 32) return cachedFp;
+      try {
+        if (!forceNew) {
+          var saved = localStorage.getItem('animeon_fallback_fp_v1');
+          if (saved && saved.length === 32) {
+            cachedFp = saved;
+            return saved;
+          }
+        }
+      } catch (e) {}
+      var bytes = new Uint8Array(16);
+      if (window.crypto && window.crypto.getRandomValues) {
+        window.crypto.getRandomValues(bytes);
+      } else {
+        for (var i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+      }
+      var out = '';
+      for (var k = 0; k < 16; k++) out += bytes[k].toString(16).padStart(2, '0');
+      out = out.slice(0, 32);
+      cachedFp = out;
+      try { localStorage.setItem('animeon_fallback_fp_v1', out); } catch (e) {}
+      return out;
+    }
+
+    async function ensureFpRegistered(token, forceNew) {
+      var fp = makeHexFp(Boolean(forceNew));
+      var regKey = fp + ':' + token.slice(-16);
+      if (!forceNew && fpRegisteredFor === regKey) return fp;
+      try {
+        await rawFetch('/api/playback/register-fp', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer ' + token,
+          },
+          body: JSON.stringify({ fp_hash: fp }),
+        });
+        fpRegisteredFor = regKey;
+      } catch (e) {}
+      return fp;
+    }
+
+    function normKey(s) {
+      return String(s || '')
+        .toLowerCase()
+        .replace(/ё/g, 'е')
+        .replace(/_tv$/i, '')
+        .replace(/[^a-zа-я0-9]+/gi, '');
+    }
+
+    async function ensureAnimeMeta(aoAnimeId, malId, pageUrl) {
+      var lookupKey = String(malId || '').trim();
+      if (!lookupKey && pageUrl) {
+        var m = String(pageUrl).match(/\\/anime\\/([^/?#]+)/i);
+        if (m) lookupKey = m[1];
+      }
+      if (lookupKey && animeInfoCache[lookupKey]) {
+        return animeInfoCache[lookupKey];
+      }
+      if (aoAnimeId && !lookupKey) {
+        return { id: aoAnimeId, translations: null };
+      }
+      if (!lookupKey) return { id: aoAnimeId || '', translations: null };
+      try {
+        var r = await rawFetch('/api/anime/' + encodeURIComponent(lookupKey), {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        });
+        if (r.ok) {
+          var j = await r.json();
+          var meta = {
+            id: (j && typeof j.id === 'string' && j.id) ? j.id : (aoAnimeId || ''),
+            translations: (j && j.self_hosted && j.self_hosted.translations) ? j.self_hosted.translations : null,
+          };
+          animeInfoCache[lookupKey] = meta;
+          return meta;
+        }
+      } catch (e) {}
+      return { id: aoAnimeId || '', translations: null };
+    }
+
+    function pickBestTranslation(wanted, epList) {
+      if (!Array.isArray(epList) || epList.length === 0) return wanted;
+      if (epList.indexOf(wanted) !== -1) return wanted;
+      var nw = normKey(wanted);
+      if (nw) {
+        for (var i = 0; i < epList.length; i++) {
+          var cand = String(epList[i] || '');
+          var nc = normKey(cand);
+          if (nc && (nc === nw || nc.indexOf(nw) !== -1 || nw.indexOf(nc) !== -1)) {
+            return cand;
+          }
+        }
+      }
+      return epList[0] || wanted;
+    }
+
+    async function resolveDirect(cfg) {
+      var runId = ++activeRunId;
+      var ep = Math.max(1, Math.floor(Number(cfg.episode) || 1));
+      window.__aniflowTargetEp = ep;
+      window.__aniflowExpanded = Boolean(cfg.expanded);
+      if (cfg.expanded) return;
+
+      post({ type: 'animeon-status', text: 'Запрос 1080p потока AnimeOn 2.0…' });
+
+      try {
+        var auth = await ensureAccessToken(false);
+        if (runId !== activeRunId) return;
+        if (!auth.ok) {
+          if (auth.authError) {
+            post({ type: 'animeon-login-required' });
+          } else {
+            post({ type: 'animeon-direct-fallback' });
+          }
+          return;
+        }
+        var token = auth.token;
+        var fp = await ensureFpRegistered(token, false);
+        if (runId !== activeRunId) return;
+
+        var animeId = String(cfg.aoAnimeId || '').trim();
+        var trName = String(cfg.trackName || '').trim();
+        var meta = null;
+        if (!animeId || !trName) {
+          meta = await ensureAnimeMeta(animeId, cfg.malId, cfg.pageUrl);
+          if (runId !== activeRunId) return;
+          if (!animeId) animeId = meta.id;
+        }
+        if (!animeId) {
+          post({ type: 'animeon-direct-fallback' });
+          return;
+        }
+        if (meta && meta.translations && meta.translations[String(ep)]) {
+          trName = pickBestTranslation(trName, meta.translations[String(ep)]);
+        }
+
+        async function callPlayback(tok, fpHash, translation) {
+          return rawFetch('/api/playback/resolve', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Watch-FP': fpHash,
+              Authorization: 'Bearer ' + tok,
+            },
+            body: JSON.stringify({
+              anime_id: animeId,
+              episode: ep,
+              translation: translation,
+              fresh: false,
+              multiaudio: true,
+              source: 'animeon',
+            }),
+          });
+        }
+
+        var res = await callPlayback(token, fp, trName);
+        if (runId !== activeRunId) return;
+
+        if (res.status === 403) {
+          fp = await ensureFpRegistered(token, true);
+          if (runId !== activeRunId) return;
+          res = await callPlayback(token, fp, trName);
+          if (runId !== activeRunId) return;
+        }
+
+        if (res.status === 401) {
+          var refreshed = await ensureAccessToken(true);
+          if (runId !== activeRunId) return;
+          if (!refreshed.ok) {
+            post({ type: 'animeon-login-required' });
+            return;
+          }
+          token = refreshed.token;
+          fp = await ensureFpRegistered(token, false);
+          res = await callPlayback(token, fp, trName);
+          if (runId !== activeRunId) return;
+        }
+
+        if (res.status === 404 && !meta) {
+          meta = await ensureAnimeMeta(animeId, cfg.malId, cfg.pageUrl);
+          if (runId !== activeRunId) return;
+          if (meta && meta.id) animeId = meta.id;
+          if (meta && meta.translations && meta.translations[String(ep)]) {
+            var altTr = pickBestTranslation(trName, meta.translations[String(ep)]);
+            if (altTr && altTr !== trName) {
+              res = await callPlayback(token, fp, altTr);
+              if (runId !== activeRunId) return;
+            }
+          }
+        }
+
+        if (res.status === 401) {
+          post({ type: 'animeon-login-required' });
+          return;
+        }
+
+        if (!res.ok) {
+          post({
+            type: 'animeon-resolve-error',
+            episode: ep,
+            status: res.status,
+            code: 'http_' + res.status,
+          });
+          return;
+        }
+
+        var data = await res.json();
+        if (runId !== activeRunId) return;
+        if (data && typeof data.hls_url === 'string' && data.hls_url) {
+          window.__aniflowAoResolvedEp = ep;
+          post({
+            type: 'animeon-resolve',
+            episode: ep,
+            status: 200,
+            data: {
+              hls_url: data.hls_url,
+              audio_tracks: Array.isArray(data.audio_tracks) ? data.audio_tracks : [],
+              default_audio_index: typeof data.default_audio_index === 'number' ? data.default_audio_index : 0,
+              exp: typeof data.exp === 'number' ? data.exp : 0,
+              episode_duration: typeof data.episode_duration === 'number' ? data.episode_duration : 0,
+            },
+          });
+          return;
+        }
+        post({ type: 'animeon-direct-fallback' });
+      } catch (err) {
+        if (runId !== activeRunId) return;
+        post({ type: 'animeon-direct-fallback' });
+      }
+    }
+
+    return { resolveDirect: resolveDirect };
+  })();
 })();
 true;
 `;
 
-function buildSnifferDriverBootJs(episode: number, isExpanded: boolean): string {
-  const ep = Math.max(1, Math.floor(episode));
+function buildDirectInvokeJs(params: {
+  aoAnimeId?: string;
+  malId?: string;
+  pageUrl: string;
+  episode: number;
+  trackName?: string;
+  expanded: boolean;
+  skipDirect?: boolean;
+}): string {
+  const payload = JSON.stringify({
+    aoAnimeId: params.aoAnimeId || '',
+    malId: params.malId || '',
+    pageUrl: params.pageUrl || '',
+    episode: Math.max(1, Math.floor(params.episode || 1)),
+    trackName: params.trackName || '',
+    expanded: Boolean(params.expanded),
+    skipDirect: Boolean(params.skipDirect),
+  });
   return `
 (function() {
-  try { localStorage.setItem('preferredPlayerSource', 'animeon'); } catch (e) {}
-  window.__aniflowTargetEp = ${ep};
-  window.__aniflowExpanded = ${isExpanded ? 'true' : 'false'};
-
-  if (typeof window.__aniflowSetTarget !== 'function') {
-    window.__aniflowEpConfirmedFor = 0;
-    window.__aniflowState = {
-      startedAt: Date.now(),
-      clickedEpFor: 0,
-      clickedEpAt: 0,
-      navigatedEp: 0,
-      lastPlayClickAt: 0,
-      sentLoginReq: false,
-    };
-    window.__aniflowSetTarget = function(nextEp, nextExpanded) {
-      var cleanEp = Math.max(1, Math.floor(Number(nextEp) || 1));
-      var changed = window.__aniflowTargetEp !== cleanEp;
-      window.__aniflowTargetEp = cleanEp;
-      window.__aniflowExpanded = Boolean(nextExpanded);
-      if (changed) {
-        window.__aniflowAoResolvedEp = 0;
-        window.__aniflowEpConfirmedFor = 0;
-        window.__aniflowState.startedAt = Date.now();
-        window.__aniflowState.clickedEpFor = 0;
-        window.__aniflowState.clickedEpAt = 0;
-        window.__aniflowState.navigatedEp = 0;
-        window.__aniflowState.lastPlayClickAt = 0;
-        window.__aniflowState.sentLoginReq = false;
-      }
-    };
-  } else {
-    window.__aniflowSetTarget(${ep}, ${isExpanded ? 'true' : 'false'});
+  var cfg = ${payload};
+  window.__aniflowTargetEp = cfg.episode;
+  window.__aniflowExpanded = cfg.expanded;
+  if (!cfg.expanded && !cfg.skipDirect && window.__aniflowDirectEngine && typeof window.__aniflowDirectEngine.resolveDirect === 'function') {
+    window.__aniflowDirectEngine.resolveDirect(cfg);
   }
-
-  if (window.__aniflowAoDriverStarted) return;
-  window.__aniflowAoDriverStarted = true;
-
-  function post(payload) {
-    try {
-      window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify(payload));
-    } catch (e) {}
-  }
-
-  function realClick(el) {
-    if (!el) return;
-    try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
-    var opts = { bubbles: true, cancelable: true, view: window };
-    try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch (e) {}
-    try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch (e) {}
-    try { el.dispatchEvent(new PointerEvent('pointerup', opts)); } catch (e) {}
-    try { el.dispatchEvent(new MouseEvent('mouseup', opts)); } catch (e) {}
-    try { el.click(); } catch (e) {}
-  }
-
-  function findAoSourceButton() {
-    var btns = document.querySelectorAll('button');
-    for (var i = 0; i < btns.length; i++) {
-      var compact = (btns[i].textContent || '').replace(/\\s+/g, '');
-      if (compact === 'AnimeOn2.0' || /^AnimeOn2\\.0/i.test(compact)) {
-        return btns[i];
-      }
-    }
-    return null;
-  }
-
-  function findEpisodeButton(targetEp) {
-    var exact = document.querySelector('button[data-episode="' + targetEp + '"]');
-    if (exact) return exact;
-    var ariaExact = document.querySelector('button[aria-label="Серия ' + targetEp + '"]');
-    if (ariaExact) return ariaExact;
-    var ariaPrefix = document.querySelector('button[aria-label^="Серия ' + targetEp + ' "]');
-    if (ariaPrefix) return ariaPrefix;
-    return null;
-  }
-
-  function isEpisodeButtonActive(btn) {
-    if (!btn) return false;
-    if (btn.getAttribute('aria-pressed') === 'true') return true;
-    if (btn.getAttribute('aria-current') === 'true') return true;
-    if (btn.getAttribute('data-active') === 'true') return true;
-    return /(?:^|\\s)bg-primary(?:\\s|$|\\/)/.test(String(btn.className || ''));
-  }
-
-  function findPosterOverlay() {
-    var divs = document.querySelectorAll('div.cursor-pointer');
-    for (var i = 0; i < divs.length; i++) {
-      var d = divs[i];
-      var cls = String(d.className || '');
-      if (cls.indexOf('inset-0') === -1) continue;
-      var txt = d.textContent || '';
-      if (d.querySelector('.rounded-full.bg-primary') || /\\d+\\s*эпизод/i.test(txt)) {
-        return d;
-      }
-    }
-    var playCircle = document.querySelector('.aspect-video .rounded-full.bg-primary');
-    if (playCircle) {
-      return playCircle.closest('div.cursor-pointer') || playCircle;
-    }
-    return null;
-  }
-
-  function parseOverlayEpisode(overlay) {
-    if (!overlay) return 0;
-    var m = (overlay.textContent || '').match(/(\\d+)\\s*эпизод/i);
-    return m ? Number(m[1]) || 0 : 0;
-  }
-
-  post({ type: 'animeon-status', text: 'Подключаем AnimeOn 2.0 (1080p)…' });
-
-  setInterval(function() {
-    if (window.__aniflowExpanded) return;
-    try {
-      document.querySelectorAll('video, audio').forEach(function(v) {
-        v.muted = true;
-        v.volume = 0;
-        if (!v.paused) v.pause();
-      });
-    } catch (e) {}
-    var targetEp = Number(window.__aniflowTargetEp) || 1;
-    if (window.__aniflowAoResolvedEp === targetEp) return;
-
-    var st = window.__aniflowState;
-    var elapsed = Date.now() - st.startedAt;
-
-    try {
-      // Step A: Definitive AnimeOn 2.0 source & auth check (from real 5402.js bundle)
-      var aoBtn = findAoSourceButton();
-      if (aoBtn) {
-        var aoAria = (aoBtn.getAttribute('aria-label') || '').toLowerCase();
-        if (aoAria.indexOf('войдите') !== -1 && elapsed > 4000) {
-          if (!st.sentLoginReq) {
-            st.sentLoginReq = true;
-            post({ type: 'animeon-login-required' });
-          }
-          return;
-        }
-        if (aoBtn.getAttribute('aria-pressed') !== 'true') {
-          post({ type: 'animeon-status', text: 'Выбираем плеер AnimeOn 2.0…' });
-          realClick(aoBtn);
-          return;
-        }
-      }
-
-      // Step B: Select and confirm exact episode via data-episode before allowing overlay click
-      var epBtn = findEpisodeButton(targetEp);
-      var overlay = findPosterOverlay();
-      var overlayEp = parseOverlayEpisode(overlay);
-
-      if (epBtn) {
-        if (
-          overlayEp === targetEp ||
-          (st.clickedEpFor === targetEp &&
-            (isEpisodeButtonActive(epBtn) ||
-              (Date.now() - st.clickedEpAt >= 450 && (overlayEp === 0 || overlayEp === targetEp))))
-        ) {
-          window.__aniflowEpConfirmedFor = targetEp;
-        } else if (
-          st.clickedEpFor !== targetEp ||
-          (Date.now() - st.clickedEpAt >= 1800 && overlayEp !== targetEp && !isEpisodeButtonActive(epBtn))
-        ) {
-          st.clickedEpFor = targetEp;
-          st.clickedEpAt = Date.now();
-          window.__aniflowEpConfirmedFor = 0;
-          post({ type: 'animeon-status', text: 'Выбираем серию ' + targetEp + '…' });
-          realClick(epBtn);
-          return;
-        } else {
-          return;
-        }
-      } else {
-        if (document.querySelector('button[data-episode]') && st.navigatedEp !== targetEp) {
-          st.navigatedEp = targetEp;
-          window.__aniflowEpConfirmedFor = 0;
-          post({ type: 'animeon-status', text: 'Переходим к серии ' + targetEp + '…' });
-          window.location.assign(window.location.pathname + '?episode=' + targetEp + '&source=animeon');
-          return;
-        }
-        if (overlayEp === targetEp) {
-          window.__aniflowEpConfirmedFor = targetEp;
-        } else if (overlayEp === 0 && !document.querySelector('button[data-episode]') && elapsed >= 1500) {
-          window.__aniflowEpConfirmedFor = targetEp;
-        }
-      }
-
-      // Step C: Click poster overlay div only after target episode is confirmed
-      if (overlay && window.__aniflowEpConfirmedFor === targetEp) {
-        if (overlayEp > 0 && overlayEp !== targetEp && epBtn) {
-          window.__aniflowEpConfirmedFor = 0;
-          st.clickedEpFor = targetEp;
-          st.clickedEpAt = Date.now();
-          realClick(epBtn);
-          return;
-        }
-        if (Date.now() - st.lastPlayClickAt > 1600) {
-          st.lastPlayClickAt = Date.now();
-          post({ type: 'animeon-status', text: 'Запускаем 1080p поток…' });
-          realClick(overlay);
-        }
-      }
-    } catch (e) {}
-  }, 250);
 })();
 true;
 `;
@@ -515,10 +584,16 @@ export const AnimeOnLoginModal: React.FC<AnimeOnLoginModalProps> = ({
   );
 };
 
+const LIGHTWEIGHT_AO_ORIGIN_URI = 'https://animeon.cc/robots.txt';
+
 export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
   pageUrl,
+  malId,
+  aoAnimeId,
+  trackName,
   episode,
   requestKey,
+  active = true,
   expanded = false,
   onCloseExpanded,
   onStatus,
@@ -526,10 +601,34 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
   onError,
 }) => {
   const webViewRef = useRef<any>(null);
+  const loadedRef = useRef<boolean>(false);
   const doneRef = useRef<boolean>(false);
   const episodeRef = useRef<number>(episode);
-  const mountedKeyRef = useRef<string>('');
   episodeRef.current = episode;
+  const [useFullPageFallback, setUseFullPageFallback] = useState<boolean>(false);
+  const useFullPageFallbackRef = useRef<boolean>(false);
+  useFullPageFallbackRef.current = useFullPageFallback;
+  const latestCfgRef = useRef({
+    aoAnimeId,
+    malId,
+    pageUrl,
+    episode,
+    trackName,
+    expanded,
+    active,
+    useFullPageFallback,
+  });
+  latestCfgRef.current = {
+    aoAnimeId,
+    malId,
+    pageUrl,
+    episode,
+    trackName,
+    expanded,
+    active,
+    useFullPageFallback,
+  };
+
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
   const onResolvedRef = useRef(onResolved);
@@ -537,38 +636,55 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
-  const [bootUri, setBootUri] = useState<string>('');
-
-  // Only reload the WebView when pageUrl or requestKey changes — episode changes happen in-place!
   useEffect(() => {
-    if (!pageUrl) {
-      setBootUri('');
-      return;
+    setUseFullPageFallback(false);
+  }, [pageUrl, requestKey, episode]);
+
+  const bootUri = useMemo(() => {
+    if (!pageUrl) return '';
+    if (expanded || useFullPageFallback) {
+      const sep = pageUrl.includes('?') ? '&' : '?';
+      return `${pageUrl}${sep}episode=${Math.max(1, Math.floor(episodeRef.current))}&source=animeon`;
     }
-    const sep = pageUrl.includes('?') ? '&' : '?';
-    const nextBoot = `${pageUrl}${sep}episode=${Math.max(1, Math.floor(episodeRef.current))}&source=animeon`;
-    mountedKeyRef.current = `${pageUrl}:${requestKey}`;
-    setBootUri(nextBoot);
-  }, [pageUrl, requestKey]);
+    // Tiny 200-byte static same-origin document: loads in ~80ms instead of 5MB 113-chunk Next.js bundle!
+    return LIGHTWEIGHT_AO_ORIGIN_URI;
+  }, [pageUrl, requestKey, expanded, useFullPageFallback]);
 
-  const driverBootJs = useMemo(
-    () => buildSnifferDriverBootJs(episodeRef.current, expanded),
-    // Rebuild only when pageUrl/requestKey mounts a fresh WebView; episode updates go via injectJavaScript
-    [pageUrl, requestKey]
-  );
+  useEffect(() => {
+    loadedRef.current = false;
+  }, [bootUri, requestKey]);
 
-  // Per-episode timeout + in-place episode switching on the already-warm WebView
+  // Trigger direct resolve whenever active/episode/trackName/requestKey changes on the warm WebView
   useEffect(() => {
     if (!pageUrl || !bootUri) return;
-    doneRef.current = false;
-    const ep = Math.max(1, Math.floor(episode));
-    try {
-      webViewRef.current?.injectJavaScript(
-        `window.__aniflowSetTarget && window.__aniflowSetTarget(${ep}, ${expanded ? 'true' : 'false'}); true;`
-      );
-    } catch {}
+    if (!active) {
+      doneRef.current = true;
+      try {
+        webViewRef.current?.injectJavaScript(
+          `document.querySelectorAll('video, audio').forEach(function(v){try{v.muted=true;v.volume=0;v.pause();}catch(e){}}); true;`
+        );
+      } catch {}
+      return;
+    }
 
-    const timeoutMs = expanded ? 120000 : 28000;
+    doneRef.current = false;
+    if (loadedRef.current) {
+      try {
+        webViewRef.current?.injectJavaScript(
+          buildDirectInvokeJs({
+            aoAnimeId,
+            malId,
+            pageUrl,
+            episode,
+            trackName,
+            expanded,
+            skipDirect: useFullPageFallback,
+          })
+        );
+      } catch {}
+    }
+
+    const timeoutMs = expanded ? 120000 : useFullPageFallback ? 25000 : 12000;
     const timer = setTimeout(() => {
       if (!doneRef.current) {
         doneRef.current = true;
@@ -576,17 +692,36 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
       }
     }, timeoutMs);
     return () => clearTimeout(timer);
-  }, [pageUrl, bootUri, episode, requestKey, expanded]);
+  }, [
+    pageUrl,
+    bootUri,
+    aoAnimeId,
+    malId,
+    trackName,
+    episode,
+    requestKey,
+    active,
+    expanded,
+    useFullPageFallback,
+  ]);
 
   const handleMessage = (event: WebViewMessageEvent) => {
     try {
       const msg = JSON.parse(event.nativeEvent.data || '{}');
       if (msg?.type === 'animeon-status' && msg.text) {
         onStatusRef.current?.(String(msg.text));
+      } else if (msg?.type === 'animeon-direct-fallback') {
+        if (doneRef.current) return;
+        if (!useFullPageFallbackRef.current && !expanded) {
+          onStatusRef.current?.('Пробуем резервный запуск AnimeOn 2.0…');
+          setUseFullPageFallback(true);
+        } else {
+          doneRef.current = true;
+          onErrorRef.current('direct_failed');
+        }
       } else if (msg?.type === 'animeon-resolve' && msg.data?.hls_url) {
         const msgEp = Number(msg.episode || 0);
         if (msgEp > 0 && msgEp !== episodeRef.current) {
-          // Ignore stale episode response
           return;
         }
         if (doneRef.current) return;
@@ -639,7 +774,7 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
   const webViewEl = (
     <WebView
       ref={webViewRef}
-      key={`ao-sniff-${pageUrl}-${requestKey}`}
+      key={`ao-sniff-${bootUri}-${requestKey}`}
       source={{ uri: bootUri }}
       style={expanded ? styles.webview : styles.hiddenWebView}
       javaScriptEnabled
@@ -650,12 +785,22 @@ export const AnimeOnStreamSniffer: React.FC<AnimeOnStreamSnifferProps> = ({
       allowsInlineMediaPlayback
       injectedJavaScriptBeforeContentLoaded={SNIFFER_BEFORE_LOAD_JS}
       injectedJavaScriptBeforeContentLoadedForMainFrameOnly
-      injectedJavaScript={driverBootJs}
       onLoadEnd={() => {
+        loadedRef.current = true;
+        const cfg = latestCfgRef.current;
+        if (!cfg.active) return;
         try {
           webViewRef.current?.injectJavaScript(SNIFFER_BEFORE_LOAD_JS);
           webViewRef.current?.injectJavaScript(
-            buildSnifferDriverBootJs(episodeRef.current, expanded)
+            buildDirectInvokeJs({
+              aoAnimeId: cfg.aoAnimeId,
+              malId: cfg.malId,
+              pageUrl: cfg.pageUrl,
+              episode: cfg.episode,
+              trackName: cfg.trackName,
+              expanded: cfg.expanded,
+              skipDirect: cfg.useFullPageFallback,
+            })
           );
         } catch {}
       }}
@@ -751,19 +896,18 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: COLORS.bg,
   },
-  // On-screen behind the opaque black <VideoSurface> so Android Chromium does NOT throttle timers/lazy chunks
   hiddenSniffer: {
     position: 'absolute',
     left: 0,
     top: 0,
-    width: 360,
-    height: 640,
+    width: 64,
+    height: 64,
     opacity: 0.01,
     overflow: 'hidden',
     zIndex: 0,
   },
   hiddenWebView: {
-    width: 360,
-    height: 640,
+    width: 64,
+    height: 64,
   },
 });

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -19,10 +19,13 @@ import {
   resolveAnimePoster,
 } from '../api/catalog';
 import {
+  fetchRandomAnimePool,
   fetchSeasonalAnime,
   fetchWeeklySchedule,
+  formatDayMonthRu,
   ScheduleEntry,
   SeasonKey,
+  toLocalDateKey,
 } from '../api/discoveryClient';
 import {
   AdvancedSearchModal,
@@ -78,6 +81,15 @@ const SEASON_OPTIONS: { key: SeasonKey; label: string }[] = [
 const WEEKDAYS_RU = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
 const CURRENT_YEAR = new Date().getFullYear();
 const SEASON_YEARS = Array.from({ length: 12 }, (_, i) => CURRENT_YEAR - i);
+
+function formatCountdownRu(diffMs: number): string {
+  const totalMin = Math.max(1, Math.round(diffMs / 60000));
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h <= 0) return `${m} мин`;
+  if (m === 0) return `${h} ч`;
+  return `${h} ч ${m} мин`;
+}
 
 function getDefaultSeasonKey(): SeasonKey {
   const m = new Date().getMonth() + 1;
@@ -146,7 +158,7 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   const [selectedSeasonYear, setSelectedSeasonYear] = useState<number>(CURRENT_YEAR);
   const [seasonItems, setSeasonItems] = useState<AnimeItem[]>([]);
   const [seasonLoading, setSeasonLoading] = useState<boolean>(false);
-  const [selectedWeekday, setSelectedWeekday] = useState<number>(() => (new Date().getDay() + 6) % 7);
+  const [selectedDayOffset, setSelectedDayOffset] = useState<number>(0);
   const [scheduleItems, setScheduleItems] = useState<ScheduleEntry[]>([]);
   const [scheduleLoading, setScheduleLoading] = useState<boolean>(false);
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
@@ -551,32 +563,63 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
     };
   }, [isScheduleView, scheduleItems.length]);
 
-  const scheduleForDay = useMemo(
-    () => scheduleItems.filter((e) => e.weekdayIdx === selectedWeekday),
-    [scheduleItems, selectedWeekday]
-  );
+  const upcomingDays = useMemo(() => {
+    const now = new Date();
+    const base = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    return Array.from({ length: 7 }, (_, offset) => {
+      const dt = new Date(base.getFullYear(), base.getMonth(), base.getDate() + offset);
+      const weekdayIdx = (dt.getDay() + 6) % 7;
+      return {
+        offset,
+        dateKey: toLocalDateKey(dt),
+        title: offset === 0 ? 'Сегодня' : offset === 1 ? 'Завтра' : WEEKDAYS_RU[weekdayIdx],
+        subDate: formatDayMonthRu(dt),
+      };
+    });
+  }, [scheduleItems.length]);
+
+  const scheduleForDay = useMemo(() => {
+    const targetKey = upcomingDays[selectedDayOffset]?.dateKey;
+    if (!targetKey) return [];
+    return scheduleItems.filter((e) => e.dateKey === targetKey);
+  }, [scheduleItems, upcomingDays, selectedDayOffset]);
+
+  const recentRandomIdsRef = useRef<Set<string>>(new Set());
+  const recentRandomRootsRef = useRef<Set<string>>(new Set());
 
   const handlePickRandomAnime = useCallback(
     async (draftFilters: AdvancedSearchFilters) => {
       setRandomLoading(true);
       try {
-        const randPage = Math.floor(Math.random() * 3) + 1;
-        let result = await fetchAnimeCatalog({
-          filter,
-          page: randPage,
-          limit: 20,
-          advanced: draftFilters,
-        });
-        if (!result.length && randPage > 1) {
-          result = await fetchAnimeCatalog({
-            filter,
-            page: 1,
-            limit: 20,
-            advanced: draftFilters,
-          });
-        }
+        const result = await fetchRandomAnimePool(draftFilters);
         if (result.length > 0) {
-          const picked = result[Math.floor(Math.random() * result.length)];
+          const getRootTitle = (item: AnimeItem) =>
+            String(item.titleRu || item.titleEn || '')
+              .toLowerCase()
+              .replace(/ё/g, 'е')
+              .replace(/[^a-zа-я0-9\s]+/gi, ' ')
+              .trim()
+              .split(/\s+/)
+              .slice(0, 2)
+              .join(' ');
+
+          let candidates = result.filter((item) => {
+            if (recentRandomIdsRef.current.has(item.malId)) return false;
+            const root = getRootTitle(item);
+            if (root && recentRandomRootsRef.current.has(root)) return false;
+            return true;
+          });
+          if (candidates.length === 0) {
+            recentRandomIdsRef.current.clear();
+            recentRandomRootsRef.current.clear();
+            candidates = result;
+          }
+
+          const picked = candidates[Math.floor(Math.random() * candidates.length)];
+          recentRandomIdsRef.current.add(picked.malId);
+          const pickedRoot = getRootTitle(picked);
+          if (pickedRoot) recentRandomRootsRef.current.add(pickedRoot);
+
           setAdvancedFilters(draftFilters);
           setAdvancedOpen(false);
           onSelectAnime(picked);
@@ -589,8 +632,80 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
         setRandomLoading(false);
       }
     },
-    [filter, onSelectAnime]
+    [onSelectAnime]
   );
+
+  const renderContinueWatchingSection = () => {
+    if (continueWatchingList.length === 0) return undefined;
+    return (
+      <View style={styles.continueSection}>
+        <Text style={styles.continueHeading}>Продолжить просмотр</Text>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.continueRow}
+        >
+          {continueWatchingList.map((entry) => {
+            const thumbUri = customCovers[entry.malId] || entry.posterUrl;
+            const ratio =
+              entry.durationSec > 0
+                ? Math.min(1, Math.max(0.03, entry.positionSec / entry.durationSec))
+                : 0.12;
+            const seasonPrefix =
+              entry.seasonNumber && entry.seasonNumber > 0
+                ? `${entry.seasonNumber} сезон • `
+                : '';
+            const badgeLabel =
+              entry.durationSec > 0
+                ? `${Math.max(1, Math.round(entry.durationSec / 60))} мин`
+                : entry.seasonNumber && entry.seasonNumber > 1
+                ? `С${entry.seasonNumber} · Эп. ${entry.episode}`
+                : `Эп. ${entry.episode}`;
+            const subLabel =
+              entry.positionSec > 0
+                ? `${seasonPrefix}${entry.episode} серия • ${formatTime(entry.positionSec)}`
+                : `${seasonPrefix}${entry.episode} серия`;
+            const displayTitle = entry.franchiseTitle || entry.animeTitle;
+
+            return (
+              <TouchableOpacity
+                key={entry.malId}
+                style={styles.continueCard}
+                activeOpacity={0.85}
+                onPress={() => onResumeHistory(entry)}
+              >
+                <View style={styles.continueThumbWrap}>
+                  <Image
+                    source={{ uri: thumbUri }}
+                    style={styles.continueThumb}
+                    resizeMode="cover"
+                  />
+                  <View style={styles.continueThumbShade} />
+                  <View style={styles.continueMinBadge}>
+                    <Text style={styles.continueMinText}>{badgeLabel}</Text>
+                  </View>
+                  <View style={styles.continueProgressBg}>
+                    <View
+                      style={[
+                        styles.continueProgressFill,
+                        { width: `${Math.round(ratio * 100)}%` },
+                      ]}
+                    />
+                  </View>
+                </View>
+                <Text numberOfLines={1} style={styles.continueTitle}>
+                  {displayTitle}
+                </Text>
+                <Text numberOfLines={1} style={styles.continueSub}>
+                  {subLabel}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+      </View>
+    );
+  };
 
   const renderHorizontalShelf = (
     keyPrefix: string,
@@ -892,74 +1007,7 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
             contentContainerStyle={styles.homeContent}
             showsVerticalScrollIndicator={false}
           >
-            {continueWatchingList.length > 0 && (
-              <View style={styles.continueSection}>
-                <Text style={styles.continueHeading}>Продолжить просмотр</Text>
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={styles.continueRow}
-                >
-                  {continueWatchingList.map((entry) => {
-                    const thumbUri = customCovers[entry.malId] || entry.posterUrl;
-                    const ratio =
-                      entry.durationSec > 0
-                        ? Math.min(1, Math.max(0.03, entry.positionSec / entry.durationSec))
-                        : 0.12;
-                    const seasonPrefix =
-                      entry.seasonNumber && entry.seasonNumber > 0
-                        ? `${entry.seasonNumber} сезон • `
-                        : '';
-                    const badgeLabel =
-                      entry.durationSec > 0
-                        ? `${Math.max(1, Math.round(entry.durationSec / 60))} мин`
-                        : entry.seasonNumber && entry.seasonNumber > 1
-                        ? `С${entry.seasonNumber} · Эп. ${entry.episode}`
-                        : `Эп. ${entry.episode}`;
-                    const subLabel =
-                      entry.positionSec > 0
-                        ? `${seasonPrefix}${entry.episode} серия • ${formatTime(entry.positionSec)}`
-                        : `${seasonPrefix}${entry.episode} серия`;
-                    const displayTitle = entry.franchiseTitle || entry.animeTitle;
-
-                    return (
-                      <TouchableOpacity
-                        key={entry.malId}
-                        style={styles.continueCard}
-                        activeOpacity={0.85}
-                        onPress={() => onResumeHistory(entry)}
-                      >
-                        <View style={styles.continueThumbWrap}>
-                          <Image
-                            source={{ uri: thumbUri }}
-                            style={styles.continueThumb}
-                            resizeMode="cover"
-                          />
-                          <View style={styles.continueThumbShade} />
-                          <View style={styles.continueMinBadge}>
-                            <Text style={styles.continueMinText}>{badgeLabel}</Text>
-                          </View>
-                          <View style={styles.continueProgressBg}>
-                            <View
-                              style={[
-                                styles.continueProgressFill,
-                                { width: `${Math.round(ratio * 100)}%` },
-                              ]}
-                            />
-                          </View>
-                        </View>
-                        <Text numberOfLines={1} style={styles.continueTitle}>
-                          {displayTitle}
-                        </Text>
-                        <Text numberOfLines={1} style={styles.continueSub}>
-                          {subLabel}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </ScrollView>
-              </View>
-            )}
+            {renderContinueWatchingSection()}
 
             {renderHorizontalShelf('ong', 'Онгоинги', dedupedHomeShelves.ongoing, () => setActiveTab('ongoing'))}
 
@@ -1134,30 +1182,40 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
         </View>
       ) : isScheduleView ? (
         <View style={{ flex: 1 }}>
+          <View style={styles.scheduleHeaderRow}>
+            <Text style={styles.scheduleRangeText}>
+              Ближайшие 7 дней ({upcomingDays[0]?.subDate} — {upcomingDays[6]?.subDate})
+            </Text>
+          </View>
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
             style={{ flexGrow: 0 }}
             contentContainerStyle={styles.weekdayRow}
           >
-            {WEEKDAYS_RU.map((label, idx) => {
-              const active = selectedWeekday === idx;
-              const isToday = ((new Date().getDay() + 6) % 7) === idx;
-              const count = scheduleItems.filter((e) => e.weekdayIdx === idx).length;
+            {upcomingDays.map((day) => {
+              const active = selectedDayOffset === day.offset;
+              const count = scheduleItems.filter((e) => e.dateKey === day.dateKey).length;
               return (
                 <TouchableOpacity
-                  key={label}
+                  key={day.dateKey}
                   style={[styles.weekdayChip, active && styles.weekdayChipActive]}
-                  onPress={() => setSelectedWeekday(idx)}
+                  onPress={() => setSelectedDayOffset(day.offset)}
                 >
-                  <Text style={[styles.weekdayChipText, active && styles.weekdayChipTextActive]}>
-                    {label}
-                    {isToday ? ' •' : ''}
-                  </Text>
-                  {count > 0 && (
-                    <Text style={[styles.weekdayCount, active && styles.weekdayCountActive]}>
-                      {count}
+                  <View style={styles.weekdayChipCol}>
+                    <Text style={[styles.weekdayChipText, active && styles.weekdayChipTextActive]}>
+                      {day.title}
                     </Text>
+                    <Text style={[styles.weekdaySubDate, active && styles.weekdaySubDateActive]}>
+                      {day.subDate}
+                    </Text>
+                  </View>
+                  {count > 0 && (
+                    <View style={[styles.weekdayCountPill, active && styles.weekdayCountPillActive]}>
+                      <Text style={[styles.weekdayCount, active && styles.weekdayCountActive]}>
+                        {count}
+                      </Text>
+                    </View>
                   )}
                 </TouchableOpacity>
               );
@@ -1176,59 +1234,106 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
             >
               {scheduleForDay.length === 0 ? (
                 <View style={styles.centerBox}>
-                  <Text style={styles.loadingText}>На этот день пока нет релизов</Text>
+                  <Text style={styles.loadingText}>На этот день релизов не запланировано</Text>
                 </View>
               ) : (
-                scheduleForDay.map((entry) => (
-                  <TouchableOpacity
-                    key={`cal-${entry.malId}-${entry.episode}`}
-                    style={styles.scheduleCard}
-                    activeOpacity={0.85}
-                    onPress={() =>
-                      onSelectAnime({
-                        id: entry.malId,
-                        malId: entry.malId,
-                        titleRu: entry.titleRu,
-                        titleEn: entry.titleEn,
-                        titleJp: '',
-                        titleRomaji: entry.titleEn,
-                        posterUrl: entry.posterUrl,
-                        posterShikimoriHd: entry.posterUrl,
-                        posterCompact: entry.posterUrl,
-                        score: entry.score,
-                        year: entry.year,
-                        kind: entry.kind,
-                        status: 'ongoing',
-                        episodesTotal: 0,
-                        episodesAired: Math.max(0, entry.episode - 1),
-                        descriptionRu: '',
-                        genres: [],
-                      })
-                    }
-                  >
-                    <Image
-                      source={{ uri: customCovers[entry.malId] || entry.posterUrl }}
-                      style={styles.schedulePoster}
-                      resizeMode="cover"
-                    />
-                    <View style={styles.scheduleMeta}>
-                      <Text numberOfLines={2} style={styles.scheduleTitle}>
-                        {entry.titleRu}
-                      </Text>
-                      <Text style={styles.scheduleSub}>
-                        <Text style={styles.shelfYear}>{entry.dateLabel}</Text>
-                        {` • ${getKindLabelRu(entry.kind)}`}
-                        {entry.score > 0 ? ` • ★ ${entry.score.toFixed(1)}` : ''}
-                      </Text>
-                    </View>
-                    <View style={styles.scheduleRight}>
-                      <View style={styles.scheduleEpPill}>
-                        <Text style={styles.scheduleEpText}>Эп. {entry.episode}</Text>
+                scheduleForDay.map((entry) => {
+                  const nowMs = Date.now();
+                  const isAired = entry.airAtMs <= nowMs;
+                  const isTodayUpcoming = !isAired && selectedDayOffset === 0;
+                  const statusText = isAired
+                    ? `✓ Вышла в ${entry.timeLabel}`
+                    : isTodayUpcoming
+                      ? `Через ${formatCountdownRu(entry.airAtMs - nowMs)} · ${entry.timeLabel}`
+                      : `Выход в ${entry.timeLabel}`;
+                  return (
+                    <TouchableOpacity
+                      key={`cal-${entry.malId}-${entry.episode}`}
+                      style={styles.scheduleCard}
+                      activeOpacity={0.85}
+                      onPress={() =>
+                        onSelectAnime({
+                          id: entry.malId,
+                          malId: entry.malId,
+                          titleRu: entry.titleRu,
+                          titleEn: entry.titleEn,
+                          titleJp: '',
+                          titleRomaji: entry.titleEn,
+                          posterUrl: entry.posterUrl,
+                          posterShikimoriHd: entry.posterUrl,
+                          posterCompact: entry.posterUrl,
+                          score: entry.score,
+                          year: entry.year,
+                          kind: entry.kind,
+                          status: 'ongoing',
+                          episodesTotal: 0,
+                          episodesAired: isAired ? entry.episode : Math.max(0, entry.episode - 1),
+                          descriptionRu: '',
+                          genres: [],
+                        })
+                      }
+                    >
+                      <View style={styles.schedulePosterWrap}>
+                        <Image
+                          source={{ uri: customCovers[entry.malId] || entry.posterUrl }}
+                          style={styles.schedulePoster}
+                          resizeMode="cover"
+                        />
+                        {entry.score > 0 && (
+                          <View style={styles.scheduleScoreBadge}>
+                            <Text style={[styles.scheduleScoreText, { color: getRatingColor(entry.score) }]}>
+                              ★ {entry.score.toFixed(1)}
+                            </Text>
+                          </View>
+                        )}
                       </View>
-                      <Text style={styles.scheduleTime}>{entry.timeLabel}</Text>
-                    </View>
-                  </TouchableOpacity>
-                ))
+                      <View style={styles.scheduleMeta}>
+                        <Text numberOfLines={2} style={styles.scheduleTitle}>
+                          {entry.titleRu}
+                        </Text>
+                        <Text style={styles.scheduleSub}>
+                          {getKindLabelRu(entry.kind)}
+                          {entry.year ? ` • ${entry.year}` : ''}
+                        </Text>
+                        <View
+                          style={[
+                            styles.scheduleStatusBadge,
+                            isAired && styles.scheduleStatusAired,
+                            isTodayUpcoming && styles.scheduleStatusSoon,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.scheduleStatusText,
+                              isAired && styles.scheduleStatusTextAired,
+                              isTodayUpcoming && styles.scheduleStatusTextSoon,
+                            ]}
+                          >
+                            {statusText}
+                          </Text>
+                        </View>
+                      </View>
+                      <View style={styles.scheduleRight}>
+                        <View
+                          style={[
+                            styles.scheduleEpPill,
+                            isAired && styles.scheduleEpPillAired,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.scheduleEpText,
+                              isAired && styles.scheduleEpTextAired,
+                            ]}
+                          >
+                            Серия {entry.episode}
+                          </Text>
+                        </View>
+                        <Text style={styles.scheduleDateSmall}>{entry.dayShortDate}</Text>
+                      </View>
+                    </TouchableOpacity>
+                  );
+                })
               )}
             </ScrollView>
           )}
@@ -2042,6 +2147,15 @@ const styles = StyleSheet.create({
     color: '#C4B5FD',
     fontWeight: '700',
   },
+  scheduleHeaderRow: {
+    paddingHorizontal: 18,
+    paddingBottom: 8,
+  },
+  scheduleRangeText: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    fontWeight: '600',
+  },
   weekdayRow: {
     paddingHorizontal: 18,
     paddingBottom: 12,
@@ -2050,33 +2164,56 @@ const styles = StyleSheet.create({
   weekdayChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 8,
     backgroundColor: COLORS.surface,
     borderWidth: 1,
     borderColor: COLORS.border,
-    borderRadius: 10,
-    paddingHorizontal: 13,
-    paddingVertical: 8,
+    borderRadius: 11,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
   },
   weekdayChipActive: {
     backgroundColor: COLORS.accent,
     borderColor: COLORS.accent,
   },
+  weekdayChipCol: {
+    alignItems: 'center',
+  },
   weekdayChipText: {
-    color: COLORS.textSecondary,
-    fontSize: 13,
+    color: COLORS.textPrimary,
+    fontSize: 12.5,
     fontWeight: '700',
   },
   weekdayChipTextActive: {
     color: '#FFFFFF',
   },
-  weekdayCount: {
+  weekdaySubDate: {
     color: COLORS.textMuted,
-    fontSize: 11,
-    fontWeight: '700',
+    fontSize: 10.5,
+    fontWeight: '600',
+    marginTop: 1,
+  },
+  weekdaySubDateActive: {
+    color: 'rgba(255,255,255,0.85)',
+  },
+  weekdayCountPill: {
+    backgroundColor: COLORS.surfaceElevated,
+    borderRadius: 999,
+    minWidth: 20,
+    paddingHorizontal: 5,
+    paddingVertical: 1.5,
+    alignItems: 'center',
+  },
+  weekdayCountPillActive: {
+    backgroundColor: 'rgba(255,255,255,0.22)',
+  },
+  weekdayCount: {
+    color: COLORS.textSecondary,
+    fontSize: 10.5,
+    fontWeight: '800',
   },
   weekdayCountActive: {
-    color: 'rgba(255,255,255,0.85)',
+    color: '#FFFFFF',
   },
   scheduleList: {
     paddingHorizontal: 18,
@@ -2089,15 +2226,31 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.surface,
     borderWidth: 1,
     borderColor: COLORS.border,
-    borderRadius: 12,
+    borderRadius: 13,
     padding: 10,
     gap: 12,
   },
+  schedulePosterWrap: {
+    position: 'relative',
+  },
   schedulePoster: {
-    width: 48,
-    height: 68,
-    borderRadius: 8,
+    width: 58,
+    height: 82,
+    borderRadius: 9,
     backgroundColor: COLORS.surfaceElevated,
+  },
+  scheduleScoreBadge: {
+    position: 'absolute',
+    top: 4,
+    left: 4,
+    backgroundColor: 'rgba(11,11,16,0.86)',
+    borderRadius: 4,
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+  },
+  scheduleScoreText: {
+    fontSize: 9.5,
+    fontWeight: '800',
   },
   scheduleMeta: {
     flex: 1,
@@ -2105,14 +2258,39 @@ const styles = StyleSheet.create({
   },
   scheduleTitle: {
     color: COLORS.textPrimary,
-    fontSize: 13.5,
+    fontSize: 14,
     fontWeight: '700',
-    lineHeight: 18,
+    lineHeight: 18.5,
   },
   scheduleSub: {
     color: COLORS.textMuted,
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: '500',
+  },
+  scheduleStatusBadge: {
+    alignSelf: 'flex-start',
+    backgroundColor: COLORS.surfaceElevated,
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
+    marginTop: 2,
+  },
+  scheduleStatusAired: {
+    backgroundColor: 'rgba(34, 197, 94, 0.16)',
+  },
+  scheduleStatusSoon: {
+    backgroundColor: 'rgba(139, 92, 246, 0.2)',
+  },
+  scheduleStatusText: {
+    color: COLORS.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  scheduleStatusTextAired: {
+    color: '#86EFAC',
+  },
+  scheduleStatusTextSoon: {
+    color: '#DDD6FE',
   },
   scheduleRight: {
     alignItems: 'flex-end',
@@ -2122,18 +2300,25 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.accentSoft,
     borderWidth: 1,
     borderColor: 'rgba(139, 92, 246, 0.45)',
-    borderRadius: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+    borderRadius: 7,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  scheduleEpPillAired: {
+    backgroundColor: 'rgba(34, 197, 94, 0.16)',
+    borderColor: 'rgba(34, 197, 94, 0.48)',
   },
   scheduleEpText: {
     color: '#DDD6FE',
     fontSize: 11.5,
     fontWeight: '800',
   },
-  scheduleTime: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
-    fontWeight: '700',
+  scheduleEpTextAired: {
+    color: '#86EFAC',
+  },
+  scheduleDateSmall: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    fontWeight: '600',
   },
 });

@@ -27,6 +27,7 @@ export interface AnimeItem {
   status: string;
   episodesTotal: number;
   episodesAired: number;
+  durationMin?: number | null;
   descriptionRu: string;
   genres: string[];
 }
@@ -156,8 +157,10 @@ export interface RuVoiceOption {
   directVariants?: VideoStreamVariant[];
   aoTrackName?: string;
   aoPageUrl?: string;
+  aoAnimeId?: string;
   isOriginalJp?: boolean;
-  jpSourceKind?: 'cvh' | 'animeon';
+  jpSourceKind?: 'cvh' | 'animeon' | 'kodik_sub';
+  isUncensoredDub?: boolean;
   episodeCount?: number;
 }
 
